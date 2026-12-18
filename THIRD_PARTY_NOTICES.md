@@ -19,6 +19,9 @@ Forked so far:
 - `packages/infra-gen` (from `packages/infra-gen`)
 - `packages/testing/src/token-signer-contract.ts`, `fake-kms.ts` (from `packages/testing/src`, AWS parts only)
 - `packages/adapters/signer-aws-kms`, `packages/adapters/signer-secret` (from `packages/adapters`)
+- `infra/modules/aws/{lambda-app,dynamodb,s3,kms-signing-key,alb-lambda-target,static-site,private-network}` and
+  `infra/modules/aws/output-shapes.json` (from `infra/modules/aws`, unchanged apart from provenance headers; the
+  shapes file is trimmed to these modules)
 
 ```
 MIT License

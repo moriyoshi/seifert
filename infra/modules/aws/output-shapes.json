@@ -1,0 +1,124 @@
+{
+  "alb-lambda-target": {
+    "api_url": "string",
+    "load_balancer_arn": "string",
+    "target_group_arn": "string"
+  },
+  "dynamodb": {
+    "policies": {
+      "bundle-cleanup": {
+        "primary": "json-document"
+      },
+      "delete": {
+        "primary": "json-document"
+      },
+      "key-read": {
+        "primary": "json-document"
+      },
+      "kv-delete": {
+        "primary": "json-document"
+      },
+      "kv-write": {
+        "primary": "json-document"
+      },
+      "metadata-delete": {
+        "primary": "json-document"
+      },
+      "project-purge": {
+        "primary": "json-document"
+      },
+      "project-read": {
+        "primary": "json-document"
+      },
+      "read": {
+        "primary": "json-document"
+      },
+      "release-read": {
+        "primary": "json-document"
+      },
+      "write": {
+        "primary": "json-document"
+      }
+    },
+    "table_arn": "string",
+    "table_name": "string"
+  },
+  "kms-signing-key": {
+    "key_arn": "string",
+    "policies": {
+      "sign": {
+        "primary": "json-document"
+      }
+    },
+    "public_jwks": {
+      "keys": [
+        {
+          "alg": "string",
+          "crv": "string",
+          "kid": "string",
+          "kty": "string",
+          "use": "string",
+          "x": "string",
+          "y": "string"
+        }
+      ]
+    },
+    "public_key": "string"
+  },
+  "lambda-app": {
+    "alb_api_url": "string",
+    "alb_load_balancer_arn": "string",
+    "alb_target_group_arn": "string",
+    "api_url": "string",
+    "bootstrap_function_arn": "string",
+    "bootstrap_function_name": "string",
+    "image_repository_url": "string",
+    "ingest_url": "string",
+    "issuer_url": "string",
+    "release_url": "string",
+    "ui_bucket_name": "string",
+    "ui_distribution_id": "string",
+    "ui_domain_name": "string"
+  },
+  "private-network": {
+    "function_security_group_id": "string",
+    "internet_egress": "string",
+    "subnet_ids": ["string", "string"],
+    "vpc_id": "string"
+  },
+  "s3": {
+    "bucket_arn": "string",
+    "bucket_name": "string",
+    "policies": {
+      "delete": {
+        "archive-overflow": "json-document",
+        "cron": "json-document",
+        "primary": "json-document",
+        "subject-index": "json-document"
+      },
+      "list": {
+        "archive-overflow": "json-document",
+        "cron": "json-document",
+        "primary": "json-document",
+        "subject-index": "json-document"
+      },
+      "read": {
+        "archive-overflow": "json-document",
+        "cron": "json-document",
+        "primary": "json-document",
+        "subject-index": "json-document"
+      },
+      "write": {
+        "archive-overflow": "json-document",
+        "cron": "json-document",
+        "primary": "json-document",
+        "subject-index": "json-document"
+      }
+    }
+  },
+  "static-site": {
+    "bucket_name": "string",
+    "distribution_id": "string",
+    "domain_name": "string"
+  }
+}
