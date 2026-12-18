@@ -69,3 +69,10 @@ Found wrong or underspecified in ARCHITECTURE.md:
 - The role `orchestrator` (step handlers) and the port `orchestrator` (the workflow engine) share a name.
 - The vault's HCL module is not named in ARCHITECTURE.md ("Deployment config and infra generation"); the
   example uses `kms-vault-key` as a placeholder.
+
+## 2026-12-18 — Oganesson dropped
+
+- Oganesson is not used anywhere: it was dropped together with the TypeScript decision. The dashboard is the
+  `dashboard` role of the AWS platform, a Node Lambda behind an ALB or Verified Access that serves its own assets.
+- This resolves the "one platform per deployment" issue from the provisioner-fork entry: no second platform is needed.
+- An ALB limits a Lambda target's response to 1 MB, so the dashboard build must fail on oversized assets (S10).

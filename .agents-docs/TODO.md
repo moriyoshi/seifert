@@ -14,5 +14,4 @@
   placeholder `executor` / `orchestrator` `run` row and the scoped `job-write` and `decrypt` conditions.
 - S6: the deployed runtime (errtraq's `constructDeployedStack`), not forked in S0.
 - S6: validate a generated root with `terraform validate` once real adapters and modules exist.
-- S6: decide whether `static-site` is needed at all (the dashboard is an Oganesson binary).
-- S6/S10: how the dashboard, on a different compute than the control plane, fits one platform per deployment.
+- S6: decide whether `static-site` is needed at all (the dashboard Lambda serves its own assets).

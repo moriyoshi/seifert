@@ -13,7 +13,7 @@
 ## General
 
 * Seifert runs Terraform on behalf of its users: a control plane (API, Step Functions orchestrator, dashboard) and a runner on Lambda, ECS or CodeBuild. It follows errtraq's model: ports and adapters, and one typed deployment config that wires the runtime and generates the Terraform that provisions it.
-* **Layering**: `packages/core` and `packages/http` use only their own ports and Web-standard APIs (fetch, WebCrypto, streams, URL, TextEncoder). No `node:*` imports, no Node globals (`Buffer`, `process`), no cloud SDKs. They must also run inside Oganesson. `packages/runner` is a Node program and is exempt.
+* **Layering**: `packages/core` and `packages/http` use only their own ports and Web-standard APIs (fetch, WebCrypto, streams, URL, TextEncoder). No `node:*` imports, no Node globals (`Buffer`, `process`), no cloud SDKs. `packages/runner` is a Node program and is exempt.
 * Adapters (`packages/adapters/*`) depend on `core`, never on each other. Platforms (`packages/platforms/*`) compose adapters; only the CLI imports platforms.
 * Every adapter package exports exactly the triple `manifest`, `create(config, bindings)`, `infra`. No Terraform logic in TypeScript beyond the declarative `infra` descriptor; real resources live in `infra/modules/<provider>/<component>` as HCL.
 * Code forked from errtraq starts with a provenance note (source path and commit) and is listed in `THIRD_PARTY_NOTICES.md`. The fork is not kept in sync with errtraq.

@@ -23,9 +23,8 @@ Founding decisions:
   (copied) into this repository. It is not a shared package and nobody plans to extract one; the two copies may drift
   apart. See [Deployment config and infra generation](#deployment-config-and-infra-generation).
 - **First target:** Terraform on AWS. Other IaC tools and clouds are out of scope until requested.
-- **Oganesson:** the dashboard is built as an [Oganesson](https://github.com/moriyoshi/oganesson) single binary. The
-  design does not rely on the open upstream issues (#14 durable SQLite, #17 plain server entries, #21 startup hook and
-  scheduler). See [Dashboard](#dashboard).
+- **Runtime:** Node everywhere. Oganesson was considered for the dashboard and dropped with the TypeScript decision;
+  the dashboard is an ordinary Node Lambda. See [Dashboard](#dashboard).
 
 ### Terminology
 
@@ -42,7 +41,7 @@ Founding decisions:
 ## Layering
 
 ```
-L4  Entrypoints      lambda handlers (api, orchestrator steps) | runner container entry | dashboard (oganesson) | standalone node server
+L4  Entrypoints      lambda handlers (api, orchestrator steps, dashboard) | runner container entry | standalone node server
 L3  Apps (Hono)      api app | dashboard BFF app | orchestrator step handlers | runner job program
 L2  Core services    auth & grants, policy, scheduler (queue/lease/fencing), plan analysis, preconditions,
                      provisioner exclusion, approvals (obligations/quorum/carry-over), credential slots, audit
@@ -54,7 +53,7 @@ L0  Adapters         dynamodb/sqlite · step-functions/in-process · lambda/ecs/
 Rules, as in errtraq:
 
 - `core` and `http` use only Web-standard APIs (fetch, WebCrypto, streams, URL, TextEncoder): no `node:*` imports, no
-  Node globals, no cloud SDKs. They have to run on Node, on Lambda and inside Oganesson.
+  Node globals, no cloud SDKs. This keeps them portable and free of cloud dependencies.
 - Adapters depend on `core`, never on each other. Platforms compose adapters; nothing imports from a platform.
 - Every adapter package exports exactly `manifest`, `create(config, bindings)` and `infra`. An adapter is not done until
   the matching contract suite in `packages/testing` passes against it.
@@ -78,7 +77,7 @@ packages/
   cli/             `seifert` CLI: API client (plan/apply/approve/...), token acquisition, and the operator
                    commands (validate, build, infra generate) over the deployment config
   infra-gen/       deployment config -> Terraform root (main.tf.json + tfvars.json)   [forked]
-  aws-signing/     fetch-based SigV4 (Web-standard; works inside Oganesson)          [forked]
+  aws-signing/     fetch-based SigV4 (Web-standard)                                  [forked]
   ui/              dashboard SPA (Vite + React)
   adapters/
     store-dynamodb/ store-sqlite/
@@ -92,8 +91,7 @@ packages/
     signer-aws-kms/ signer-secret/                                                  [forked]
   platforms/
     aws/           control plane on Lambda + Step Functions + DynamoDB + S3 + KMS
-    oganesson-ecs/ dashboard binary on ECS Fargate behind an ALB / Verified Access
-    standalone/    one Node process for local development (not Oganesson)
+    standalone/    one Node process for local development
 images/runner/     Dockerfile: distroless Node, pinned terraform, provider filesystem mirror
 infra/modules/aws/<component>/   hand-written HCL (forked set + Seifert's own)
 deployments/       example deployment configs
@@ -103,7 +101,7 @@ deployments/       example deployment configs
 
 ```
  GitHub Actions / CLI ── Bearer JWS ──▶ API Gateway ──▶ api (Lambda)
- Browser ── IAP ──▶ ALB / Verified Access ──▶ dashboard (Oganesson on Fargate) ──▶ same core services
+ Browser ── IAP ──▶ ALB / Verified Access ──▶ dashboard (Lambda) ──▶ same core services
                                                    │
                       DynamoDB (jobs, queue, leases, plans, approvals, credentials, audit)
                       S3 (plans, logs index, results)   KMS (vault, signer)
@@ -559,18 +557,14 @@ credentials:
 
 ## Dashboard
 
-- **Build.** A Vite + React SPA and a Hono BFF, compiled by Oganesson into one Go binary with the assets embedded. It
-  runs on ECS Fargate behind an ALB (OIDC authentication) or AWS Verified Access, and the dashboard platform verifies the
-  proxy assertion itself.
-- **Designed around the open Oganesson issues:**
-  - #17 (plain server entries): the project carries a trivial `vite build --ssr` entry so Oganesson detects the BFF as a
-    server program. Remove it when #17 lands.
-  - #21 (startup hook and scheduler): the dashboard does no background work. Everything time-based (approval timeouts,
-    credential expiry, notifications) lives in Step Functions, DynamoDB TTL and EventBridge.
-  - #14 (durable SQLite): the dashboard keeps no local state. The standalone platform runs on Node, not Oganesson.
-  - Oganesson creates a fresh VM per request, so log streaming uses cursor polling, not long-lived connections.
-- **Fallback.** The BFF is ordinary Hono over `core`, so the same code can be deployed as a Node Lambda behind the ALB by
-  switching the platform in the deployment config.
+- **Build.** A Vite + React SPA and a Hono BFF over `core`. The `dashboard` role is a Node Lambda function of the AWS
+  platform, attached to an ALB (OIDC authentication, `alb-lambda-target`) or reached through AWS Verified Access. The
+  function verifies the proxy assertion itself and serves the SPA's built assets from its own bundle, so nothing is
+  reachable without passing the proxy.
+- **Limits.** An ALB caps a Lambda target's response at 1 MB, so the build fails when any asset exceeds a safe size
+  (code splitting keeps chunks small). Log streaming uses cursor polling, not long-lived connections.
+- **No background work.** Everything time-based (approval timeouts, credential expiry, notifications) lives in Step
+  Functions, DynamoDB TTL and EventBridge, and the dashboard keeps no local state.
 - **Security.**
   - Writes need `X-Seifert-Csrf: 1` and a JSON content type. Credentialed CORS is never enabled.
   - Approve and reject requests carry the plan hash and obligation fingerprints the page displayed, and are refused if
@@ -586,8 +580,6 @@ credentials:
     countdowns.
   - My queue, audit, and admin actions.
   - Configuration is read-only and shows the effective policy for a plan.
-- **Tests.** The auth, grant and evaluator code runs in a test lane under Oganesson as well as Node, since Oganesson
-  is not V8.
 
 ## Deployment config and infra generation
 
@@ -603,7 +595,7 @@ a subset of the HCL modules). Each forked file starts with a provenance note nam
   is hand-written.
 - **HCL modules.** Forked: `lambda-app`, `dynamodb`, `s3`, `kms-signing-key`, `alb-lambda-target`, `static-site`,
   `private-network`. New: `step-functions`, `ecs-runner`, `codebuild-runner`, `lambda-runner`, `api-gateway`,
-  `verified-access`, `oganesson-service`, `github-app-secret`, and `target-roles` (installed in each target account:
+  `verified-access`, `github-app-secret`, and `target-roles` (installed in each target account:
   the read-only plan role, the target role, and the slot roles' trust policies).
 - **Build.** `seifert build` produces the Lambda bundles, the runner image context, and the dashboard via a pinned `og`.
   `seifert infra generate` writes the Terraform root.
@@ -646,9 +638,9 @@ to destroy its table, its KMS keys and the audit bucket.
 | S7 | Approvals: obligations, stages, quorum, carry-over, the gate, notifier adapters (EventBridge, GitHub PR) |
 | S8 | Approver credentials: slots, validation, vault, arming, CLI and drop codes |
 | S9 | CodeBuild and Lambda executors |
-| S10 | Dashboard on Oganesson, read-only views first, then approval and admin actions |
+| S10 | Dashboard, read-only views first, then approval and admin actions |
 | S11 | Managed AI reviewers, the reviewer evaluation set, the reference LLM reviewer |
-| Later | Token issuer for machine clients (AWS IAM bridge); session policies derived from plans; a single-binary standalone Seifert on Oganesson once #14, #17 and #21 land; other clouds and IaC tools |
+| Later | Token issuer for machine clients (AWS IAM bridge); session policies derived from plans; other clouds and IaC tools |
 
 ## Open questions
 

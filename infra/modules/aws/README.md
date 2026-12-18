@@ -12,7 +12,7 @@ when the matching slice wires them (TODO(S6)). No generated root references them
 | `s3` | The blob bucket with errtraq's `envelopes/`, `payloads/`, staging and lifecycle prefixes | Plans, results and logs (S4) |
 | `kms-signing-key` | An `ECC_NIST_P256` signing key with `public_jwks` and a `sign` policy | The `signer-aws-kms` adapter's module, unchanged |
 | `alb-lambda-target` | An operator's ALB in front of Lambda functions, with OIDC or Cognito sign-in | Dashboard exposure behind an ALB (S10) |
-| `static-site` | The web UI on S3 and CloudFront | Possibly unused: the dashboard is an Oganesson binary (S10) |
+| `static-site` | The web UI on S3 and CloudFront | Possibly unused: the dashboard Lambda serves its own assets behind the ALB (S10) |
 | `private-network` | A VPC, subnets and endpoints for functions that need private access | Optional network for the runner and control plane |
 
 `output-shapes.json` records the output types of these modules; the generic contracts that still hold are:
