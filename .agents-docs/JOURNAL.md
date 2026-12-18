@@ -82,3 +82,44 @@ Found wrong or underspecified in ARCHITECTURE.md:
 - The function role for the workflow step handlers is now `steps`, so it no longer shares its name with the
   `orchestrator` port (the Step Functions workflow engine). Requirement rows, the example deployment, tests and
   ARCHITECTURE.md are updated; the generator snapshot is unchanged because it names the port's module, not the role.
+
+## 2026-12-18 — S1: core domain logic
+
+Built in `packages/core` (Web-standard, zod only): `job-state`, `terraform-address`, `plan-schema`,
+`plan-analysis`, `preconditions`, `terraform-version`, `lock-file`, `provider-allowlist`, `config-graph`,
+`provisioner-exclusion`, with real Terraform 1.15.8 fixtures in `src/fixtures` (see its README).
+
+Findings from the fixtures (Terraform 1.15.8, plan format 1.2):
+
+- A resource's `configuration...provisioners[]` entries carry only `type` and `expressions`. `when` is not exposed:
+  the `counted` resource's `when = destroy` provisioner renders as `{"type":"local-exec","expressions":{"command":
+  {"constant_value":"echo bye"}}}`. Exclusion therefore treats create, replace and delete as triggering for any
+  resource with a prohibited provisioner (it over-excludes deletes of resources with only creation-time ones).
+- A `removed` block leaves no trace: in `plan-removed-block.json` the string "removed" and the block's command
+  ("echo removed") do not occur, and `terraform_data.gone` is a plain `delete` with
+  `action_reason: delete_because_no_resource_config`. Deletes of unconfigured resources are refused in either mode
+  until the S3 source scan exists (`ExclusionOptions.removedBlockScan`). ARCHITECTURE.md is updated.
+- Plan JSON does not describe locals. `config-graph` models them as one opaque node per module that depends on
+  everything in the module; any resource referencing a local is excluded whenever something in its module (or
+  upstream of it) is. Provider configurations are not followed; the verification round catches what that misses.
+
+Decisions taken conservatively where ARCHITECTURE.md was underspecified:
+
+- Plan format versions accepted: exactly 1.0, 1.1, 1.2. Action lists accepted: the six single actions and the two
+  replace orders; anything else refuses the plan. `errored: true` refuses it.
+- `maxDestroy` (preconditions and tiers) counts deletes plus replaces; `changes` counts create, update, delete,
+  replace and forget; `read` and `no-op` are not changes and are not fingerprinted.
+- Scopes, deny rules, tiers and allow-lists match exactly (errtraq style, no wildcards). `modules` entries are `root`
+  or a module path without instance keys and include nested modules.
+- Fingerprints mask sensitive values (so a changed secret does not change the fingerprint) and render unknowns as
+  `U` whether `after` omits the attribute or holds a placeholder.
+- The job state machine adds `gate.opened` (PLANNED to AWAITING_APPROVAL), `apply.queued` (an auto job's ARMED to
+  WAITING_LEASE with phase `apply`) and `plan.applied` (a plan job's ARMED to SUCCEEDED once an apply job applied it);
+  ARCHITECTURE.md listed only the statuses.
+- Preconditions: change windows are not modelled yet (TODO(S3)). A request's `allowedRefs` / `allowedModules` must
+  be within the stack's; anything outside is an issue and is dropped from the merged result.
+- `~> 1` reads as `>= 1.0.0, < 2.0.0`. A prerelease may only be named by an exact constraint; a prerelease version
+  satisfies a set only if an exact constraint names it.
+- Exclusion verification: a targeted plan that changes an instance absent from the analysed plan is refused at
+  once; a slipped instance extends the exclusion through the graph, then widens to targets in the same or an
+  enclosing module, for at most 3 rounds.

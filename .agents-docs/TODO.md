@@ -1,7 +1,12 @@
 # TODO
 
-- S1: the Store, Orchestrator, Executor, Source, Blob, Vault, Notifier and Reviewer port interfaces in
-  `packages/core/src/ports.ts`, and their contract suites in `packages/testing`.
+- S4/S6 (moved from S1, which was scoped to pure domain logic): the Store, Orchestrator, Executor, Source, Blob, Vault,
+  Notifier and Reviewer port interfaces in `packages/core/src/ports.ts`, and their contract suites in
+  `packages/testing`.
+- S3: source scan of the stack's `.tf` / `.tf.json` files for `removed` blocks with provisioners, fed to
+  `analyzeProvisioners` as `removedBlockScan`; until then every delete of an unconfigured resource is refused.
+- S3: optionally recover provisioner `when` and locals from the same scan to make exclusion less conservative.
+- S3: change windows in the preconditions schema and merge.
 - S2: the Seifert token claim set and the `seifert` issuer preset (`packages/core/src/seifert-jwt.ts`).
 - S4: replace `infra/modules/aws/dynamodb`'s errtraq schema (`indexes.json`, the `META|schema` item, the store
   and KV table names) and `s3`'s errtraq prefixes and lifecycle rules with Seifert's.

@@ -376,16 +376,21 @@ still applies; the plan must not be `STALE`.
 ### Provisioners
 
 All provisioners (`local-exec`, `remote-exec`, `file`) are prohibited by default. The check reads the configuration
-recorded in the plan JSON, which covers every module, including remote ones, and destroy-time provisioners. Provisioners
-cannot be produced by `dynamic` blocks, so nothing is hidden from it.
+recorded in the plan JSON, which covers every module, including remote ones. Provisioners cannot be produced by
+`dynamic` blocks, so nothing in a resource block is hidden from it.
+
+Verified in S1 against Terraform 1.15.8 (plan format 1.2): a resource's `provisioners` list carries only each
+provisioner's `type` and `expressions`. **`when` is not exposed**, so Seifert cannot tell creation-time from
+destroy-time provisioners and treats every provisioner as possibly both.
 
 Two modes per stack. A request may switch `exclude` to `reject`, never the reverse:
 
 - **`exclude` (default).** Provisioners run only on create (and on destroy for `when = destroy`), so only instances
-  whose planned action would trigger one need excluding:
+  whose planned action could trigger one need excluding:
   1. Full plan, saved for analysis only, never applied.
-  2. Offending instances: a prohibited provisioner and an action of `create` or `replace` (creation-time), or `delete`
-     or `replace` (destroy-time).
+  2. Offending instances: a resource with a prohibited provisioner and an action of `create`, `replace` or `delete`
+     (since `when` is not visible, every provisioner may be creation-time or destroy-time). Updates, no-ops and
+     forgets never trigger one.
   3. Add everything that depends on them, directly or indirectly, from the references in the plan's configuration.
   4. Re-plan with `-target` for every changing instance not excluded. This targeted plan is the one reviewed, approved,
      fingerprinted and applied.
@@ -399,8 +404,14 @@ Two modes per stack. A request may switch `exclude` to `reject`, never the rever
 - **`reject`.** Any offending instance fails the plan with `PRECONDITION_FAILED`.
 
 Admin exceptions name exact resource addresses and provisioner types and can require an obligation; the approval view
-shows the provisioner's command. `removed` blocks with destroy-time provisioners are rejected unless the plan JSON is
-confirmed to expose them reliably (to be verified in S1).
+shows the provisioner's command.
+
+`removed` blocks: verified in S1, **the plan JSON does not expose them at all**. A resource removed through a
+`removed` block that carries a destroy-time provisioner appears only as a `delete` with
+`action_reason: delete_because_no_resource_config`, exactly like a resource whose block was simply deleted. So a delete
+of a resource with no configuration is refused in either mode until a source scan of the stack's `.tf` files (S3)
+lists the `removed` blocks that carry provisioners. With that scan, deletes it names are refused and the others
+proceed.
 
 Defense in depth: the runner image is distroless (no `/bin/sh`), so a default `local-exec` fails even if the check had a
 bug. An `interpreter` pointing at a binary that does exist is caught only by the check. Per-job network egress allows
@@ -631,7 +642,7 @@ to destroy its table, its KMS keys and the audit bucket.
 | S0 | Workspace, layering check, quality gate; fork the provisioner (`infra-gen`, deployment model, schema, validation mechanics), `aws-signing`, signer adapters, and the HCL modules listed above |
 | S1 | `core` domain: job state machine, plan JSON schema, fingerprints and tiers, preconditions and merge, provider allow-list, provisioner exclusion (pure); confirm the `removed`-block behavior against real Terraform output |
 | S2 | Auth: forked verifier, issuers and presets, grants, scopes, `proxyAuth` (plus `aws-verified-access`), principal canonicalization and actors |
-| S3 | Runner: deadline supervisor, Terraform driver, credentials endpoint, environment scrubbing, redaction, runner image with mirror; settle the multi-slot credential mechanism |
+| S3 | Runner: deadline supervisor, Terraform driver, credentials endpoint, environment scrubbing, redaction, runner image with mirror; settle the multi-slot credential mechanism; source scan for `removed` blocks with provisioners |
 | S4 | Store and scheduler: DynamoDB and SQLite adapters, queue, lease, fencing, staleness; contract suites, plus a concurrency test asserting applies never overlap |
 | S5 | Sources: GitHub App and versioned S3; generator steps |
 | S6 | API, Step Functions orchestrator, ECS executor end to end; deployment modules; verify that Step Functions stops ECS tasks and CodeBuild builds on timeout and abort |
