@@ -1,0 +1,16 @@
+node_modules/
+dist/
+*.tsbuildinfo
+coverage/
+.pnpm-store/
+
+.seifert/
+infra/generated/
+
+.env.local
+.env.*.local
+
+.agents-workspace/
+
+.DS_Store
+Thumbs.db

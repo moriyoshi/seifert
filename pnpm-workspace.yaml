@@ -1,0 +1,9 @@
+packages:
+  - packages/*
+  - packages/adapters/*
+  - packages/platforms/*
+# Install scripts run only for packages listed here with `true`.
+allowBuilds:
+  esbuild: true
+# Do not resolve versions published less than a day ago (supply-chain hardening; minutes).
+minimumReleaseAge: 1440

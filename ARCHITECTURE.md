@@ -1,0 +1,662 @@
+# Seifert architecture
+
+## Context
+
+Seifert runs Terraform on behalf of its users. A user, a CI job or an automation asks Seifert to plan or apply a
+registered stack. Seifert pulls the stack's source itself, runs Terraform on an ephemeral executor (AWS Lambda, ECS
+Fargate or CodeBuild), enforces timeouts and preconditions, collects the approvals the stack's policy requires (from
+humans and AI reviewers), and applies exactly the plan that was approved.
+
+The control plane owns every piece of state. Clients send requests and read results; they never upload code, choose
+where source comes from, or keep job state. Many users and pipelines can work on the same stacks at once. Seifert
+serializes changes to each stack, invalidates plans that went stale, and keeps an audit trail that ties every change to
+the identity that requested it and the identities that approved it.
+
+Founding decisions:
+
+- **Language:** TypeScript everywhere, the runner included (Node `^22.18.0 || >=23.6.0`, strict, ESM only). Go was
+  considered for the runner and not chosen; see [Security posture](#security-posture).
+- **Model:** Seifert follows [errtraq](https://github.com/moriyoshi/errtraq)'s design: ports and adapters, one typed
+  deployment config that drives both runtime wiring and the generated Terraform, JWT-only authentication with issuers,
+  grants and identity-aware proxies.
+- **Provisioner:** errtraq's infra provisioner (stack model, validation, Terraform generator, HCL modules) is **forked**
+  (copied) into this repository. It is not a shared package and nobody plans to extract one; the two copies may drift
+  apart. See [Deployment config and infra generation](#deployment-config-and-infra-generation).
+- **First target:** Terraform on AWS. Other IaC tools and clouds are out of scope until requested.
+- **Oganesson:** the dashboard is built as an [Oganesson](https://github.com/moriyoshi/oganesson) single binary. The
+  design does not rely on the open upstream issues (#14 durable SQLite, #17 plain server entries, #21 startup hook and
+  scheduler). See [Dashboard](#dashboard).
+
+### Terminology
+
+| Term | Meaning |
+|---|---|
+| **Deployment** | One installation of Seifert itself, described by a deployment config (`defineDeployment`). In errtraq this is called a "stack"; Seifert renames it to avoid the clash below. |
+| **Stack** | A Terraform root that Seifert manages, registered in the stack registry with its source, target, policy and limits. |
+| **Job** | One execution: a plan, an apply, or (for `auto`) plan, gate and apply in one workflow. |
+| **Plan** | The saved result of a plan job: `plan.bin`, its JSON, hashes and fingerprints. Applies reference plans. |
+| **Principal** | The canonical identity behind a verified token or proxy assertion. |
+| **Obligation** | One approval requirement that a plan must meet before it can be applied. |
+| **Slot** | Cloud access an apply needs that an approver must lend with their own temporary credentials. |
+
+## Layering
+
+```
+L4  Entrypoints      lambda handlers (api, orchestrator steps) | runner container entry | dashboard (oganesson) | standalone node server
+L3  Apps (Hono)      api app | dashboard BFF app | orchestrator step handlers | runner job program
+L2  Core services    auth & grants, policy, scheduler (queue/lease/fencing), plan analysis, preconditions,
+                     provisioner exclusion, approvals (obligations/quorum/carry-over), credential slots, audit
+L1  Ports            Store, Orchestrator, Executor, Source, Blob, Vault, Notifier, Reviewer, Signer; Clock/Id/Logger
+L0  Adapters         dynamodb/sqlite · step-functions/in-process · lambda/ecs/codebuild/local-docker ·
+                     github-app/s3-versioned · s3/fs · kms-envelope/local-key · eventbridge/github-pr/slack · lambda/http · aws-kms/secret
+```
+
+Rules, as in errtraq:
+
+- `core` and `http` use only Web-standard APIs (fetch, WebCrypto, streams, URL, TextEncoder): no `node:*` imports, no
+  Node globals, no cloud SDKs. They have to run on Node, on Lambda and inside Oganesson.
+- Adapters depend on `core`, never on each other. Platforms compose adapters; nothing imports from a platform.
+- Every adapter package exports exactly `manifest`, `create(config, bindings)` and `infra`. An adapter is not done until
+  the matching contract suite in `packages/testing` passes against it.
+- No silent degradation: a combination an adapter or platform cannot support is rejected at validation with a message
+  that names the setting's path (for example, an `executor: lambda` stack whose `maxTimeout` exceeds 15 minutes).
+- `scripts/check-layering.mjs` enforces the import rules.
+
+The runner is the exception to the Web-standard rule: it is a Node program by design (it spawns `terraform`, handles
+signals and serves a loopback credentials endpoint). It lives in `packages/runner` and may import `node:*`, but it uses
+`core` for everything that is policy rather than process management.
+
+## Repository layout (pnpm workspace)
+
+```
+packages/
+  core/            domain types, ports, services: auth & grants, policy, scheduler, plan analysis, preconditions,
+                   approvals, credential slots; deployment-config schema and model (forked from errtraq)
+  http/            Hono apps: api, dashboard BFF, orchestrator step handlers
+  runner/          the job program: deadline supervisor, terraform driver, credentials endpoint, env scrubbing
+  testing/         port contract suites + fakes (vitest)
+  cli/             `seifert` CLI: API client (plan/apply/approve/...), token acquisition, and the operator
+                   commands (validate, build, infra generate) over the deployment config
+  infra-gen/       deployment config -> Terraform root (main.tf.json + tfvars.json)   [forked]
+  aws-signing/     fetch-based SigV4 (Web-standard; works inside Oganesson)          [forked]
+  ui/              dashboard SPA (Vite + React)
+  adapters/
+    store-dynamodb/ store-sqlite/
+    orchestrator-sfn/ orchestrator-inprocess/
+    executor-lambda/ executor-ecs/ executor-codebuild/ executor-local-docker/
+    source-github-app/ source-s3/
+    blob-s3/ blob-fs/
+    vault-kms/ vault-local/
+    notifier-eventbridge/ notifier-github-pr/ notifier-slack/
+    reviewer-lambda/ reviewer-http/
+    signer-aws-kms/ signer-secret/                                                  [forked]
+  platforms/
+    aws/           control plane on Lambda + Step Functions + DynamoDB + S3 + KMS
+    oganesson-ecs/ dashboard binary on ECS Fargate behind an ALB / Verified Access
+    standalone/    one Node process for local development (not Oganesson)
+images/runner/     Dockerfile: distroless Node, pinned terraform, provider filesystem mirror
+infra/modules/aws/<component>/   hand-written HCL (forked set + Seifert's own)
+deployments/       example deployment configs
+```
+
+## Components
+
+```
+ GitHub Actions / CLI ── Bearer JWS ──▶ API Gateway ──▶ api (Lambda)
+ Browser ── IAP ──▶ ALB / Verified Access ──▶ dashboard (Oganesson on Fargate) ──▶ same core services
+                                                   │
+                      DynamoDB (jobs, queue, leases, plans, approvals, credentials, audit)
+                      S3 (plans, logs index, results)   KMS (vault, signer)
+                                                   │
+ api / dashboard ── StartExecution ──▶ Step Functions (one execution per job)
+      Prepare ─▶ Enqueue ─▶ WaitForLease ─▶ RunExecutor(.sync) ─▶ [ApprovalGate] ─▶ ... ─▶ Finalize
+                                                   │
+                         Lambda Invoke | ECS RunTask.sync | CodeBuild StartBuild.sync
+                                                   │
+                         seifert-runner: pull pinned source, checks, terraform, artifacts
+```
+
+- **api** verifies tokens, authorizes the request against the registry, resolves and pins sources, writes the job and
+  starts its Step Functions execution. It never runs Terraform.
+- **Step Functions** owns each job's lifecycle: queueing, the stack lease, the executor call with its timeout, the
+  approval gate, and releasing the lease on every exit path through Catch blocks.
+- **runner** is one container image used by all three executors (as a Lambda container image, an ECS task and a
+  CodeBuild custom image). It reads its job, does the work, writes progress and artifacts, and exits.
+- **dashboard** is the human interface. It is a separate entry point over the same core services and never accepts
+  Bearer tokens.
+
+## Ports
+
+| Port | Responsibility | Adapters |
+|---|---|---|
+| `Store` | Jobs, queue entries, leases, plans, approvals, credential records, audit events. Conditional writes are part of the contract. | `store-dynamodb`, `store-sqlite` (standalone) |
+| `Orchestrator` | Start a job workflow, resume a waiting gate, stop a job. | `orchestrator-sfn`, `orchestrator-inprocess` (standalone) |
+| `Executor` | `start(job)`, `status(handle)`, `cancel(handle)`, and a manifest stating `maxTimeout`, disk and network capabilities. | `executor-lambda`, `executor-ecs`, `executor-codebuild`, `executor-local-docker` |
+| `Source` | `resolve(ref) -> pinned version` at submit time; `fetch(pinned) -> tarball` in the runner. | `source-github-app`, `source-s3` |
+| `Blob` | Plan files, plan JSON, results, redacted logs. | `blob-s3`, `blob-fs` |
+| `Vault` | Encrypt and decrypt short-lived secrets (approver credentials, GitHub installation tokens) bound to an encryption context. | `vault-kms`, `vault-local` |
+| `Notifier` | Deliver approval and job events. At least once. | `notifier-eventbridge`, `notifier-github-pr`, `notifier-slack` |
+| `Reviewer` | Managed AI reviewer: given a redacted review bundle, return a schema-checked verdict. | `reviewer-lambda`, `reviewer-http` |
+| `Signer` | ES256 signing for Seifert-issued tokens (later: machine clients). | `signer-aws-kms`, `signer-secret` |
+
+Port semantics that are part of the contract:
+
+- Job status transitions are compare-and-set on `(status, version)` and carry the stack's fencing token.
+- Lease acquisition is a single conditional write; only the head of the stack's queue may acquire.
+- `Source.resolve` returns an immutable reference (commit SHA, S3 `versionId`); `fetch` refuses anything else.
+- `Executor.cancel` must lead to the runner's graceful-stop path when the runner is alive.
+- Notifier and reviewer calls are idempotent on `(event id)` and `(plan id, reviewer id)`.
+
+## Authentication
+
+The model is errtraq's, with the verifier, grant matcher and proxy verification forked from it.
+
+- **JWT only.** Every API caller sends `Authorization: Bearer <JWS>`. There are no opaque API tokens.
+- **Issuers.** The deployment trusts a list of issuers (`issuers`, at most 20, distinct). A token is verified by the one
+  entry whose `issuer` equals its `iss`, with that entry's keys and rules only; an unknown `iss` is a 401. Each entry has
+  `audience` (required), `jwksUri` or `jwks` (discovery by default), `algorithms` (RS256, ES256, PS256; never `none` or
+  `HS*`), `maxLifetimeSec`, `clockSkewSec` and `notBefore`. Presets: `github-actions`, `gitlab`, and `seifert` (tokens
+  Seifert signs itself, later).
+- **Verification** is WebCrypto only. Keys are cached per instance for the response's max-age (clamped 5 min to 24 h); an
+  unknown `kid` refetches at most once, fetches are limited to one per 60 s, and failures fail closed.
+- **Identity-aware proxies** (`proxyAuth`, dashboard entry point only): presets `aws-alb` (bound by `signer`, the ALB
+  ARN), `aws-verified-access` (new in Seifert), `google-iap`, `cloudflare-access`, `pomerium`, `generic`. The proxy
+  source is tried first and a failed assertion is final (no fallback to Bearer). The dashboard entry point refuses Bearer
+  tokens; the API entry point refuses proxy assertions.
+- **GitHub Actions** obtains a token from `ACTIONS_ID_TOKEN_REQUEST_URL` with the deployment's audience (the workflow needs
+  `permissions: id-token: write`). Humans on the CLI use their IdP's device-code flow.
+
+### Principals
+
+A verified credential becomes a `Principal`:
+
+```ts
+{ kind: "oidc" | "proxy" | "seifert", issuer, subject, canonicalId, actor: "human" | "ai" | "workload" | "unknown", claims }
+```
+
+- **`canonicalId`** comes from per-issuer mapping rules (for example the normalized verified email, or
+  `gha:repo/<repository_id>` for GitHub Actions). The same person signing in through the CLI and through the IAP gets the
+  same `canonicalId`, so separation of duties holds across channels. Audit records keep both the canonical ID and the
+  raw claims.
+- **`actor`** comes from `actors` rules in the deployment config (grant-style claim matches). A principal's own claims
+  never declare it. A principal that matches no rule is `unknown` and cannot approve.
+- **Groups** may be missing from proxy assertions. An optional directory resolver (Google Directory, Okta, Entra Graph)
+  adds them with a short cache; the audit log records which claims were resolved rather than asserted.
+
+## Authorization
+
+Grants use errtraq's matching rules: `claim` (a key or a path of at most 5 segments) and `value` (string, number or
+boolean), exact and type-strict, no wildcards; an array claim matches when it contains the value; `all` adds further
+conditions; `email` matches case-insensitively and only when verified. Matching grants are unioned.
+
+```ts
+grants: [
+  { claim: "repository_id", value: "123456789", stacks: ["prod-network"], scopes: ["plan:create"] },
+  {
+    claim: "repository_id", value: "123456789",
+    all: [
+      { claim: "ref", value: "refs/heads/main" },
+      { claim: "environment", value: "production" },
+      { claim: "job_workflow_ref", value: "org/infra/.github/workflows/apply.yml@refs/heads/main" },
+    ],
+    stacks: ["prod-network"],
+    scopes: ["apply:create"],
+  },
+  { claim: "groups", value: "platform-admins", stacks: ["*all"], scopes: ["stack:read", "job:cancel", "stack:unlock"] },
+]
+```
+
+`stacks` lists exact stack names; the reserved token `*all` means every stack. Policy should match on immutable claims
+(`repository_id`, `repository_owner_id`), not names that can be renamed and taken over.
+
+Scopes:
+
+| Scope | Allows | Implies |
+|---|---|---|
+| `stack:read` | Stack status, jobs, plans (redacted), approval matrices, audit for the stack | |
+| `plan:create` | Submit plan jobs | `stack:read` |
+| `apply:create` | Submit applies of approved plans, and `auto` jobs | `stack:read` |
+| `plan:review` | Read the full review bundle, including AI verdicts and per-obligation scopes | `stack:read` |
+| `plan:approve` | Approve, reject or withdraw (eligibility per obligation is checked separately) | `plan:review` |
+| `credentials:supply` | Fill credential slots (eligibility per slot is checked separately) | |
+| `job:cancel` | Cancel a job | `stack:read` |
+| `stack:unlock` | Clear `NEEDS_ATTENTION` and run a force-unlock job | never implied |
+| `stack:admin` | Extend approval timeouts and other administrative actions | never implied |
+
+Extra rules for applies from GitHub Actions: a stack may set `requireSourceShaClaim`, in which case the pinned commit SHA
+must equal the token's `sha` claim, so a workflow can only apply the commit it is running on.
+
+## Stack registry
+
+Stacks are defined server-side, never in requests. The registry is a document compiled and validated by the CLI from
+its source (TypeScript or YAML in an admin-owned repository) and delivered as a content-addressed S3 object by the
+deployment's generated Terraform. A registry change is therefore a change to Seifert's own deployment, and it goes
+through the same review and apply process as any other stack (see [Self-management](#self-management)). Issuers,
+`proxyAuth` and `actors` live in the deployment config and travel as environment values, subject to the same size
+budget check as errtraq's.
+
+A stack entry:
+
+```yaml
+prod-network:
+  source: { type: github, repoId: 123456789, repo: org/infra, path: envs/prod/network }
+  # or: { type: s3, bucket: infra-src, prefix: prod/network/ }
+  generator: null                  # or { tool: errtraq, version: "x.y.z", stackFile: deploy/stack.ts }
+  terraform: { version: "1.10.5" }
+  executor: ecs
+  maxTimeout: 45m
+  queueTimeout: 10m
+  target: { accountId: "111111111111", region: ap-northeast-1, roleArn: arn:aws:iam::111111111111:role/seifert-target }
+  planAccess: { roleArn: arn:aws:iam::111111111111:role/seifert-plan }     # read-only
+  variables: { image_tag: { type: string, pattern: '^v\d+\.\d+\.\d+$' } }   # the only inputs a request may set
+  providers: { allow: [] }         # added to the deployment default
+  provisioners: { mode: exclude, allow: [] }
+  preconditions: { ... }
+  approval: { ... }
+  credentials: { slots: [] }
+  plans: serialize                 # | parallel | coalesce
+```
+
+## Sources
+
+Requests reference a stack and a `ref` or `sha`. They never carry a URL, a path or code. This matters because the runner
+holds the target's credentials: if a client could choose the source, it could run arbitrary Terraform with them.
+
+- **Resolution at submit time.** The API resolves the reference to an immutable version and stores it on the job:
+  - GitHub: ref to commit SHA through a GitHub App installation token, read-only, scoped to the registered repository.
+  - S3: key to `versionId`; the bucket must have versioning enabled and the stack's prefix is fixed.
+- **Fetch in the runner.** The orchestrator's Prepare step mints a fresh installation token and stores it in the vault
+  under the job's encryption context; the runner decrypts it, fetches the tarball at the pinned SHA, and verifies the
+  content hash against the job record.
+- **Applies** reuse the pinned source of the plan they apply.
+- **Generators.** A stack may declare a generator step, pinned in the registry: the runner pulls the source, runs the
+  generator in the sandbox (for example `errtraq infra generate` on an errtraq stack file), and plans the generated root.
+  The generator's version is part of the plan record. Errtraq never runs `terraform apply`; this is how Seifert applies
+  errtraq deployments.
+
+## Jobs, queueing and concurrency
+
+DynamoDB, single table:
+
+| Item | Key | Purpose |
+|---|---|---|
+| Job | `JOB#<id>` | Status, version, principal snapshot, stack, pinned source, effective limits, artifact pointers, warnings |
+| Queue entry | `STACK#<name>` / `Q#<submittedAt>#<id>` | FIFO order per stack |
+| Lease | `STACK#<name>` / `LEASE` | `jobId`, `expiresAt`, `fencingToken` (monotonic) |
+| Stack state | `STACK#<name>` / `STATE` | `NEEDS_ATTENTION`, last applied SHA, excluded-changes count |
+| Plan | `PLAN#<id>` | Hashes, change-set and per-obligation fingerprints, tier, obligations, approval state, `valid` |
+| Approval | `APPROVAL#<decisionId>` | Append-only decision records |
+| Credential | `CRED#<planId>#<slot>` | Vault ciphertext, principal, caller ARN, expiry; TTL at expiry |
+| Audit | `AUDIT#<stack>` / `<ts>#<id>` | Append-only, exported to S3 with Object Lock |
+
+- **Serialization.** Only the head of a stack's queue may take the lease, by conditional write
+  (`attribute_not_exists OR expiresAt < now`). `expiresAt` is set to the job's hard deadline plus the backstop margin at
+  acquisition, so no heartbeat is needed: the deadline is known in advance.
+- **Fencing.** Every status write carries the fencing token. A runner whose lease has expired cannot overwrite newer
+  state.
+- **Plans** serialize by default. `parallel` runs plans with `-lock=false` outside the lease. `coalesce` replaces an older
+  queued plan for the same SHA with the newer one.
+- **Staleness.** When an apply succeeds, every other `PLANNED` plan of the stack becomes `STALE` and its approvals stop
+  counting (subject to [carry-over](#carry-over)). Terraform's own stale-plan check stays as a second guard.
+- **Lost locks.** If a runner may have died while holding the Terraform state lock (hard timeout), the stack becomes
+  `NEEDS_ATTENTION`. New applies are blocked until someone with `stack:unlock` clears it; clearing runs a force-unlock job
+  with the lock ID the runner recorded.
+- **Runner writes.** The runner writes progress, warnings and artifact pointers only. Its IAM session is tagged with its
+  job ID, and DynamoDB and S3 permissions are limited to that job's keys by `dynamodb:LeadingKeys` and prefix conditions
+  on the tag. Status transitions belong to the orchestrator.
+
+Statuses:
+
+```
+QUEUED → WAITING_LEASE → STARTING → RUNNING → PLANNED → AWAITING_APPROVAL → AWAITING_CREDENTIALS → ARMED → (apply job) → SUCCEEDED
+terminal: FAILED | PRECONDITION_FAILED | TIMED_OUT | CANCELLED | STALE | REJECTED | APPROVAL_EXPIRED
+          | CREDENTIALS_EXPIRED | NO_APPLICABLE_CHANGES
+```
+
+## Timeouts
+
+Killing Terraform mid-apply can leave the state lock held and the state unwritten, so timeouts have three layers:
+
+1. **Soft deadline in the runner** (`deadline - grace`, grace 2 min by default): SIGINT to Terraform. The first
+   interrupt is graceful: in-flight operations finish, state is written, the lock is released.
+2. **Hard deadline in the runner:** a second SIGINT, then SIGKILL to the process group. The runner records `TIMED_OUT`
+   and whether the lock may still be held, with the lock ID.
+3. **Backstop:** Step Functions `TimeoutSeconds` on the executor task, plus the executor's own limit (the Lambda
+   function timeout, CodeBuild `timeoutInMinutes`). ECS has no native limit, so it relies on Step Functions stopping the
+   task. That Step Functions stops the ECS task and the CodeBuild build on timeout and abort is to be verified in S6; the
+   runner's own deadlines hold regardless.
+
+```
+effectiveTimeout = min(request.timeout, stack.maxTimeout, executor.maxTimeout, minOverSlots(credentialExpiry) - now - margin)
+```
+
+`queueTimeout` bounds the time spent waiting for the lease. `-lock-timeout` is passed to Terraform.
+
+| Executor | Max runtime | Native hard limit | Notes |
+|---|---|---|---|
+| Lambda | 15 min | function timeout | small stacks; validation refuses `maxTimeout` above 15 min |
+| ECS Fargate | unlimited | none (Step Functions stops it) | default |
+| CodeBuild | 36 h | `timeoutInMinutes` | long applies |
+
+## Preconditions and safety checks
+
+Preconditions come from the stack config. A request may only tighten them; the merge takes the strictest value of each.
+
+**Before `init`:**
+
+- The caller identity of the plan or target role is in the stack's account and region.
+- The source SHA matches the job (and the token's `sha` claim when required); the ref is allowed.
+- `.terraform.lock.hcl` is present. Every provider in it is on the allow-list, within its version range.
+- A remote backend is configured (local state is refused: executors are ephemeral). The stack is not `NEEDS_ATTENTION`.
+- Optional change windows and required job tags.
+
+**`init`:** `terraform init -lockfile=readonly`, installing providers only from the filesystem mirror in the runner
+image (no `direct` installation); checksums are checked against the lock file. After init, the selected providers are
+checked against the allow-list again.
+
+**After `plan`** (on `terraform show -json`):
+
+- `maxDestroy`, `maxReplace`, `maxChanges`; deny rules by type, address and action; allowed module paths;
+  `expectNoChanges` (drift check).
+- Provisioner rules (below).
+- The plan JSON `format_version` must be one the zod schema in `core` knows; an unknown version is refused.
+
+**Before `apply`:** the saved plan's SHA-256 must match the record; the plan-phase checks run again, so a tightened policy
+still applies; the plan must not be `STALE`.
+
+### Provider allow-list
+
+- Exact source addresses with optional version ranges; no wildcards.
+- The deployment default is `registry.terraform.io/hashicorp/aws`, `hashicorp/random`, `hashicorp/time`,
+  `hashicorp/tls`, plus the built-in `terraform.io/builtin/terraform`. A stack adds others itself (`archive`, `null`
+  and so on). `local`, `http` and `external` can be added only together with a required security obligation.
+- A provider outside the list is always a rejection (`PRECONDITION_FAILED`, naming the provider and the module that
+  requires it). There is no exclude mode for providers: Terraform cannot initialize without them, and providers such as
+  `external` run code during `plan`.
+- The runner image's mirror is built from the union of all stacks' allow-lists.
+
+### Provisioners
+
+All provisioners (`local-exec`, `remote-exec`, `file`) are prohibited by default. The check reads the configuration
+recorded in the plan JSON, which covers every module, including remote ones, and destroy-time provisioners. Provisioners
+cannot be produced by `dynamic` blocks, so nothing is hidden from it.
+
+Two modes per stack. A request may switch `exclude` to `reject`, never the reverse:
+
+- **`exclude` (default).** Provisioners run only on create (and on destroy for `when = destroy`), so only instances
+  whose planned action would trigger one need excluding:
+  1. Full plan, saved for analysis only, never applied.
+  2. Offending instances: a prohibited provisioner and an action of `create` or `replace` (creation-time), or `delete`
+     or `replace` (destroy-time).
+  3. Add everything that depends on them, directly or indirectly, from the references in the plan's configuration.
+  4. Re-plan with `-target` for every changing instance not excluded. This targeted plan is the one reviewed, approved,
+     fingerprinted and applied.
+  5. Check it again; if an offending instance slipped in, extend the excluded set and repeat, up to a fixed number of
+     rounds, then fail.
+  6. If everything was excluded, the result is `NO_APPLICABLE_CHANGES` with warnings.
+
+  Warnings go to the job result, the plan view, the approval matrix (approvers see what is left out), PR comments, CLI
+  output and events. The stack keeps a standing "N excluded changes pending" warning. Root outputs that depend on
+  excluded resources are not updated; that is reported too.
+- **`reject`.** Any offending instance fails the plan with `PRECONDITION_FAILED`.
+
+Admin exceptions name exact resource addresses and provisioner types and can require an obligation; the approval view
+shows the provisioner's command. `removed` blocks with destroy-time provisioners are rejected unless the plan JSON is
+confirmed to expose them reliably (to be verified in S1).
+
+Defense in depth: the runner image is distroless (no `/bin/sh`), so a default `local-exec` fails even if the check had a
+bug. An `interpreter` pointing at a binary that does exist is caught only by the check. Per-job network egress allows
+only AWS endpoints and the source host, so `remote-exec` and `file` cannot connect.
+
+## Runner
+
+The runner is a Node program bundled into one file (esbuild) and shipped in `images/runner` on a distroless Node base
+image with a pinned `terraform` and the provider mirror. The image contains no `node_modules` and no shell.
+
+Steps: load the job, fetch the pinned source, run the generator if any, pre-init checks, `init`, `plan`, analysis and
+exclusion, upload artifacts; or, for an apply: fetch, verify the plan hash, re-check, `apply`, upload results.
+
+- **Deadline supervisor.** Owns the Terraform child process (spawned in its own process group) and the soft and hard
+  deadlines. It is covered by a contract test with a fake `terraform` that ignores SIGINT.
+- **Plan JSON.** Parsed with a zod schema covering the parts Seifert reads (`resource_changes`, actions, `before`,
+  `after`, `after_unknown`, sensitivity markers, `configuration` with provisioners and references, `format_version`).
+- **Credentials never reach Terraform as raw values.**
+  - The runner serves credentials on a loopback container-credentials endpoint and sets only
+    `AWS_CONTAINER_CREDENTIALS_FULL_URI` and `AWS_CONTAINER_AUTHORIZATION_TOKEN` for Terraform. Functions such as
+    `file("/proc/self/environ")` are evaluated during `plan` and their values reach the plan JSON; with this design they
+    can only reveal a loopback URL and a token that are useless outside the sandbox. The `http` provider is not allowed,
+    so configuration cannot call the endpoint itself.
+  - The runner strips its own credentials (the Lambda function role's `AWS_*` variables, the ECS task-role URI,
+    CodeBuild's equivalents) from Terraform's environment.
+  - Stacks with several credential slots need different credentials per provider alias. The mechanism (named profiles
+    with a credential helper, without reintroducing a shell) is to be settled in S3.
+- **Redaction.** Output and artifacts are scanned for credential patterns and known secret values; a match aborts the
+  job. `TF_LOG` is forced off.
+- **Target access.** For plans, the runner assumes the stack's read-only `planAccess` role. For applies, it assumes the
+  target role, or uses approver-lent credentials through the slots. Every session sets `SourceIdentity` to the
+  requester's (or approver's) canonical principal and tags `seifert:job`, `seifert:stack`, `seifert:plan`.
+
+## Approvals
+
+Approvals are a server-side gate between `PLANNED` and an apply. Principles:
+
+- An approval covers one exact plan: the hash of `plan.bin`, the source SHA, the effective preconditions.
+- Approvals are on top of preconditions, never instead of them. No approver can override a failed check.
+- The risk tier and the set of obligations are computed deterministically from the plan; an AI verdict never decides
+  which obligations apply.
+- Decisions are append-only.
+
+### Obligations and stages
+
+```yaml
+approval:
+  timeout: 48h
+  approvalTtl: 7d
+  separationOfDuties: true          # requester (and optionally commit/PR author) cannot approve
+  replanOnStale: true
+  stages:
+    - name: automated-review
+      obligations:
+        - { id: ai-review, scope: all, require: { ai: 1, reviewers: [plan-reviewer] }, carryOver: false }
+    - name: owners
+      acceptEarly: true
+      obligations:
+        - { id: platform, scope: all, require: { human: 1, grants: [{ claim: groups, value: platform }] } }
+        - id: security
+          scope: { types: [aws_iam_role, aws_iam_policy, aws_kms_key, aws_security_group] }
+          require: { human: 1, grants: [{ claim: groups, value: security }] }
+        - id: dba
+          scope: { types: [aws_db_instance, aws_rds_cluster], actions: [update, replace, delete] }
+          require: { human: 2, distinctBy: team, grants: [{ claim: groups, value: dba }] }
+    - name: change-advisory
+      when: { tier: destructive }
+      obligations:
+        - { id: cab, scope: all, require: { human: 2, grants: [{ claim: groups, value: cab }] }, minWait: 1h }
+```
+
+- **Scope.** An obligation covers the changes its scope matches (type, address, module path, action, provider). It is
+  dropped when it matches nothing. Approvers see which changes they are approving.
+- **Quorum.** Counts by actor type (`human`, `ai`, `any`), `all_of` / `any_of`, `distinctBy: <claim>`, `exclusive`
+  (one principal cannot count towards two obligations). Eligibility uses the grant matcher.
+- **Defaults.** An AI can never be the only approver of a destructive tier. A rejection from an eligible approver
+  ends the plan as `REJECTED`, unless the obligation sets `rejectPolicy: count`.
+- **Stages** open in order; obligations inside a stage run in parallel. Notifications go out when a stage opens. With
+  `acceptEarly`, approvals given before a stage opens are held and count once it opens. Each stage may set its own
+  timeout and a `minWait`.
+- **Withdrawal** is possible until the apply starts.
+- **The evaluator** in `core` is a pure function of the plan, the policy and the decisions. It is table-tested and
+  property-tested.
+
+### Carry-over
+
+Applying one change makes other pending plans stale. To avoid collecting every approval again:
+
+- The **change-set fingerprint** is a hash of the normalized `resource_changes` (address, actions, before and after with
+  sensitive values masked and unknowns normalized). The **per-obligation fingerprint** covers only that obligation's
+  scope.
+- On re-plan, an obligation whose fingerprint is unchanged keeps its approvals; the decision records gain a link to the
+  new plan. Changed obligations reset and notify again. Obligations with `carryOver: false` always reset.
+- `carryOverRequiresSameSha` makes carry-over strict. The default is lenient (same fingerprint, any SHA).
+- Approvals expire after `approvalTtl` regardless.
+- Credentials never carry over.
+
+### AI reviewers
+
+- **Managed reviewers (push).** Seifert calls a configured `Reviewer` when a stage that needs one opens. It sends a
+  redacted, structured review bundle: the plan JSON with sensitive values masked, the change list, the tier, precondition
+  results, the excluded changes, stack metadata, and optionally the source diff since the last applied SHA. Untrusted
+  strings (names, tags, commit messages) are clearly fenced. The reviewer must return
+  `{ decision: approve|reject|abstain, risk, rationale, findings[] }`; malformed output counts as `abstain`.
+- **External agents (pull).** An agent calls the approvals API with its own JWS; it counts as `ai` when an `actors`
+  rule says so.
+- AI reviewers cannot fill credential slots.
+- Before an AI reviewer is allowed to count towards any obligation, it is run against an evaluation set of plans
+  (benign, destructive, prompt-injection-laden) kept in the repository.
+
+### The gate in Step Functions
+
+The gate is a loop over stages, each a `waitForTaskToken` state with the stage timeout. Every decision re-runs the
+evaluator; the API resumes the execution when a stage is decided. The stack lease is not held while waiting, unless the
+stack sets `holdLeaseDuringApproval` (with a maximum).
+
+## Approver-supplied credentials
+
+Credential slots let an apply run with access an approver lends, so Seifert itself needs no standing write access to the
+target.
+
+```yaml
+credentials:
+  slots:
+    - id: prod
+      accountId: "111111111111"
+      mode: assume                    # | direct
+      roleArn: arn:aws:iam::111111111111:role/seifert-apply-prod
+      suppliedBy: { obligations: [platform] }
+      actor: human
+      principalBinding: identity-center
+```
+
+- **Arming.** Credentials may come with an approval but are used only when every obligation is met and every slot holds
+  credentials that are still valid: `AWAITING_APPROVAL → AWAITING_CREDENTIALS → ARMED → apply`. Credentials that would
+  not last `minRemaining` are refused at arming. Armed jobs wait for the lease only until their credentials' deadline,
+  then go to `CREDENTIALS_EXPIRED`.
+- **`assume` mode** uses the approver's credentials only to call `sts:AssumeRole` into the slot role, with
+  `SourceIdentity` and Seifert's session tags. The target role's trust policy accepts only human principals (for example
+  Identity Center permission-set roles), never Seifert's own roles. Role chaining caps the session at **1 hour**; longer
+  applies need `direct` mode.
+- **Validation at submission:** `sts:GetCallerIdentity` (account must match), principal binding (the caller ARN must map
+  to the approver's canonical principal), a trial `AssumeRole` in `assume` mode, and the expiry check.
+- **Storage:** the vault encrypts with KMS under the context `{jobId, planId, slot, principal}`. The key policy lets only
+  the runner role decrypt, with the condition `kms:EncryptionContext:jobId == ${aws:PrincipalTag/seifert:job}`. The API
+  can encrypt but never decrypt. Records carry a TTL at the credential's expiry and are deleted on completion, rejection,
+  withdrawal, staleness or cancellation.
+- **Supplying credentials:** the CLI (`seifert approve --with-credentials`) through the AWS SDK credential chain, or a
+  dashboard drop code that the CLI redeems, so secrets never pass through the browser. Pasting into the dashboard is
+  opt-in per stack.
+- **Plans** use the stack's standing read-only role by default. Read slots filled by the requester are an option for
+  sensitive accounts.
+- **Later:** session policies derived from the plan (a coarse deny of untouched services) as a further reduction.
+
+## Dashboard
+
+- **Build.** A Vite + React SPA and a Hono BFF, compiled by Oganesson into one Go binary with the assets embedded. It
+  runs on ECS Fargate behind an ALB (OIDC authentication) or AWS Verified Access, and the dashboard platform verifies the
+  proxy assertion itself.
+- **Designed around the open Oganesson issues:**
+  - #17 (plain server entries): the project carries a trivial `vite build --ssr` entry so Oganesson detects the BFF as a
+    server program. Remove it when #17 lands.
+  - #21 (startup hook and scheduler): the dashboard does no background work. Everything time-based (approval timeouts,
+    credential expiry, notifications) lives in Step Functions, DynamoDB TTL and EventBridge.
+  - #14 (durable SQLite): the dashboard keeps no local state. The standalone platform runs on Node, not Oganesson.
+  - Oganesson creates a fresh VM per request, so log streaming uses cursor polling, not long-lived connections.
+- **Fallback.** The BFF is ordinary Hono over `core`, so the same code can be deployed as a Node Lambda behind the ALB by
+  switching the platform in the deployment config.
+- **Security.**
+  - Writes need `X-Seifert-Csrf: 1` and a JSON content type. Credentialed CORS is never enabled.
+  - Approve and reject requests carry the plan hash and obligation fingerprints the page displayed, and are refused if
+    they no longer match.
+  - Approve, reject, unlock and cancel need recent authentication (`auth_time` or `iat` within N minutes). WebAuthn
+    confirmation is optional for destructive tiers.
+  - Strict CSP, no third-party scripts, `frame-ancestors 'none'`.
+- **Views.**
+  - Stacks: lease holder, queue, standing warnings.
+  - Job detail: timeline, logs, checks, excluded changes.
+  - Plan viewer: changes grouped by module and by obligation, sensitive values masked.
+  - Approvals: the obligation matrix, AI verdicts with findings tied to addresses, credential slots with expiry
+    countdowns.
+  - My queue, audit, and admin actions.
+  - Configuration is read-only and shows the effective policy for a plan.
+- **Tests.** The auth, grant and evaluator code runs in a test lane under Oganesson as well as Node, since Oganesson
+  is not V8.
+
+## Deployment config and infra generation
+
+Forked from errtraq (`packages/infra-gen`, the stack model, schema, validation and requirement mechanics in `core`, and
+a subset of the HCL modules). Each forked file starts with a provenance note naming the errtraq commit it came from, and
+`THIRD_PARTY_NOTICES.md` records the fork.
+
+- **Kept from errtraq:** selections and descriptors, `out()` / `output()` references, providers and variables,
+  `DeploymentView`, module and runtime dependency graphs, `protection: production | disposable`, the environment-size
+  budget check, path-named validation errors, and the generator itself.
+- **Replaced:** the port kinds and the role-by-port requirement table now describe Seifert's ports and roles: `api`,
+  orchestrator step functions, `runner`, `dashboard`, `reviewer`. Grants are derived from the requirement rows; nothing
+  is hand-written.
+- **HCL modules.** Forked: `lambda-app`, `dynamodb`, `s3`, `kms-signing-key`, `alb-lambda-target`, `static-site`,
+  `private-network`. New: `step-functions`, `ecs-runner`, `codebuild-runner`, `lambda-runner`, `api-gateway`,
+  `verified-access`, `oganesson-service`, `github-app-secret`, and `target-roles` (installed in each target account:
+  the read-only plan role, the target role, and the slot roles' trust policies).
+- **Build.** `seifert build` produces the Lambda bundles, the runner image context, and the dashboard via a pinned `og`.
+  `seifert infra generate` writes the Terraform root.
+
+### Self-management
+
+The first installation is a plain `terraform apply` of the generated root. After that, Seifert can be registered as a
+stack of itself. Its own stack carries stricter obligations, plus a `protection: production` precondition that refuses
+to destroy its table, its KMS keys and the audit bucket.
+
+## Security posture
+
+- **The language choice is not the main risk.** Terraform providers and repository code are a far larger trust
+  surface than the runner's language; the provider allow-list, the mirror, provisioner exclusion, the credentials
+  endpoint and egress limits address them.
+- **Supply chain (the main reason Go was considered):**
+  - minimal dependencies (zod, Hono; the AWS SDK only in the runner)
+  - pnpm with lifecycle scripts disabled except an explicit allow-list (`onlyBuiltDependencies`)
+  - `minimumReleaseAge` for new versions, a frozen lockfile in CI, and npm provenance checks
+  - deployed artifacts are esbuild bundles on distroless bases, with no `node_modules`
+- **Runtime validation.** TypeScript types disappear at run time, so every untrusted input (tokens, plan JSON, requests,
+  configs) is validated with zod at the boundary. Claim and policy merging reject `__proto__` and similar keys, and the
+  matcher and merge code are fuzzed and property-tested.
+- **Least privilege.** Grants are derived from requirement rows. Runner sessions are confined to their own job by
+  session tags. The API cannot decrypt the vault. Seifert has no standing write access when slots are used.
+- **Audit.** Every change in CloudTrail carries `SourceIdentity` and Seifert session tags. Decisions and jobs are
+  exported to S3 with Object Lock.
+
+## Milestones
+
+| Slice | Content |
+|---|---|
+| S0 | Workspace, layering check, quality gate; fork the provisioner (`infra-gen`, deployment model, schema, validation mechanics), `aws-signing`, signer adapters, and the HCL modules listed above |
+| S1 | `core` domain: job state machine, plan JSON schema, fingerprints and tiers, preconditions and merge, provider allow-list, provisioner exclusion (pure); confirm the `removed`-block behavior against real Terraform output |
+| S2 | Auth: forked verifier, issuers and presets, grants, scopes, `proxyAuth` (plus `aws-verified-access`), principal canonicalization and actors |
+| S3 | Runner: deadline supervisor, Terraform driver, credentials endpoint, environment scrubbing, redaction, runner image with mirror; settle the multi-slot credential mechanism |
+| S4 | Store and scheduler: DynamoDB and SQLite adapters, queue, lease, fencing, staleness; contract suites, plus a concurrency test asserting applies never overlap |
+| S5 | Sources: GitHub App and versioned S3; generator steps |
+| S6 | API, Step Functions orchestrator, ECS executor end to end; deployment modules; verify that Step Functions stops ECS tasks and CodeBuild builds on timeout and abort |
+| S7 | Approvals: obligations, stages, quorum, carry-over, the gate, notifier adapters (EventBridge, GitHub PR) |
+| S8 | Approver credentials: slots, validation, vault, arming, CLI and drop codes |
+| S9 | CodeBuild and Lambda executors |
+| S10 | Dashboard on Oganesson, read-only views first, then approval and admin actions |
+| S11 | Managed AI reviewers, the reviewer evaluation set, the reference LLM reviewer |
+| Later | Token issuer for machine clients (AWS IAM bridge); session policies derived from plans; a single-binary standalone Seifert on Oganesson once #14, #17 and #21 land; other clouds and IaC tools |
+
+## Open questions
+
+- Human approval channel: Seifert's API, CLI and dashboard only, or also GitHub reviews and Slack actions mirrored in?
+- Should AI reviewers start in advisory mode only (shown, never counted)?
+- Who counts as the requester for separation of duties: the token's actor, the commit author, or the PR author?
+- Should repositories be able to add stricter obligations through a checked-in file?
+- Which identity provider issues human tokens, and where do groups come from?
+- Which IAP fronts the dashboard first: Verified Access or ALB OIDC?
+- Is AWS IAM Identity Center how approvers obtain credentials (this decides principal binding)?
+- Do any stacks routinely apply for longer than an hour (the role-chaining cap in `assume` mode)?

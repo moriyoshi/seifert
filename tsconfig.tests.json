@@ -1,0 +1,17 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "composite": false,
+    "declaration": false,
+    "declarationMap": false,
+    "noEmit": true,
+    "lib": ["ES2022", "WebWorker"],
+    "types": [],
+    "baseUrl": ".",
+    "paths": {
+      "@moriyoshi/seifert-core": ["packages/core/src/index.ts"],
+      "@moriyoshi/seifert-aws-signing": ["packages/aws-signing/src/index.ts"]
+    }
+  },
+  "include": ["packages/core/src/**/*.ts"]
+}
