@@ -10,7 +10,21 @@
     "baseUrl": ".",
     "paths": {
       "@moriyoshi/seifert-core": ["packages/core/src/index.ts"],
-      "@moriyoshi/seifert-aws-signing": ["packages/aws-signing/src/index.ts"]
+      "@moriyoshi/seifert-aws-signing": ["packages/aws-signing/src/index.ts"],
+      "@moriyoshi/seifert-testing": ["packages/testing/src/index.ts"],
+      "@moriyoshi/seifert-infra-gen": ["packages/infra-gen/src/index.ts"],
+      "@moriyoshi/seifert-signer-secret": [
+        "packages/adapters/signer-secret/src/index.ts"
+      ],
+      "@moriyoshi/seifert-signer-aws-kms": [
+        "packages/adapters/signer-aws-kms/src/index.ts"
+      ],
+      "@moriyoshi/seifert-signer-secret/deployment": [
+        "packages/adapters/signer-secret/src/deployment.ts"
+      ],
+      "@moriyoshi/seifert-signer-aws-kms/deployment": [
+        "packages/adapters/signer-aws-kms/src/deployment.ts"
+      ]
     }
   },
   "include": ["packages/core/src/**/*.ts"]

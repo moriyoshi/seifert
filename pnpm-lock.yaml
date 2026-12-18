@@ -182,6 +182,35 @@ importers:
         specifier: 4.6.7
         version: 4.6.7
 
+  packages/adapters/signer-aws-kms:
+    dependencies:
+      '@moriyoshi/seifert-aws-signing':
+        specifier: workspace:*
+        version: link:../../aws-signing
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@moriyoshi/seifert-core':
+        specifier: workspace:*
+        version: link:../../core
+      '@moriyoshi/seifert-testing':
+        specifier: workspace:*
+        version: link:../../testing
+
+  packages/adapters/signer-secret:
+    dependencies:
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@moriyoshi/seifert-core':
+        specifier: workspace:*
+        version: link:../../core
+      '@moriyoshi/seifert-testing':
+        specifier: workspace:*
+        version: link:../../testing
+
   packages/aws-signing:
     dependencies:
       aws4fetch:
@@ -190,6 +219,28 @@ importers:
 
   packages/core:
     dependencies:
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
+
+  packages/infra-gen:
+    dependencies:
+      '@moriyoshi/seifert-core':
+        specifier: workspace:*
+        version: link:../core
+    devDependencies:
+      '@moriyoshi/seifert-testing':
+        specifier: workspace:*
+        version: link:../testing
+
+  packages/testing:
+    dependencies:
+      '@moriyoshi/seifert-core':
+        specifier: workspace:*
+        version: link:../core
+      vitest:
+        specifier: ^5.0.5
+        version: 5.0.5(@types/node@26.6.12)(vite@8.4.4(@types/node@26.6.12))
       zod:
         specifier: 4.6.7
         version: 4.6.7

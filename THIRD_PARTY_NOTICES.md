@@ -11,6 +11,14 @@ Forked so far:
 
 - `packages/aws-signing` (from `packages/aws-signing`)
 - `scripts/layering.mjs` (adapted from `scripts/layering.mjs`)
+- `packages/core/src/deployment-*.ts`, `deployment.ts` (from `packages/core/src/stack-*.ts`, `stack.ts`), with the
+  test suite `deployment.test.ts` (from `stack.test.ts`)
+- `packages/core/src/ports.ts` (`Logger` and `SecretSource` from `packages/core/src/ports.ts`)
+- `packages/core/src/token-signer.ts`, `seifert-jwt.ts` (from `token-signer.ts`, `errtraq-jwt.ts`) and
+  `token-signer.test.ts`
+- `packages/infra-gen` (from `packages/infra-gen`)
+- `packages/testing/src/token-signer-contract.ts`, `fake-kms.ts` (from `packages/testing/src`, AWS parts only)
+- `packages/adapters/signer-aws-kms`, `packages/adapters/signer-secret` (from `packages/adapters`)
 
 ```
 MIT License

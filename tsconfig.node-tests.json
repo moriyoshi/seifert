@@ -5,5 +5,10 @@
     "types": ["node"],
     "allowImportingTsExtensions": true
   },
-  "include": ["packages/aws-signing/src/**/*.ts"]
+  "include": [
+    "packages/aws-signing/src/**/*.ts",
+    "packages/testing/src/**/*.ts",
+    "packages/infra-gen/src/**/*.ts",
+    "packages/adapters/*/src/**/*.ts"
+  ]
 }

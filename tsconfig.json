@@ -6,6 +6,18 @@
     },
     {
       "path": "./packages/core"
+    },
+    {
+      "path": "./packages/testing"
+    },
+    {
+      "path": "./packages/infra-gen"
+    },
+    {
+      "path": "./packages/adapters/signer-secret"
+    },
+    {
+      "path": "./packages/adapters/signer-aws-kms"
     }
   ]
 }

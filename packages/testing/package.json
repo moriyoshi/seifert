@@ -1,0 +1,26 @@
+{
+  "name": "@moriyoshi/seifert-testing",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "development": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": "^22.18.0 || >=23.6.0"
+  },
+  "dependencies": {
+    "@moriyoshi/seifert-core": "workspace:*",
+    "zod": "4.6.7"
+  },
+  "peerDependencies": {
+    "vitest": "^5.0.5"
+  }
+}
