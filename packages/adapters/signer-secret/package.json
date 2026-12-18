@@ -1,0 +1,39 @@
+{
+  "name": "@moriyoshi/seifert-signer-secret",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "development": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./deployment": {
+      "development": "./src/deployment.ts",
+      "types": "./dist/deployment.d.ts",
+      "import": "./dist/deployment.js"
+    },
+    "./runtime": {
+      "development": "./src/runtime.ts",
+      "types": "./dist/runtime.d.ts",
+      "import": "./dist/runtime.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": "^22.18.0 || >=23.6.0"
+  },
+  "dependencies": {
+    "zod": "4.6.7"
+  },
+  "peerDependencies": {
+    "@moriyoshi/seifert-core": "workspace:^"
+  },
+  "devDependencies": {
+    "@moriyoshi/seifert-core": "workspace:*",
+    "@moriyoshi/seifert-testing": "workspace:*"
+  }
+}
