@@ -33,9 +33,10 @@ const options: GenerateOptions = {
   modulesDirectory: "infra/modules",
   generationEnv: {},
   artifactPaths: Object.fromEntries(
-    ["api", "steps", "runner", "dashboard", "reviewer", "shared"].map(
-      (id) => [id, `build/${id}.zip`],
-    ),
+    ["api", "steps", "runner", "dashboard", "reviewer", "shared"].map((id) => [
+      id,
+      `build/${id}.zip`,
+    ]),
   ),
 };
 const shared = resolveDeployment(exampleDeployment());

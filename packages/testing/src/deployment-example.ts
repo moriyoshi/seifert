@@ -13,13 +13,7 @@ import { z } from "zod";
  * An illustrative AWS-shaped deployment for generator tests. The descriptors follow the HCL module
  * contracts loosely; they are fixtures, not the S6 adapters.
  */
-const ROLES = [
-  "api",
-  "steps",
-  "runner",
-  "dashboard",
-  "reviewer",
-] as const;
+const ROLES = ["api", "steps", "runner", "dashboard", "reviewer"] as const;
 
 function capabilitiesOf(kind: PortKind): string[] {
   return [
