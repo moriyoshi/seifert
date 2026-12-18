@@ -42,7 +42,7 @@ import {
   variable,
 } from "./index.js";
 
-const roles = ["api", "orchestrator", "runner", "dashboard"] as const;
+const roles = ["api", "steps", "runner", "dashboard"] as const;
 /** Every capability the requirement rows name, by port kind. */
 const capabilitiesOf = (kind: PortKind): string[] => [
   ...new Set(
@@ -206,7 +206,7 @@ describe("Seifert ports and roles", () => {
       "store:job-write",
       "vault:decrypt",
     ]);
-    expect(of("orchestrator")).toEqual([
+    expect(of("steps")).toEqual([
       "blob:read",
       "executor-ecs:run",
       "executor-lambda:run",
@@ -254,25 +254,25 @@ describe("Seifert ports and roles", () => {
         .filter((grant) => grant.selection === "notifier")
         .map((grant) => grant.functionId)
         .sort(),
-    ).toEqual(["api", "dashboard", "orchestrator"]);
+    ).toEqual(["api", "dashboard", "steps"]);
     expect(
       grants
         .filter((grant) => grant.selection === "reviewer")
         .map((grant) => grant.functionId),
-    ).toEqual(["orchestrator"]);
+    ).toEqual(["steps"]);
     expect(grants.some((grant) => grant.selection === "signer")).toBe(false);
   });
   it("always splits the runner, dashboard and reviewer from a shared function", () => {
     expect(
       physicalFunctions({
-        roles: ["api", "orchestrator", "runner", "dashboard", "reviewer"],
+        roles: ["api", "steps", "runner", "dashboard", "reviewer"],
         split: [],
       }).map((fn) => [fn.id, fn.roles]),
     ).toEqual([
       ["runner", ["runner"]],
       ["dashboard", ["dashboard"]],
       ["reviewer", ["reviewer"]],
-      ["shared", ["api", "orchestrator"]],
+      ["shared", ["api", "steps"]],
     ]);
     expect(
       physicalFunctions(
@@ -517,7 +517,7 @@ describe("infrastructure model", () => {
     const a = physicalFunctions({ roles: [...roles], split: ["api"] });
     const b = physicalFunctions({
       roles: [...roles],
-      split: ["api", "orchestrator"],
+      split: ["api", "steps"],
     });
     expect(a.map((fn) => fn.id)).toEqual([
       "api",
@@ -527,7 +527,7 @@ describe("infrastructure model", () => {
     ]);
     expect(b.map((fn) => fn.id)).toEqual([
       "api",
-      "orchestrator",
+      "steps",
       "runner",
       "dashboard",
     ]);
@@ -697,8 +697,8 @@ describe("infrastructure model", () => {
     ).toBe(true);
     v.outputs.api_url = output("platform", "arn");
     v.platform.config = {
-      roles: ["orchestrator", "runner", "dashboard"],
-      split: ["orchestrator", "runner", "dashboard"],
+      roles: ["steps", "runner", "dashboard"],
+      split: ["steps", "runner", "dashboard"],
       http: ["api", "runner"],
     };
     const issues = validateDeployment(v);
@@ -1161,7 +1161,7 @@ describe("infrastructure model", () => {
     expect(requirements.map((r) => r.functionId).sort()).toEqual([
       "api",
       "dashboard",
-      "orchestrator",
+      "steps",
     ]);
     expect(requirements.every((r) => r.bindingName === "SECRET_ID")).toBe(true);
     expect(requirements[0]?.identifier).toEqual(variable("ID"));
@@ -1314,7 +1314,7 @@ describe("infrastructure model", () => {
       { id: "api", roles: ["api"], settings: {} },
       { id: "runner", roles: ["runner"], settings: {} },
       { id: "dashboard", roles: ["dashboard"], settings: {} },
-      { id: "shared", roles: ["orchestrator"], settings: {} },
+      { id: "shared", roles: ["steps"], settings: {} },
     ]);
     (v.platform.config as { split: string[] }).split = ["api", "api"];
     expect(
@@ -1325,7 +1325,7 @@ describe("infrastructure model", () => {
     const a = {
       roles: [...roles],
       split: ["dashboard", "api"] as (typeof roles)[number][],
-      settings: { api: { memoryMb: 512 }, orchestrator: { timeoutSec: 30 } },
+      settings: { api: { memoryMb: 512 }, steps: { timeoutSec: 30 } },
     };
     const b = {
       ...a,
@@ -1340,7 +1340,7 @@ describe("infrastructure model", () => {
       { id: "dashboard", roles: ["dashboard"], settings: {} },
       {
         id: "shared",
-        roles: ["orchestrator", "runner"],
+        roles: ["steps", "runner"],
         settings: { timeoutSec: 30 },
       },
     ]);
@@ -1348,7 +1348,7 @@ describe("infrastructure model", () => {
     v.platform.config = {
       roles: [...roles],
       split: [],
-      settings: { api: { memoryMb: 128 }, orchestrator: { memoryMb: 1024 } },
+      settings: { api: { memoryMb: 128 }, steps: { memoryMb: 1024 } },
     };
     expect(
       validateDeployment(v).some((issue) =>
@@ -1768,13 +1768,13 @@ describe("infrastructure model", () => {
     v.platform.config = {
       roles: [...roles],
       split: [],
-      settings: { api: { timeoutSec: 10 }, orchestrator: { timeoutSec: 20 } },
+      settings: { api: { timeoutSec: 10 }, steps: { timeoutSec: 20 } },
     };
     const issue = validateDeployment(v).find(
       (x) => x.path === "platform.config.settings",
     );
     expect(issue?.message).toBe(
-      "Conflicting timeoutSec settings in function shared between roles api and orchestrator",
+      "Conflicting timeoutSec settings in function shared between roles api and steps",
     );
     const w = deployment();
     w.platform.infra.inputs = () => ({ a: generationEnv("X") });

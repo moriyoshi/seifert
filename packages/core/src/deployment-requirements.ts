@@ -34,7 +34,7 @@ const row = (
  * - `api` and `dashboard` read and write the store (jobs, plans, approvals), start and signal job
  *   workflows (start, approval-gate resume, stop), read artifacts, encrypt into the vault (approver
  *   credentials) and publish events. Only `api` resolves source references, at submit time.
- * - `orchestrator` (the step handlers) owns status transitions in the store, reads artifacts,
+ * - `steps` (the step handlers) owns status transitions in the store, reads artifacts,
  *   mints source access for the runner and stores it in the vault, publishes events and invokes the
  *   managed reviewer.
  * - `runner` writes only its own job's progress (`job-write`, scoped by session tag), reads and
@@ -47,8 +47,8 @@ export const PORT_REQUIREMENTS: readonly PortRequirement[] = [
   row("store", "api", "write"),
   row("store", "dashboard", "read"),
   row("store", "dashboard", "write"),
-  row("store", "orchestrator", "read"),
-  row("store", "orchestrator", "write"),
+  row("store", "steps", "read"),
+  row("store", "steps", "write"),
   // TODO(S6): the scope is `dynamodb:LeadingKeys` = `JOB#${aws:PrincipalTag/seifert:job}`.
   row("store", "runner", "job-write", { requireScoped: true }),
 
@@ -59,28 +59,28 @@ export const PORT_REQUIREMENTS: readonly PortRequirement[] = [
 
   // TODO(S6): the Step Functions state machine's own role starts and stops executors through its
   // `.sync` integrations; this row stands for the step handlers' cancel path until then.
-  row("executor", "orchestrator", "run"),
+  row("executor", "steps", "run"),
 
   row("source", "api", "resolve"),
-  row("source", "orchestrator", "mint"),
+  row("source", "steps", "mint"),
   row("source", "runner", "fetch"),
 
   row("blob", "api", "read"),
   row("blob", "dashboard", "read"),
-  row("blob", "orchestrator", "read"),
+  row("blob", "steps", "read"),
   row("blob", "runner", "read"),
   row("blob", "runner", "write"),
 
   row("vault", "api", "encrypt"),
   row("vault", "dashboard", "encrypt"),
-  row("vault", "orchestrator", "encrypt"),
+  row("vault", "steps", "encrypt"),
   // TODO(S6): the scope is `kms:EncryptionContext:jobId` = `${aws:PrincipalTag/seifert:job}`.
   row("vault", "runner", "decrypt", { requireScoped: true }),
 
   row("notifier", "api", "publish"),
   row("notifier", "dashboard", "publish"),
-  row("notifier", "orchestrator", "publish"),
+  row("notifier", "steps", "publish"),
 
-  row("reviewer", "orchestrator", "invoke"),
+  row("reviewer", "steps", "invoke"),
   // TODO(Later): the token issuer for machine clients holds `signer` / `sign`.
 ];

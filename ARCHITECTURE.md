@@ -41,8 +41,8 @@ Founding decisions:
 ## Layering
 
 ```
-L4  Entrypoints      lambda handlers (api, orchestrator steps, dashboard) | runner container entry | standalone node server
-L3  Apps (Hono)      api app | dashboard BFF app | orchestrator step handlers | runner job program
+L4  Entrypoints      lambda handlers (api, steps, dashboard) | runner container entry | standalone node server
+L3  Apps (Hono)      api app | dashboard BFF app | steps (workflow step handlers) | runner job program
 L2  Core services    auth & grants, policy, scheduler (queue/lease/fencing), plan analysis, preconditions,
                      provisioner exclusion, approvals (obligations/quorum/carry-over), credential slots, audit
 L1  Ports            Store, Orchestrator, Executor, Source, Blob, Vault, Notifier, Reviewer, Signer; Clock/Id/Logger
@@ -71,7 +71,7 @@ signals and serves a loopback credentials endpoint). It lives in `packages/runne
 packages/
   core/            domain types, ports, services: auth & grants, policy, scheduler, plan analysis, preconditions,
                    approvals, credential slots; deployment-config schema and model (forked from errtraq)
-  http/            Hono apps: api, dashboard BFF, orchestrator step handlers
+  http/            Hono apps: api, dashboard BFF, workflow step handlers (`steps` role)
   runner/          the job program: deadline supervisor, terraform driver, credentials endpoint, env scrubbing
   testing/         port contract suites + fakes (vitest)
   cli/             `seifert` CLI: API client (plan/apply/approve/...), token acquisition, and the operator
@@ -591,7 +591,7 @@ a subset of the HCL modules). Each forked file starts with a provenance note nam
   `DeploymentView`, module and runtime dependency graphs, `protection: production | disposable`, the environment-size
   budget check, path-named validation errors, and the generator itself.
 - **Replaced:** the port kinds and the role-by-port requirement table now describe Seifert's ports and roles: `api`,
-  orchestrator step functions, `runner`, `dashboard`, `reviewer`. Grants are derived from the requirement rows; nothing
+  `steps` (the workflow step handlers), `runner`, `dashboard`, `reviewer`. Grants are derived from the requirement rows; nothing
   is hand-written.
 - **HCL modules.** Forked: `lambda-app`, `dynamodb`, `s3`, `kms-signing-key`, `alb-lambda-target`, `static-site`,
   `private-network`. New: `step-functions`, `ecs-runner`, `codebuild-runner`, `lambda-runner`, `api-gateway`,

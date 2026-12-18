@@ -15,7 +15,7 @@ import { z } from "zod";
  */
 const ROLES = [
   "api",
-  "orchestrator",
+  "steps",
   "runner",
   "dashboard",
   "reviewer",
@@ -118,7 +118,7 @@ export function examplePlatform(id = "example-aws"): PlatformSelection {
       reservedBindings: ["AWS_REGION", "AWS_LAMBDA_*"],
     },
     config: {
-      roles: ["api", "orchestrator", "runner", "dashboard"],
+      roles: ["api", "steps", "runner", "dashboard"],
       split: ["api"],
       http: ["api", "dashboard"],
     },

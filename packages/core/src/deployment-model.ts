@@ -28,19 +28,19 @@ export const PORT_KINDS: readonly PortKind[] = [
   "signer",
 ];
 /**
- * `orchestrator` is the step handlers the job workflow invokes (the workflow engine itself is the
+ * `steps` is the step handlers the job workflow invokes (the workflow engine itself is the
  * `orchestrator` port's resource), `runner` is the job program the executors start, and `reviewer`
  * is a managed AI reviewer function the deployment hosts itself.
  */
 export type FunctionRole =
   | "api"
-  | "orchestrator"
+  | "steps"
   | "runner"
   | "dashboard"
   | "reviewer";
 export const FUNCTION_ROLES: readonly FunctionRole[] = [
   "api",
-  "orchestrator",
+  "steps",
   "runner",
   "dashboard",
   "reviewer",

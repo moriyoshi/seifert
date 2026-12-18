@@ -33,7 +33,7 @@ const options: GenerateOptions = {
   modulesDirectory: "infra/modules",
   generationEnv: {},
   artifactPaths: Object.fromEntries(
-    ["api", "orchestrator", "runner", "dashboard", "reviewer", "shared"].map(
+    ["api", "steps", "runner", "dashboard", "reviewer", "shared"].map(
       (id) => [id, `build/${id}.zip`],
     ),
   ),
