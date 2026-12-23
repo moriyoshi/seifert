@@ -172,12 +172,25 @@ A verified credential becomes a `Principal`:
 { kind: "oidc" | "proxy" | "seifert", issuer, subject, canonicalId, actor: "human" | "ai" | "workload" | "unknown", claims }
 ```
 
-- **`canonicalId`** comes from per-issuer mapping rules (for example the normalized verified email, or
-  `gha:repo/<repository_id>` for GitHub Actions). The same person signing in through the CLI and through the IAP gets the
-  same `canonicalId`, so separation of duties holds across channels. Audit records keep both the canonical ID and the
-  raw claims.
-- **`actor`** comes from `actors` rules in the deployment config (grant-style claim matches). A principal's own claims
-  never declare it. A principal that matches no rule is `unknown` and cannot approve.
+- **Rules are per source.** Each `issuers[i]` entry and `proxyAuth` carries its own `grants`, `actors` and
+  `canonicalId`. There is no deployment-wide list, so one issuer's claims (a GitLab namespace anyone can create, say)
+  can never satisfy rules written for another.
+- **`canonicalId`** comes from the source's rule, one of:
+  - `{ type: "email", claim?, verified? }`: `email:<address>`, NFC-normalized and lowercased, only for a verified
+    address (the `verified` claim is `true`, or the proxy sets `assumeEmailVerified`);
+  - `{ type: "claim", claim, prefix }`: `<prefix><value>` for a non-empty string or safe integer. The prefix is a
+    lowercase namespace and a colon (`gha:repo/`) and may not be `email:`, so no claim rule can forge an email ID.
+
+  Defaults: `github-actions` `gha:repo/<repository_id>`, `gitlab` `gitlab:project/<project_id>`, `seifert` the `sub` as
+  is (it is already a canonical ID), `google-iap`, `cloudflare-access` and `pomerium` the email rule. Every other source
+  must configure one. A missing or unusable claim is a 401; nothing falls back to `sub`. The same person signing in
+  through the CLI and through the IAP gets the same `canonicalId`, so separation of duties holds across channels. Audit
+  records keep both the canonical ID and the raw claims. A proxy principal's `issuer` is `proxy:<preset>`.
+- **`actor`** comes from the source's `actors` rules (grant-style claim matches, each naming an actor). **The first
+  matching rule in list order wins**; no match is `unknown`. A rule may assign `unknown` to carve a principal out ahead of
+  a broader rule. `github-actions` and `gitlab` default to `workload` for every token; explicit `actors` replace the
+  default. A principal's own claims never declare its actor. An `unknown` principal cannot approve. (Whether `workload`
+  principals may approve is decided with the quorum rules in S7.)
 - **Groups** may be missing from proxy assertions. An optional directory resolver (Google Directory, Okta, Entra Graph)
   adds them with a short cache; the audit log records which claims were resolved rather than asserted.
 
@@ -185,9 +198,15 @@ A verified credential becomes a `Principal`:
 
 Grants use errtraq's matching rules: `claim` (a key or a path of at most 5 segments) and `value` (string, number or
 boolean), exact and type-strict, no wildcards; an array claim matches when it contains the value; `all` adds further
-conditions; `email` matches case-insensitively and only when verified. Matching grants are unioned.
+conditions; `email` matches case-insensitively and only when verified. Grants belong to an issuer or to `proxyAuth`
+(see [Principals](#principals)). Claim path segments `__proto__`, `constructor` and `prototype` are refused.
+
+- A verified principal that matches **no grant** is refused with **403** at authentication.
+- Matching grants are unioned **per stack**: for a stack, only the scopes of grants naming it (or `*all`) count, so one
+  grant's scopes never spill onto another grant's stacks. Implications are transitive.
 
 ```ts
+// issuers[i].grants (or proxyAuth.grants)
 grants: [
   { claim: "repository_id", value: "123456789", stacks: ["prod-network"], scopes: ["plan:create"] },
   {
