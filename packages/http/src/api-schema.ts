@@ -1,0 +1,195 @@
+/**
+ * The Bearer-JWS API's request and response shapes (ARCHITECTURE.md, "Components" and
+ * "Authorization"), in one place for the server (`api.ts`) and the CLI (TODO(S6c)). Requests are
+ * strict: an unknown field is an error, never ignored.
+ */
+import { z } from "zod";
+
+/** `Idempotency-Key`: a client-chosen key that makes a submission safe to retry. */
+export const IDEMPOTENCY_HEADER = "idempotency-key";
+export const idempotencyKeySchema = z
+  .string()
+  .regex(
+    /^[A-Za-z0-9._:-]{1,128}$/,
+    "1 to 128 letters, digits, '.', '_', ':' or '-'",
+  );
+
+const jsonValue: z.ZodType<unknown> = z.lazy(() =>
+  z.union([
+    z.null(),
+    z.boolean(),
+    z.number(),
+    z.string(),
+    z.array(jsonValue),
+    z.record(z.string(), jsonValue),
+  ]),
+);
+
+/** `POST /v1/stacks/{stack}/jobs`. */
+export const submitJobRequestSchema = z.strictObject({
+  kind: z.enum(["plan", "apply", "auto"]),
+  /** GitHub sources: the fully qualified ref to plan (`refs/heads/<branch>`, `refs/tags/<tag>`). */
+  ref: z.string().min(1).max(256).optional(),
+  /** GitHub sources: a commit on `ref` to pin instead of its head. */
+  sha: z
+    .string()
+    .regex(/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i)
+    .optional(),
+  /** S3 sources: the archive's version, else its current one. */
+  versionId: z.string().min(1).max(1024).optional(),
+  /** For an apply: the plan to apply. */
+  planId: z.string().min(1).max(128).optional(),
+  /** Values for the stack's declared variables only. */
+  variables: z.record(z.string(), jsonValue).optional(),
+  /** At most the stack's `maxTimeout` (a registry duration: `30m`); the stack's by default. */
+  timeout: z.string().min(2).max(16).optional(),
+  /** Narrows the stack's `preconditions.allowedRefs`; may never widen it. */
+  allowedRefs: z.array(z.string().min(1).max(256)).max(64).optional(),
+});
+export type SubmitJobRequest = z.input<typeof submitJobRequestSchema>;
+
+/** `POST /v1/jobs/{jobId}/cancel` and `POST /v1/stacks/{stack}/unlock`. */
+export const reasonRequestSchema = z.strictObject({
+  reason: z.string().max(1024).optional(),
+});
+export type ReasonRequest = z.input<typeof reasonRequestSchema>;
+
+const principalViewSchema = z.strictObject({
+  canonicalId: z.string(),
+  issuer: z.string(),
+  actor: z.string(),
+});
+
+/** A job as the API shows it (no runner inputs, no ciphertexts). */
+export const jobViewSchema = z.strictObject({
+  id: z.string(),
+  stack: z.string(),
+  kind: z.enum(["plan", "apply", "auto", "unlock"]),
+  phase: z.enum(["plan", "apply"]),
+  status: z.string(),
+  version: z.number(),
+  submittedAt: z.number(),
+  updatedAt: z.number(),
+  requester: principalViewSchema,
+  sha: z.string().optional(),
+  source: z.record(z.string(), jsonValue).optional(),
+  planId: z.string().optional(),
+  timeoutMs: z.number(),
+  queueTimeoutMs: z.number(),
+  deadline: z.number().optional(),
+  variables: z.record(z.string(), jsonValue).optional(),
+  replacedBy: z.string().optional(),
+  outcome: z
+    .strictObject({ reason: z.string(), message: z.string().optional() })
+    .optional(),
+  cancelRequested: z
+    .strictObject({
+      at: z.number(),
+      by: z.string(),
+      reason: z.string().optional(),
+    })
+    .optional(),
+});
+export type JobView = z.output<typeof jobViewSchema>;
+
+export const runnerRecordsViewSchema = z.strictObject({
+  progress: z.array(
+    z.strictObject({ at: z.number(), step: z.string(), message: z.string() }),
+  ),
+  warnings: z.array(jsonValue),
+  artifacts: z.array(
+    z.strictObject({
+      name: z.string(),
+      sha256: z.string(),
+      size: z.number(),
+      location: z.string(),
+    }),
+  ),
+  reports: z.partialRecord(
+    z.enum(["plan", "apply"]),
+    z.strictObject({
+      at: z.number(),
+      phase: z.enum(["plan", "apply"]),
+      status: z.string(),
+      lock: z
+        .strictObject({ mayBeHeld: z.boolean(), id: z.string().optional() })
+        .optional(),
+      report: jsonValue,
+    }),
+  ),
+});
+
+/** `201` of a submission or an unlock, `200` of a replayed submission. */
+export const jobResponseSchema = z.strictObject({ job: jobViewSchema });
+/** `GET /v1/jobs/{jobId}`. */
+export const jobDetailResponseSchema = z.strictObject({
+  job: jobViewSchema,
+  runner: runnerRecordsViewSchema,
+});
+/** `POST /v1/jobs/{jobId}/cancel`: `200` cancelled at once, `202` cancelling a running job. */
+export const cancelResponseSchema = z.strictObject({
+  job: jobViewSchema,
+  cancelling: z.boolean(),
+});
+/** `GET /v1/stacks/{stack}/queue`. */
+export const queueResponseSchema = z.strictObject({
+  stack: z.string(),
+  lease: z
+    .strictObject({
+      fencingToken: z.number(),
+      holder: z
+        .strictObject({
+          jobId: z.string(),
+          acquiredAt: z.number(),
+          expiresAt: z.number(),
+        })
+        .optional(),
+    })
+    .nullable(),
+  attention: z
+    .strictObject({
+      id: z.string(),
+      since: z.number(),
+      reason: z.string(),
+      jobId: z.string(),
+      lockId: z.string().optional(),
+      unlockJobId: z.string().optional(),
+    })
+    .optional(),
+  queue: z.array(
+    z.strictObject({
+      jobId: z.string(),
+      kind: z.string(),
+      phase: z.string(),
+      enqueuedAt: z.number(),
+      sha: z.string().optional(),
+    }),
+  ),
+});
+
+export const API_ERROR_CODES = [
+  "unauthenticated",
+  "forbidden",
+  "not-found",
+  "invalid",
+  "unsupported",
+  "conflict",
+  "needs-attention",
+  "idempotency-key-reused",
+  "unavailable",
+] as const;
+export type ApiErrorCode = (typeof API_ERROR_CODES)[number];
+
+/** Every error: a code, a message that names the reason, and the settings' paths when known. */
+export const errorResponseSchema = z.strictObject({
+  error: z.strictObject({
+    code: z.enum(API_ERROR_CODES),
+    message: z.string(),
+    issues: z
+      .array(z.strictObject({ path: z.string(), message: z.string() }))
+      .optional(),
+    /** The job a failed submission left behind (a workflow that could not start). */
+    jobId: z.string().optional(),
+  }),
+});
+export type ErrorResponse = z.output<typeof errorResponseSchema>;
