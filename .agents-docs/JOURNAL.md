@@ -323,3 +323,91 @@ Found wrong or underspecified in ARCHITECTURE.md:
 The per-slot loopback IMDS endpoints selected by named profiles (S3 recommendation, ARCHITECTURE.md "Runner") is the
 planned design. S8 verifies it against the real AWS provider before implementing it, also comparing the provider's
 own `ec2_metadata_service_endpoint` argument, and stops and reports if verification fails.
+
+## 2026-12-23 — S4: store and scheduler
+
+Built:
+
+- `packages/core`: `store.ts` (the `Store` port: records, the typed conditional operations of `Store.transact`,
+  `checkTransaction`, the `RunnerJournal`), `scheduler.ts` (submit, acquire, start, finish, advance, sweepStale,
+  markNeedsAttention, requestUnlock), `stack-registry.ts` (name rule, durations, limits, slots, variables), `Clock`
+  and `IdGenerator` in `ports.ts`, the job kind `unlock` in `job-state.ts`. `STACK_NAME` is now the registry's rule.
+- `packages/testing`: `store-contract.ts` (operations, scheduler behaviour, concurrency scenario) and
+  `memory-store.ts` (the reference fake, not an adapter).
+- `packages/adapters/store-sqlite` (`node:sqlite`, no dependency) and `packages/adapters/store-dynamodb` (fetch over
+  `seifert-aws-signing`, no AWS SDK; errors and client forked from errtraq).
+- `infra/modules/aws/dynamodb` rewritten for Seifert's table; `s3` prefixes and lifecycle replaced.
+- The runner checks a plan job's `variables` against `stack.variables`.
+
+Design decisions where ARCHITECTURE.md was silent (recorded there where they are facts of the layout):
+
+- **The port is a transaction of typed operations** (`putJob`, `updateJob`, `enqueue`, `dequeue`, `takeLease`,
+  `releaseLease`, `reapLease`, `checkLease`, `putState`, `checkState`, `putPlan`, `updatePlan`, `checkPlan`,
+  `putDecision`, `putCredential`, `deleteCredential`, `putAudit`), each with its condition, plus reads. The domain
+  logic is written once in the scheduler; the contract suite pins every condition, so adapters cannot drift.
+- **Lease**: the item is kept on release (holder removed, token kept); `takeLease` also requires the token it read,
+  so tokens grow by exactly one. Acquisition, the job transition and the dequeue are one transaction. Expiry is
+  `deadline + backstopMarginMs` (default 10 minutes). `expiresAt < now` is strict.
+- **Expired takeover sets `NEEDS_ATTENTION`** (`lease-expired`): a lease nobody released means the orchestrator's
+  Catch did not run, so the state lock may be held. Plans may still take the lease; applies wait.
+- **Fencing at the store**: success events need `checkLease`/`releaseLease` with `unexpiredAt`; terminal events
+  release without the expiry check and land without a release once the lease is someone else's.
+- **Staleness by generation**: a successful apply bumps the stack's generation in its own transaction, which makes
+  every older plan unusable atomically (including a `parallel` plan that overlapped the apply); the `STALE`
+  marking is an idempotent sweep. An apply checks its plan at submission and at acquisition.
+- **Plans modes**: `parallel` plans skip the queue and lease with fencing token 0; `coalesce` cancels older queued
+  plans for the same SHA (`replacedBy`) and the newer job takes the oldest one's queue position, so a busy branch is
+  not starved.
+- **Lost locks and unlock**: `finish(..., { lock: { mayBeHeld } })` marks the stack; applies (and `auto` jobs) are
+  refused at submission and wait at acquisition; `requestUnlock` creates an `unlock` job at queue position 0, the
+  only apply-phase job allowed while the stack needs attention; its `apply.completed` clears the attention it was
+  created for. The force-unlock itself is S6.
+- **Runner records live under `RUN#<jobId>`**, apart from the job item, so `LeadingKeys` alone confines the runner;
+  writes are idempotent (a retried write that landed is accepted when identical). The `job-write` policy reads
+  `JOB#<tag>` and `RUN#<tag>` and writes `RUN#<tag>` only, and requires the tag to be present.
+- **No GSI**: every S4 access is a key read or a consistent single-partition query (queue, valid-plan index,
+  decisions, audit, runner records). Index items (`STACK#/PLAN#`, `PLAN#/D#`) are in the same transaction as their
+  records. TTL attribute `ttlEpoch`; reads drop expired credentials, and the SQLite store purges them on writes.
+- **Apply submission requires the plan job to be `ARMED`** until the S7 evaluator exists.
+- **Stack names**: DNS labels, lowercase, at most 63 characters (store keys, IAM tags, S3 prefixes, grants).
+- SQLite: one `BEGIN IMMEDIATE` per call with no await inside; decisions and audit events are append-only by
+  trigger; schema version in `seifert_meta`. `isTransaction`/`isOpen` are avoided (missing in Node 23.6 to 23.11).
+  `node:sqlite` needs no flag since Node 22.13 and 23.4, so the engines range is covered; only Node 26.4 was
+  available here to run it.
+- S3: versioning on, noncurrent versions expire after 30 days, nothing current expires; prefixes `plans/` and
+  `jobs/`.
+
+The concurrency scenario (`runConcurrencyScenario`): three stacks (`serialize`, `coalesce`, `parallel`), four
+workers each running plan, arm and apply three times over one store and a shared virtual clock. Every lease grant is
+normal, a crash (never finishes, so the next acquirer takes the expired lease over) or a zombie (works past
+`expiresAt`, then tries a success write with its stale token); the first grant per stack crashes and the second is
+a zombie. Honest holders work only before their deadline, and at every work step no other holder may be working
+whose deadline has not passed. Asserted: no overlap, every zombie write refused, takeovers happened, tokens per
+stack are exactly 1..n, no valid plan at an old generation, generation equals the number of successful applies. A
+store that does not enforce the holder (`BrokenLeaseStore` in `memory-store.test.ts`) is caught.
+
+Verified:
+
+- `pnpm typecheck`, `pnpm lint` (biome and the layering check), `pnpm test` (42 files, 600 passed, 26 skipped: the
+  emulated DynamoDB suite and the opt-in real-terraform test), `pnpm build` all exit 0; `pnpm install --frozen-lockfile
+  --offline` exits 0.
+- Emulated DynamoDB: `SEIFERT_DYNAMO_EMULATOR=http://127.0.0.1:47845` against the locally installed
+  `winterbaume-server` (`~/.cargo/bin`, not downloaded): 25 of 25, three runs. Docker has no DynamoDB Local image
+  and there is no Java runtime, so DynamoDB Local itself was not run.
+- `terraform test` (1.15.8, mock provider, on copies under `.agents-workspace/tmp`): dynamodb 3 of 3, s3 3 of 3.
+
+Found wrong or underspecified in ARCHITECTURE.md:
+
+- "Only the head of a stack's queue may acquire" cannot be part of one DynamoDB conditional write; the head check is
+  a consistent query just before it, so FIFO holds by the queue keys visible then (`submittedAt` comes from the
+  submitters' clocks). Mutual exclusion does not depend on it.
+- The lease condition `attribute_not_exists OR expiresAt < now` alone does not give a monotonic token or keep two
+  acquirers from writing the same token; the token comparison is needed too.
+- The Job item was to hold warnings and artifact pointers, but the runner may only write its own job's keys and must
+  not write status: they had to move to a separate partition.
+- "Every status write carries the fencing token" does not say whether a terminal write after the lease is lost is
+  refused; refusing it would leave dead runners' jobs open forever.
+- Whether taking over an expired lease marks the stack, whether plans may run while it needs attention, and how the
+  force-unlock job gets past the block were open.
+- Decision records are "append-only" yet "gain a link to the new plan" on carry-over (S7): links must be new records.
+- The milestone row asks for "applies never overlap"; serialized plans take the same lease and are covered too.

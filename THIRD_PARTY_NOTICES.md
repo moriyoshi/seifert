@@ -27,7 +27,12 @@ Forked so far:
   `packages/testing/src/jwt-fixtures.ts`)
 - `infra/modules/aws/{lambda-app,dynamodb,s3,kms-signing-key,alb-lambda-target,static-site,private-network}` and
   `infra/modules/aws/output-shapes.json` (from `infra/modules/aws`, unchanged apart from provenance headers; the
-  shapes file is trimmed to these modules)
+  shapes file is trimmed to these modules); in S4 `dynamodb` was rewritten for Seifert's table and `s3` lost
+  errtraq's prefixes and lifecycle rules, keeping their provenance headers
+- `packages/adapters/store-dynamodb/src/errors.ts` (from `packages/adapters/store-dynamodb/src/errors.ts`),
+  `client.ts` (the endpoint check and request mapping of `runtime.ts`, the item size check of
+  `repository-base.ts`) and `contract.emulated.test.ts` (adapted from the same file and
+  `scripts/aws-emulated/shapes.mjs`)
 
 ```
 MIT License

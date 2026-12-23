@@ -274,6 +274,14 @@ prod-network:
   plans: serialize                 # | parallel | coalesce
 ```
 
+`core/stack-registry.ts` parses entries (S4): names follow the DNS-label rule above, durations are a whole number
+of `s`, `m`, `h` or `d` (`queueTimeout` defaults to `1h`), `terraform.version` must parse and allow the runner image's
+Terraform, `executor` must name a deployment executor whose `maxTimeoutSec` covers `maxTimeout`, at most one
+credential slot is allowed until S8, and `variables` declare `type` (`string`, `number`, `bool`) with optional
+`pattern` (matched in full), `enum`, `minimum`, `maximum` and `maxLength` (default 1024). A request may set only
+declared variables; the scheduler checks them at submission and the runner again. `source`, `generator`, `approval`
+and the slot fields beyond `id` are opaque until their slices.
+
 ## Sources
 
 Requests reference a stack and a `ref` or `sha`. They never carry a URL, a path or code. This matters because the runner
@@ -305,25 +313,62 @@ DynamoDB, single table:
 | Approval | `APPROVAL#<decisionId>` | Append-only decision records |
 | Credential | `CRED#<planId>#<slot>` | Vault ciphertext, principal, caller ARN, expiry; TTL at expiry |
 | Audit | `AUDIT#<stack>` / `<ts>#<id>` | Append-only, exported to S3 with Object Lock |
+| Runner records | `RUN#<jobId>` / `P#…`, `W#…`, `A#<name>`, `REPORT` | The runner's progress, warnings, artifact pointers and report |
+| Valid-plan index | `STACK#<name>` / `PLAN#<planId>` | The stack's plans in state `valid`, for staleness |
+| Decision index | `PLAN#<planId>` / `D#<ts>#<decisionId>` | The plan's decisions in order (a copy of each record) |
+
+Facts of the layout (S4, `packages/adapters/store-dynamodb`, `core/store.ts`):
+
+- Items without a sort key in the table above use a fixed one (`JOB`, `PLAN`, `APPROVAL`, `CRED`). There is no
+  secondary index: every access is a key read or a consistent query of one partition. The credential TTL
+  attribute is `ttlEpoch` (epoch seconds; `TTL` is a DynamoDB reserved word), and reads ignore expired records
+  because TTL deletion lags. Key components are never encoded: IAM matches them literally.
+- The runner's records live under `RUN#<jobId>`, not on the job item, so `dynamodb:LeadingKeys` can let the
+  runner write them (`RUN#<tag>`) and read its job (`JOB#<tag>`) without any way to write the job's status,
+  version or fencing token. The orchestrator copies what it needs onto the job.
+- Every write set is one `TransactWriteItems` with a `ClientRequestToken`, so retries are idempotent. The
+  `Store` port is a list of typed conditional operations (`Store.transact`); the scheduler in `core` builds
+  them, so adapters only map them.
+- Stack names follow one rule in the registry and in grants: a DNS label (`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`).
 
 - **Serialization.** Only the head of a stack's queue may take the lease, by conditional write
   (`attribute_not_exists OR expiresAt < now`). `expiresAt` is set to the job's hard deadline plus the backstop margin at
-  acquisition, so no heartbeat is needed: the deadline is known in advance.
+  acquisition, so no heartbeat is needed: the deadline is known in advance. The lease item is never deleted:
+  release removes the holder and keeps the token, and the write also requires the token it read
+  (`fencingToken = :seen`), so tokens grow by one per grant. The acquisition is one transaction with the job's
+  `lease.acquired` transition and the queue entry's removal. The head check is a consistent query before the
+  write; DynamoDB cannot condition on "no earlier entry", so under clock skew between submitters FIFO order is
+  by the queue keys visible at the time (mutual exclusion does not depend on it).
+- **Taking over an expired lease** means its holder never released it, so its runner may have left the state lock
+  held: the stack becomes `NEEDS_ATTENTION` (`lease-expired`) in the same transaction. A plan may still take the
+  lease; an apply first marks the stack and then waits for the force-unlock job.
 - **Fencing.** Every status write carries the fencing token. A runner whose lease has expired cannot overwrite newer
-  state.
+  state: the success events (`executor.started`, `plan.completed`, `apply.completed` and the like) need the lease
+  still held with that token and unexpired; `failed`, `timed.out` and `cancelled` land after the lease is lost, so a
+  dead runner's job can be closed. Leaving a leased status releases the lease in the same transaction, so the
+  orchestrator must know the executor has stopped first.
 - **Events.** Besides the obvious ones, the state machine (`core/job-state.ts`) has `gate.opened` (`PLANNED` to
   `AWAITING_APPROVAL`), `apply.queued` (an auto job's `ARMED` to `WAITING_LEASE` with phase `apply`) and `plan.applied`
   (a plan job's `ARMED` to `SUCCEEDED` once the apply job that applied it succeeds).
-- **Plans** serialize by default. `parallel` runs plans with `-lock=false` outside the lease. `coalesce` replaces an older
-  queued plan for the same SHA with the newer one.
+- **Plans** serialize by default. `parallel` runs plans with `-lock=false` outside the lease (they carry fencing
+  token 0, which no lease has). `coalesce` replaces an older queued plan for the same SHA with the newer one: the
+  older job is `CANCELLED` with `replacedBy`, and the newer one takes the older one's queue position. Applies always
+  take the lease; an `auto` job's plan phase follows the stack's mode.
 - **Staleness.** When an apply succeeds, every other `PLANNED` plan of the stack becomes `STALE` and its approvals stop
-  counting (subject to [carry-over](#carry-over)). Terraform's own stale-plan check stays as a second guard.
+  counting (subject to [carry-over](#carry-over)). Terraform's own stale-plan check stays as a second guard. The stack
+  state carries an apply generation that every successful apply bumps in its own transaction; a plan records the
+  generation it was computed at and is current only while they match. So staleness takes effect atomically (also
+  for a `parallel` plan that overlapped an apply); marking the plans and their jobs `STALE` afterwards is a sweep
+  that is safe to repeat. An apply checks its plan is current at submission and again at acquisition.
 - **Lost locks.** If a runner may have died while holding the Terraform state lock (hard timeout), the stack becomes
   `NEEDS_ATTENTION`. New applies are blocked until someone with `stack:unlock` clears it; clearing runs a force-unlock job
-  with the lock ID the runner recorded.
-- **Runner writes.** The runner writes progress, warnings and artifact pointers only. Its IAM session is tagged with its
-  job ID, and DynamoDB and S3 permissions are limited to that job's keys by `dynamodb:LeadingKeys` and prefix conditions
-  on the tag. Status transitions belong to the orchestrator.
+  with the lock ID the runner recorded. Applies are refused at submission and wait at acquisition; plans still run.
+  The force-unlock job is the job kind `unlock` (apply phase); it is queued at position 0, is the only apply-phase
+  job that may take the lease while the stack needs attention, and clears it when it succeeds.
+- **Runner writes.** The runner writes progress, warnings, artifact pointers and its report (outcome and lock state)
+  only, under `RUN#<jobId>`. Its IAM session is tagged with its job ID, and DynamoDB and S3 permissions are limited to
+  that job's keys by `dynamodb:LeadingKeys` and prefix conditions on the tag. Status transitions belong to the
+  orchestrator. Runner writes are not fenced: they touch only the runner's own job.
 
 Statuses:
 

@@ -1,12 +1,14 @@
 # TODO
 
-- S4/S6 (moved from S1, which was scoped to pure domain logic): the Store, Orchestrator, Executor, Source, Blob, Vault,
-  Notifier and Reviewer port interfaces in `packages/core/src/ports.ts`, and their contract suites in
-  `packages/testing`.
-- S4/S6: the `Vault` port's `fingerprintKey`, `vault-kms` over a KMS `HMAC_256` key (`GenerateMac`), `vault-local`
+- S5/S6/S7/S11: the Source (S5), Orchestrator, Executor, Blob, Vault (S6), Notifier (S7) and Reviewer (S11) port
+  interfaces and their contract suites. The Store port and its suite are done (S4, `core/store.ts`,
+  `testing/store-contract.ts`).
+- S6: the `Vault` port's `fingerprintKey` (not needed by the store or scheduler, so not S4), `vault-kms` over a KMS `HMAC_256` key (`GenerateMac`), `vault-local`
   over a WebCrypto key, a requirement row `vault runner mac` and the key in the vault HCL module.
-- S4: replace `infra/modules/aws/dynamodb`'s errtraq schema (`indexes.json`, the `META|schema` item, the store
-  and KV table names) and `s3`'s errtraq prefixes and lifecycle rules with Seifert's.
+- S6: the `s3` module's runner policies scoped by the `seifert:job` and `seifert:plan` session tags, the `blob-s3`
+  adapter, and the audit export bucket with Object Lock (the audit records exist in the store since S4).
+- S6: tag the runner's session with `seifert:job` (the `job-write` policy of the `dynamodb` module requires it), and
+  decide how the executors pass the job ID; the runner reads its job and writes its `RunnerJournal`.
 - S6: adapt `infra/modules/aws/lambda-app` to Seifert (drop `queue_triggers`, `cron_triggers`,
   `bootstrap_secret_name`, `ingest_public_url`, `release_public_url`, `auth_config`, `issuer_config`, the UI
   shell inputs and the `ERRTRAQ_*` environment names) and write the `step-functions`, `ecs-runner`,
@@ -25,7 +27,6 @@
 - S6/S10: check the `aws-verified-access` preset against the AWS documentation and a real Verified Access instance:
   the header name, ES384 with raw `r||s` signatures, the key URL, whether `signer` is the instance ARN or ID,
   where `exp` sits, the payload's claim layout and lifetime (see the S2 journal entry).
-- S4: align `STACK_NAME` (grant `stacks` entries, `core/authorization.ts`) with the stack registry's name rule.
 - S7: separation of duties by `canonicalId`, obligation eligibility through `conditionsMatch`, quorum by `actor`
   (`unknown` never counts).
 - S10: the directory resolver for groups (Google Directory, Okta, Entra Graph), plugged in before grants and
@@ -37,19 +38,27 @@
   `ec2_metadata_service_endpoint` is honoured, `skip_metadata_api_check` and a missing profile fail closed. Until
   then the runner refuses stacks with more than one slot (`stack.credentials.slots`). Also compare the provider's
   own `ec2_metadata_service_endpoint` argument.
-- S4: refuse more than one credential slot in registry validation too, validate job `variables` against the stack's
-  declared ones, and check `terraform.version` is a valid constraint the image's Terraform satisfies.
+- S6: call `parseStackRegistry` with the deployment's executors and the runner image's Terraform version when the
+  CLI compiles the registry, and deliver it (content-addressed S3 object).
+- S6: the orchestrator's WaitForLease loop over `Scheduler.acquire` (it reports `waiting` and `contended` instead of
+  sleeping), and `finish` only after the executor has stopped; `markNeedsAttention` for an executor that died
+  without a report.
+- S7: approval evaluation instead of the S4 rule "the plan job is ARMED" in `Scheduler.submit`; decision records
+  linked across plans for carry-over (records are append-only, so links are new records).
+- S8: delete a plan's credential records on staleness, completion, rejection and cancellation (the scheduler has
+  `TODO(S8)` where the slot IDs are needed); armed applies waiting for the lease until their credentials' deadline.
+- S10: secondary indexes for cross-stack listings (my queue, jobs by principal), if the dashboard needs them.
 - S6: wire the runner's entry point (`packages/runner/src/main.ts`): job loading, the `Store`, `Source`, `Blob` and
   `Vault` ports behind the runner's local interfaces (`packages/runner/src/ports.ts`), the plan and target role
   sessions (`SourceIdentity`, session tags) as the credential provider, and the image's `SEIFERT_*` settings.
 - S6: the pre-init checks that need AWS or the store: caller identity in the stack's account and region,
-  `NEEDS_ATTENTION`, required job tags.
+  `NEEDS_ATTENTION` (the scheduler already keeps applies from starting), required job tags.
 - S6: the runner image: pin both base images by digest and the terraform 1.15.8 checksums in
   `images/runner/Dockerfile`, generate the provider sets and their lock files (`terraform providers lock
   -platform=linux_amd64 -platform=linux_arm64`) from the union of the stacks' allow-lists, build it, and run it with
   a read-only root and a writable `/tmp`.
-- S4/S6: the force-unlock job must find the lock ID in the backend when the runner could not parse one from the
-  output (a killed Terraform usually prints none).
+- S6: the force-unlock job (job kind `unlock`, scheduled since S4) must run `terraform force-unlock`, and find the
+  lock ID in the backend when the runner could not parse one from the output (a killed Terraform usually prints none).
 - S5: pass the GitHub installation token to the runner's scanner as a known secret (`RunnerContext.knownSecrets`);
   run generators before the pre-init checks (`TODO(S5)` in `packages/runner/src/job.ts`).
 - S7: the runner fingerprints every obligation scope it is given; dropping obligations that match nothing is the
