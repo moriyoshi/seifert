@@ -215,3 +215,105 @@ Found underspecified in ARCHITECTURE.md:
 Verified: `pnpm typecheck`, `pnpm lint` (biome and the layering check, which also covers `packages/http`; a
 probe importing `node:fs/promises` and `Buffer` there was reported), `pnpm test` (28 files, 366 tests, 121 of them
 new), `pnpm build` all exit 0.
+
+## 2026-12-23 — S3: runner
+
+Built:
+
+- `packages/core`: `source-scan.ts` (a fail-closed scanner for `.tf` and `.tf.json`: removed blocks with
+  provisioners, each resource provisioner's `when`, module coverage against the plan), `change-windows.ts`
+  (`preconditions.changeWindows`), and in `provisioner-exclusion.ts` the `provisionerTiming` option and
+  `exclusionOptionsFromScan`.
+- `packages/runner` (`@moriyoshi/seifert-runner`, Node): `supervisor.ts`, `terraform.ts` (driver and CLI
+  configuration), `credentials-endpoint.ts`, `environment.ts`, `redaction.ts`, `module-sources.ts`, `job.ts` (plan and
+  apply pipelines), `ports.ts` (narrow local interfaces for S4 to S8), `main.ts` (entry point, wiring TODO(S4)/(S6)).
+  Bundled by esbuild into `packages/runner/bundle/runner.mjs` as part of `pnpm build`.
+- `images/runner/Dockerfile` (not built: no network), `Dockerfile.dockerignore`, `providers/default/main.tf`.
+
+Dependency: `esbuild` 0.28.2 (published 2026-08-08), a devDependency of the runner only, already in `allowBuilds`.
+ARCHITECTURE.md names esbuild for the runner bundle; nothing else was added.
+
+Source scan decisions:
+
+- Fail closed means the whole scan: one file it cannot read (or a module the plan has that it did not read) and the
+  scan is not used at all, with a `source-scan` warning on the job. Partial use would need per-module reasoning about
+  which unconfigured deletes a missing module could explain; not worth the risk.
+- Modules come from `init`'s manifest (`<TF_DATA_DIR>/modules/modules.json`), which covers local and remote modules
+  without resolving `source` strings; directories must resolve (after symlinks) inside the fetched source or the data
+  directory. Checked against Terraform 1.15.8: the manifest maps `child` to `child` for a local module.
+- Heredoc ends follow HCL: a line that equals the marker after trimming Go's whitespace on both sides, only at the
+  start of a line and never inside an interpolation. Checked with `terraform validate`: a marker line with trailing
+  spaces and a tab ends the heredoc; `dynamic "provisioner"` is refused; `when = "destroy"` (quoted) is accepted
+  with a deprecation warning, so the scan reads the quoted keywords too; a `removed` block may name a resource in a
+  child module (`from = module.c.terraform_data.r`).
+- `when` narrowing only applies when the scanned list matches the plan's provisioner list by type and order;
+  resources in override files get no list. Locals were not recovered: it needs reference extraction from expressions,
+  and the plan's own references already drive the graph.
+- How much exclusion narrows: deletes of unconfigured resources now proceed unless a removed block with a provisioner
+  names them (previously every one was refused); a create of a resource with only destroy-time provisioners and a
+  delete of one with only creation-time ones are no longer excluded (and no longer pull their dependents with them).
+  Replaces still count for both. On the fixture plans the exclusion set is unchanged (their deletes run destroy-time
+  provisioners); the real-terraform run shows a destroy-time-only resource staying in the targets.
+
+Change windows: a list of policies, each `{ timeZone, phases (default [apply]), cover (whole-job by default, or
+start), allow?: weekly windows, blackouts?: absolute ranges }`, all of which must allow the job; the merge is a union.
+`whole-job` checks each minute from the start to the hard deadline. See ARCHITECTURE.md.
+
+Runner decisions where ARCHITECTURE.md was silent:
+
+- The supervisor sends the first SIGINT to Terraform only (as an operator's Ctrl-C would reach it), the second too,
+  and SIGKILL to the whole group; after any exit it kills what is left in the group. A cancellation (abort signal)
+  is a soft stop with a 60 s grace before the hard stop (never later than the hard deadline). The kill grace after the
+  second SIGINT defaults to 10 s.
+- `lockMayBeHeld` is set for lock-taking commands (plan with locking, apply) after a second interrupt or SIGKILL, or
+  when Terraform printed `Error releasing the state lock`. The lock ID is parsed from `Lock Info: ID:` when present.
+- `TF_DATA_DIR` is a fresh scratch directory, so a committed `.terraform` is ignored; local state is detected from
+  `<TF_DATA_DIR>/terraform.tfstate` after `init`. `unsafeAllowLocalBackend` exists for tests only.
+- `.terraform.lock.hcl` is required even for a stack that uses only the built-in provider (an empty lock file with
+  the header comment passes).
+- Environment: built from an allow-list; `PATH` is the terraform binary's directory only, shared AWS files point at
+  `/dev/null`, `AWS_EC2_METADATA_DISABLED=true`, and with an egress proxy `NO_PROXY` gains `127.0.0.1,localhost`.
+- The endpoint's URL has a random path as well as the random token, returns `no-store`, and answers provider errors
+  with a 500 that carries no details.
+- Redaction: access key IDs `AKIA`/`ASIA` only (unique IDs such as `AROA` appear in plans legitimately), secret keys
+  next to their name, GitHub tokens, and known values (served credentials, the endpoint token, `knownSecrets`), raw
+  and JSON-escaped. A match stops Terraform with one SIGINT (an abrupt kill mid-apply could lose state) and the job
+  fails; the matched text and the rest of the stream are withheld. PEM private keys are not matched by default
+  (`tls_private_key` keeps them in state, which the plan JSON carries). The endpoint token is a known value too, so a
+  configuration that reads `/proc/self/environ` into the plan fails the job: stricter than ARCHITECTURE.md's "useless
+  outside the sandbox".
+- The plan job keeps the full plan as `analysis.tfplan` (never stored) and stores the targeted `plan.tfplan`, or the
+  full plan when nothing needed excluding. An apply re-runs `analyzeProvisioners` on the saved plan and requires
+  `clean`, re-runs the plan-phase preconditions with today's policy, and recomputes the change-set and per-obligation
+  fingerprints, which must equal the plan record's.
+- Variables go through a `-var-file` in scratch (validation against the registry is TODO(S4)).
+
+Multi-slot credentials (needs the user's decision; S3 implements one slot and refuses more):
+
+- `credential_process`: the AWS SDK for Go v2 builds the command as `exec.CommandContext(ctx, "sh", "-c", command)`
+  on non-Windows systems (its default command builder in `credentials/processcreds`), so it needs `sh` on `PATH`. I am
+  fairly sure of this (about 90 percent, from memory of the SDK source; not checked against the code here, no network),
+  and that aws-sdk-go-base does not override the command builder (somewhat less sure).
+- Analysed options and the recommendation (per-slot loopback IMDS endpoints selected by named profiles) are in
+  ARCHITECTURE.md, "Runner". The recommendation depends on the provider honouring a profile's
+  `ec2_metadata_service_endpoint`, which needs the AWS provider and therefore the network to verify.
+
+Opt-in real-terraform test: `SEIFERT_TEST_TERRAFORM=1 pnpm test` ran `packages/runner/src/real-terraform.test.ts`
+against `/opt/homebrew/bin/terraform` 1.15.8, offline, plan only: `version`, `init` (built-in provider only, empty
+mirror, module manifest read), full plan, targeted re-plan, `PLANNED` with `create_time` and its dependent excluded
+and `destroy_only` kept.
+
+Found wrong or underspecified in ARCHITECTURE.md:
+
+- "The runner image's mirror is built from the union of all stacks' allow-lists": an allow-list holds version ranges
+  but a mirror holds versions, so stacks must lock versions the mirror has. The image now takes provider sets, each
+  with its lock file; who generates them (and when stacks update their locks) is open (TODO(S6)).
+- "`.terraform.lock.hcl` is present" for stacks that use only built-in providers, which Terraform writes no lock file
+  for. The runner requires one anyway (an empty one passes).
+- The architecture's multi-slot note ("named profiles with a credential helper, without reintroducing a shell") does
+  not work as stated: a credential helper means `credential_process`, which needs a shell.
+- Whether change windows bind plans, and whether they bind the start or the whole job, was open (decided above).
+- The lock ID "recorded" after a hard kill: Terraform does not print the ID it holds, so it is usually unknown at that
+  point.
+- The runner image as a Lambda container needs the Lambda runtime API loop (TODO(S9)); ARCHITECTURE.md says one image
+  serves all three executors without mentioning it.

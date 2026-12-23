@@ -3,12 +3,6 @@
 - S4/S6 (moved from S1, which was scoped to pure domain logic): the Store, Orchestrator, Executor, Source, Blob, Vault,
   Notifier and Reviewer port interfaces in `packages/core/src/ports.ts`, and their contract suites in
   `packages/testing`.
-- S3: source scan of the stack's `.tf` / `.tf.json` files for `removed` blocks with provisioners, fed to
-  `analyzeProvisioners` as `removedBlockScan`; until then every delete of an unconfigured resource is refused.
-- S3: optionally recover provisioner `when` and locals from the same scan to make exclusion less conservative.
-- S3: change windows in the preconditions schema and merge.
-- S3: the runner computes change-set and per-obligation fingerprints with the vault's fingerprint key
-  (`FingerprintKey` in `core/plan-analysis.ts`).
 - S4/S6: the `Vault` port's `fingerprintKey`, `vault-kms` over a KMS `HMAC_256` key (`GenerateMac`), `vault-local`
   over a WebCrypto key, a requirement row `vault runner mac` and the key in the vault HCL module.
 - S4: replace `infra/modules/aws/dynamodb`'s errtraq schema (`indexes.json`, the `META|schema` item, the store
@@ -38,3 +32,28 @@
   actors are matched in `http/auth.ts`; recent-authentication checks for approve, reject, unlock and cancel.
 - Later: minting Seifert tokens (the token issuer for machine clients); the claim set is fixed in
   `seifertTokenClaimsSchema`.
+- S8 (needs the user's decision): the multi-slot credential mechanism. Recommended: per-slot loopback IMDS endpoints
+  selected by named profiles (ARCHITECTURE.md, "Runner"). Verify against the real AWS provider first: a profile's
+  `ec2_metadata_service_endpoint` is honoured, `skip_metadata_api_check` and a missing profile fail closed. Until
+  then the runner refuses stacks with more than one slot (`stack.credentials.slots`).
+- S4: refuse more than one credential slot in registry validation too, validate job `variables` against the stack's
+  declared ones, and check `terraform.version` is a valid constraint the image's Terraform satisfies.
+- S6: wire the runner's entry point (`packages/runner/src/main.ts`): job loading, the `Store`, `Source`, `Blob` and
+  `Vault` ports behind the runner's local interfaces (`packages/runner/src/ports.ts`), the plan and target role
+  sessions (`SourceIdentity`, session tags) as the credential provider, and the image's `SEIFERT_*` settings.
+- S6: the pre-init checks that need AWS or the store: caller identity in the stack's account and region,
+  `NEEDS_ATTENTION`, required job tags.
+- S6: the runner image: pin both base images by digest and the terraform 1.15.8 checksums in
+  `images/runner/Dockerfile`, generate the provider sets and their lock files (`terraform providers lock
+  -platform=linux_amd64 -platform=linux_arm64`) from the union of the stacks' allow-lists, build it, and run it with
+  a read-only root and a writable `/tmp`.
+- S4/S6: the force-unlock job must find the lock ID in the backend when the runner could not parse one from the
+  output (a killed Terraform usually prints none).
+- S5: pass the GitHub installation token to the runner's scanner as a known secret (`RunnerContext.knownSecrets`);
+  run generators before the pre-init checks (`TODO(S5)` in `packages/runner/src/job.ts`).
+- S7: the runner fingerprints every obligation scope it is given; dropping obligations that match nothing is the
+  evaluator's job.
+- S9: the Lambda runtime API loop for the runner image as a Lambda container.
+- Later: recover locals in the source scan, so `config-graph` need not treat each module's locals as one opaque node.
+- Later: follow provider configurations in `config-graph` (plan JSON `configuration.provider_config` and each
+  resource's `provider_config_key`); today the exclusion verification round catches a dependency missed that way.

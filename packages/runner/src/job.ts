@@ -329,6 +329,7 @@ async function prepare(
   await mkdir(scratch, { mode: 0o700 });
   progress("source", "fetching the pinned source");
   await context.fetchSource(sourceRoot);
+  // TODO(S5): run the stack's pinned generator here, and plan the root it generates.
   const rootDir = resolve(sourceRoot, stack.path);
   if (!inside(rootDir, sourceRoot))
     throw refuse([

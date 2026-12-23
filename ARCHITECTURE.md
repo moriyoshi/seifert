@@ -368,7 +368,30 @@ Preconditions come from the stack config. A request may only tighten them; the m
 - The source SHA matches the job (and the token's `sha` claim when required); the ref is allowed.
 - `.terraform.lock.hcl` is present. Every provider in it is on the allow-list, within its version range.
 - A remote backend is configured (local state is refused: executors are ephemeral). The stack is not `NEEDS_ATTENTION`.
-- Optional change windows and required job tags.
+- Optional change windows (below) and required job tags.
+
+**Change windows** (`preconditions.changeWindows`, `core/change-windows.ts`) are a list of policies, and every policy
+must allow the job:
+
+```yaml
+changeWindows:
+  - timeZone: Asia/Tokyo           # IANA name, read with Intl.DateTimeFormat
+    phases: [apply]                # default [apply]; plan jobs are unrestricted unless listed
+    cover: whole-job               # default; or start
+    allow:                         # optional weekly windows in the zone's wall-clock time
+      - { days: [mon, tue, wed, thu], start: "09:00", end: "17:00" }
+      - { days: [fri], start: "22:00", end: "02:00" }    # an end at or before the start runs past midnight
+    blackouts:                     # optional absolute ranges, ISO 8601 with Z or an offset
+      - { start: "2026-12-28T00:00:00+09:00", end: "2027-01-04T00:00:00+09:00", reason: year end }
+```
+
+A policy allows an instant when it is inside one of its `allow` windows (if it has any) and inside none of its
+blackouts; starts are inclusive, ends exclusive, `24:00` ends a day. `whole-job` requires every instant from the
+job's start (the runner's clock) to its hard deadline to be allowed, so an apply that could run past a window's end is
+refused at the start; `start` checks the start only. Times have minute precision and every current IANA offset is a
+whole number of minutes, so checking each minute is exact, and DST follows the zone's rules (a wall-clock time
+that does not exist on a day never occurs). The merge is a union of the stack's and the request's policies, so a
+request can only add constraints.
 
 **`init`:** `terraform init -lockfile=readonly`, installing providers only from the filesystem mirror in the runner
 image (no `direct` installation); checksums are checked against the lock file. After init, the selected providers are
@@ -393,7 +416,10 @@ still applies; the plan must not be `STALE`.
 - A provider outside the list is always a rejection (`PRECONDITION_FAILED`, naming the provider and the module that
   requires it). There is no exclude mode for providers: Terraform cannot initialize without them, and providers such as
   `external` run code during `plan`.
-- The runner image's mirror is built from the union of all stacks' allow-lists.
+- The runner image's mirror is built from the union of all stacks' allow-lists: `images/runner/providers/<set>/`
+  holds a configuration and a lock file per provider set, every set is mirrored into one directory with
+  `terraform providers mirror`, and the build then runs `init -lockfile=readonly` against the mirror for every set.
+  A stack's lock file must name versions the mirror holds.
 
 ### Provisioners
 
@@ -402,17 +428,33 @@ recorded in the plan JSON, which covers every module, including remote ones. Pro
 `dynamic` blocks, so nothing in a resource block is hidden from it.
 
 Verified in S1 against Terraform 1.15.8 (plan format 1.2): a resource's `provisioners` list carries only each
-provisioner's `type` and `expressions`. **`when` is not exposed**, so Seifert cannot tell creation-time from
-destroy-time provisioners and treats every provisioner as possibly both.
+provisioner's `type` and `expressions`. **`when` is not exposed** in plan JSON, so the runner reads it from the
+source (the source scan below). Without a usable scan, every provisioner counts as possibly both creation-time and
+destroy-time.
+
+**Source scan** (`core/source-scan.ts`, run by the runner after `init`). A hand-written, fail-closed reader of `.tf`
+(native syntax: strings with `${}` / `%{}` templates and escapes, heredocs with HCL's end-marker rule, all three
+comment forms, nested brackets) and `.tf.json` (a strict JSON reader that refuses duplicate keys). It reads only the
+block structure: top-level `resource` and `removed` blocks and their direct `provisioner` blocks, with each
+provisioner's type and `when` (absent or `create` is creation-time, `destroy` destroy-time, bare or quoted; anything
+else is unknown, which counts as both). It covers every module the configuration instantiates, local and remote,
+through `init`'s module manifest (`<TF_DATA_DIR>/modules/modules.json`), reading only directories inside the fetched
+source or the data directory; the plan's module tree must be fully covered or the scan is not used. Anything it cannot
+read with confidence fails the whole scan, and a failed scan means "unknown": the conservative rules apply and the
+job carries a `source-scan` warning. Resources declared in override files get no provisioner list (overrides replace
+provisioner blocks). Locals are not recovered.
+
+With the scan, a resource whose scanned provisioner list matches the plan's (same types in the same order) has a
+creation-time provisioner trigger on create and replace only, and a destroy-time one on delete and replace only.
 
 Two modes per stack. A request may switch `exclude` to `reject`, never the reverse:
 
 - **`exclude` (default).** Provisioners run only on create (and on destroy for `when = destroy`), so only instances
   whose planned action could trigger one need excluding:
   1. Full plan, saved for analysis only, never applied.
-  2. Offending instances: a resource with a prohibited provisioner and an action of `create`, `replace` or `delete`
-     (since `when` is not visible, every provisioner may be creation-time or destroy-time). Updates, no-ops and
-     forgets never trigger one.
+  2. Offending instances: a resource with a prohibited provisioner that the planned action triggers: `create` or
+     `replace` for a creation-time one, `delete` or `replace` for a destroy-time one, and all three when `when` is
+     unknown. Updates, no-ops and forgets never trigger one.
   3. Add everything that depends on them, directly or indirectly, from the references in the plan's configuration.
   4. Re-plan with `-target` for every changing instance not excluded. This targeted plan is the one reviewed, approved,
      fingerprinted and applied.
@@ -430,10 +472,11 @@ shows the provisioner's command.
 
 `removed` blocks: verified in S1, **the plan JSON does not expose them at all**. A resource removed through a
 `removed` block that carries a destroy-time provisioner appears only as a `delete` with
-`action_reason: delete_because_no_resource_config`, exactly like a resource whose block was simply deleted. So a delete
-of a resource with no configuration is refused in either mode until a source scan of the stack's `.tf` files (S3)
-lists the `removed` blocks that carry provisioners. With that scan, deletes it names are refused and the others
-proceed.
+`action_reason: delete_because_no_resource_config`, exactly like a resource whose block was simply deleted. The source
+scan lists the `removed` blocks that carry provisioners (their `from` taken relative to the module that declares
+them): a delete it names is refused in either mode, and the other deletes of unconfigured resources proceed. Without a
+usable scan, every delete of a resource with no configuration is refused. A `removed` block for a module cannot carry
+provisioners (the scan fails if one does).
 
 Defense in depth: the runner image is distroless (no `/bin/sh`), so a default `local-exec` fails even if the check had a
 bug. An `interpreter` pointing at a binary that does exist is caught only by the check. Per-job network egress allows
@@ -448,7 +491,18 @@ Steps: load the job, fetch the pinned source, run the generator if any, pre-init
 exclusion, upload artifacts; or, for an apply: fetch, verify the plan hash, re-check, `apply`, upload results.
 
 - **Deadline supervisor.** Owns the Terraform child process (spawned in its own process group) and the soft and hard
-  deadlines. It is covered by a contract test with a fake `terraform` that ignores SIGINT.
+  deadlines. It is covered by a contract test with a fake `terraform` that ignores SIGINT. A cancellation (SIGTERM to
+  the runner, `Executor.cancel`) takes the same path: one SIGINT, then the hard stop after a grace. When Terraform
+  exits, anything left in its process group is killed. "The lock may still be held" is recorded when Terraform got a
+  second interrupt or SIGKILL, or printed `Error releasing the state lock`; the lock ID is taken from Terraform's
+  `Lock Info` output when it printed one (it usually does not when killed, so the force-unlock job may have to read
+  the ID from the backend).
+- **Terraform driver.** `version -json` (the binary must satisfy the stack's `terraform.version` constraint), `init
+  -lockfile=readonly`, `plan -out` with `-lock-timeout` (or `-lock=false` for parallel plans), `show -json`, `apply
+  <planfile>`, all with `-input=false -no-color`. The runner writes the CLI configuration (`TF_CLI_CONFIG_FILE`):
+  `provider_installation { filesystem_mirror { ... } }` with no `direct` block, `disable_checkpoint`, no
+  `plugin_cache_dir`. `TF_DATA_DIR` is a fresh scratch directory, so a `.terraform` directory committed to the source
+  is ignored. Local state is detected from the data directory's backend record after `init`.
 - **Plan JSON.** Parsed with a zod schema covering the parts Seifert reads (`resource_changes`, actions, `before`,
   `after`, `after_unknown`, sensitivity markers, `configuration` with provisioners and references, `format_version`).
 - **Credentials never reach Terraform as raw values.**
@@ -457,12 +511,43 @@ exclusion, upload artifacts; or, for an apply: fetch, verify the plan hash, re-c
     `file("/proc/self/environ")` are evaluated during `plan` and their values reach the plan JSON; with this design they
     can only reveal a loopback URL and a token that are useless outside the sandbox. The `http` provider is not allowed,
     so configuration cannot call the endpoint itself.
-  - The runner strips its own credentials (the Lambda function role's `AWS_*` variables, the ECS task-role URI,
-    CodeBuild's equivalents) from Terraform's environment.
-  - Stacks with several credential slots need different credentials per provider alias. The mechanism (named profiles
-    with a credential helper, without reintroducing a shell) is to be settled in S3.
+  - Terraform's environment is built from an allow-list, not by stripping the runner's: only egress proxy and TLS
+    trust variables are inherited, and everything else (`PATH` set to the terraform binary's directory, `HOME`,
+    `TMPDIR`, `TF_IN_AUTOMATION`, `TF_INPUT=0`, `CHECKPOINT_DISABLE`, the endpoint variables, the region,
+    `AWS_EC2_METADATA_DISABLED`, shared AWS files pointed at `/dev/null`) is set by the runner. So the runner's own
+    credentials (the Lambda function role's `AWS_*` variables, the ECS task-role URI, CodeBuild's variables) never
+    reach Terraform, and a final check refuses any `AWS_*`, `ECS_CONTAINER_METADATA_*`, Lambda, CodeBuild, `TF_*`
+    (`TF_LOG`, `TF_CLI_ARGS`, `TF_VAR_*`) or `SEIFERT_*` variable the runner did not set.
+  - **Several credential slots: recommendation pending a decision** (S3 implements one slot; a stack with more is
+    refused at `stack.credentials.slots`). Each provider alias would need its own credentials, and the options are:
+    - Per-slot container endpoints: impossible, `AWS_CONTAINER_CREDENTIALS_FULL_URI` is one variable for every
+      provider process.
+    - `credential_process` per profile: the AWS SDK for Go v2 (which the AWS provider uses) runs the command as
+      `sh -c <command>` on Unix, looked up on `PATH`, so it fails in an image without a shell. Putting an exec-only
+      `sh` shim on Terraform's `PATH` would make it work, but `local-exec` would find the same binary, which undoes
+      the "no shell" defense.
+    - Shared credentials files with static per-profile keys: `file()` can read them into the plan, and an
+      `aws_s3_object` could carry them out to any bucket; redaction only catches verbatim copies. Rejected.
+    - Provider `assume_role` from one base identity: slot roles trust only human principals and each slot has its own
+      approver, so there is no single base. Rejected.
+    - **Recommended: per-slot loopback IMDS endpoints selected by named profiles.** The runner writes a shared config
+      file (`AWS_CONFIG_FILE`) with one `[profile seifert-slot-<id>]` per slot holding only
+      `ec2_metadata_service_endpoint = http://127.0.0.1:<port>/` (no secrets on disk), serves each slot's session on
+      its own port with the IMDSv2 protocol (a `PUT` with `X-aws-ec2-metadata-token-ttl-seconds` for a session token,
+      then `GET` with `X-aws-ec2-metadata-token`), sets `AWS_PROFILE` to the default slot, and sets no container
+      variables (the SDK prefers them to IMDS for every profile). Provider aliases name their slot with `profile`.
+      Like the container endpoint, configuration can read the URLs but cannot send the required headers. To verify
+      before adopting it (S8, it needs the AWS provider and so the network): that the provider's credential chain
+      honours a profile's `ec2_metadata_service_endpoint`, that `skip_metadata_api_check` or a missing profile fails
+      closed, and the redaction of every slot's values.
 - **Redaction.** Output and artifacts are scanned for credential patterns and known secret values; a match aborts the
-  job. `TF_LOG` is forced off.
+  job. `TF_LOG` is forced off. The patterns are AWS access key IDs (`AKIA`, `ASIA`; not the non-secret unique IDs such
+  as `AROA`), AWS secret keys next to their name, and GitHub tokens; the known values are every credential the
+  endpoint served (registered before it is served), the endpoint's token and the source token, raw and JSON-escaped.
+  Streams hold back their last characters until the next chunk shows they cannot start a match, so a secret split
+  across chunks is caught before any of it is logged; a match stops Terraform gracefully and withholds the rest of
+  its output. PEM private keys are not matched by default, because `tls_private_key` keeps them in state and the plan
+  JSON carries prior state. `plan.bin` is not scanned (it is compressed); its JSON rendering is.
 - **Target access.** For plans, the runner assumes the stack's read-only `planAccess` role. For applies, it assumes the
   target role, or uses approver-lent credentials through the slots. Every session sets `SourceIdentity` to the
   requester's (or approver's) canonical principal and tags `seifert:job`, `seifert:stack`, `seifert:plan`.

@@ -18,7 +18,7 @@ import { ownProperty } from "./plan-schema.js";
  *
  * A reference the graph cannot resolve (an unknown keyword, a resource the module does not
  * declare) is treated like a local: it depends on everything in the module. Provider
- * configurations are not followed (TODO(S3)); the exclusion verification step catches a dependency
+ * configurations are not followed (TODO(Later)); the exclusion verification step catches a dependency
  * missed that way.
  */
 export interface ConfigGraph {
