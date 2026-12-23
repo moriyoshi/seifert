@@ -11,6 +11,7 @@
     "baseUrl": ".",
     "paths": {
       "@moriyoshi/seifert-core": ["packages/core/src/index.ts"],
+      "@moriyoshi/seifert-http": ["packages/http/src/index.ts"],
       "@moriyoshi/seifert-aws-signing": ["packages/aws-signing/src/index.ts"],
       "@moriyoshi/seifert-testing": ["packages/testing/src/index.ts"],
       "@moriyoshi/seifert-infra-gen": ["packages/infra-gen/src/index.ts"],
@@ -28,5 +29,5 @@
       ]
     }
   },
-  "include": ["packages/core/src/**/*.ts"]
+  "include": ["packages/core/src/**/*.ts", "packages/http/src/**/*.ts"]
 }
