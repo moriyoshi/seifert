@@ -1,8 +1,7 @@
 # TODO
 
-- S5/S6/S7/S11: the Source (S5), Orchestrator, Executor, Blob, Vault (S6), Notifier (S7) and Reviewer (S11) port
-  interfaces and their contract suites. The Store port and its suite are done (S4, `core/store.ts`,
-  `testing/store-contract.ts`).
+- S6/S7/S11: the Orchestrator, Executor, Blob, Vault (S6), Notifier (S7) and Reviewer (S11) port interfaces and
+  their contract suites. Store (S4) and Source (S5, `core/sources.ts`, `testing/source-contract.ts`) are done.
 - S6: the `Vault` port's `fingerprintKey` (not needed by the store or scheduler, so not S4), `vault-kms` over a KMS `HMAC_256` key (`GenerateMac`), `vault-local`
   over a WebCrypto key, a requirement row `vault runner mac` and the key in the vault HCL module.
 - S6: the `s3` module's runner policies scoped by the `seifert:job` and `seifert:plan` session tags, the `blob-s3`
@@ -59,8 +58,21 @@
   a read-only root and a writable `/tmp`.
 - S6: the force-unlock job (job kind `unlock`, scheduled since S4) must run `terraform force-unlock`, and find the
   lock ID in the backend when the runner could not parse one from the output (a killed Terraform usually prints none).
-- S5: pass the GitHub installation token to the runner's scanner as a known secret (`RunnerContext.knownSecrets`);
-  run generators before the pre-init checks (`TODO(S5)` in `packages/runner/src/job.ts`).
+- S6: wire sources: construct the source adapters per `sources` key in the api (`Scheduler` option `sources`) and
+  steps roles; Prepare calls `Source.mint` and stores the token in the vault under the job's encryption context; the
+  runner builds `RunnerContext.source` from `Source.fetch` and the decrypted token; pass `registrySourceOptions` and
+  the image's generator versions to `parseStackRegistry`; the orchestrator gives an auto job's apply phase its plan
+  record's source digest and generator record (the job record has no digest).
+- S6: the runner's egress allow-list for sources (`api.github.com`, `codeload.github.com` or the GHES host, the S3
+  endpoints), and the `github-app-secret` and `s3-source` modules in the generated root (no `terraform test` suites
+  yet: the AWS provider is not cached here).
+- S6: scope the S3 source's runner `fetch` policy to the job's stack (`seifert:stack` session tag), which needs a key
+  convention carrying the stack name.
+- S6 (needs the user's decision): package the errtraq generator in the runner image. Open: errtraq stack files are
+  TypeScript that imports errtraq's packages (the image must resolve them without the repository's node_modules), and
+  generated roots reference `errtraq build` output (Lambda bundles), which `infra generate` alone does not produce.
+  Also decide the generator's isolation (see the S5 journal entry): it executes repository code in the runner's
+  container, which can read the runner's own environment through `/proc`.
 - S7: the runner fingerprints every obligation scope it is given; dropping obligations that match nothing is the
   evaluator's job.
 - S9: the Lambda runtime API loop for the runner image as a Lambda container.

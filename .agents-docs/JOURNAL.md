@@ -426,3 +426,84 @@ The user confirmed: an apply needs its plan job `ARMED` until S7; taking over an
   hold sensitive values. Not checked with `terraform test` here: the AWS provider is not cached and was not
   downloaded.
 - Verified: the gate, and the Store contract against the local DynamoDB emulator (`winterbaume-server`): 27 of 27.
+
+## 2026-12-23 — S5: sources
+
+Built:
+
+- `packages/core/src/sources.ts`: the `Source` port, `SourceError`, registry source schemas (`github`, `s3`) and the
+  generator schema (`errtraq`), `PinnedSource`, request checks (`sourceRequestIssues`, `isQualifiedRef`),
+  `pinnedSourceIssues`, `boundedBody`, `treeDigest`, `registrySourceOptions`. `stack-registry.ts` parses `source` and
+  `generator` per kind with path-named issues; `store.ts` adds `source` to jobs and `source`, `generator` to plans;
+  `scheduler.ts` resolves at submission (`SchedulerOptions.sources`) and records digests at `plan.completed`.
+- `AdapterManifest.accessFreeCapabilities`: capabilities whose `null` policy is intended on an IAM platform (the
+  validation refused every `null` policy outside secret bindings, so `fetch` for GitHub and `mint` for S3 could not
+  be expressed otherwise).
+- `packages/testing/src/source-contract.ts` (8 cases), run against both adapters; `scheduler-source.test.ts`.
+- `packages/adapters/source-github-app` (WebCrypto RS256 App JWT, PKCS#1 to PKCS#8 wrapping, installation tokens
+  scoped by `repository_ids`, git refs API with tag peeling, compare API for requested commits, tarball through one
+  redirect) and `packages/adapters/source-s3` (fetch plus SigV4 over `seifert-aws-signing`). Offline fakes of GitHub
+  (verifies the JWT signature and token scoping) and S3 (versioning, `null` versions, delete markers).
+- `infra/modules/aws/github-app-secret` and `s3-source` (policies only); `terraform fmt` checked, nothing else.
+- `packages/runner`: `archive.ts` (strict ustar/pax/GNU reader over `node:zlib`, safe extraction, tree digest),
+  `generator.ts` (installs, arguments, supervised run, output digest), `generatorEnvironment`; `job.ts` checks the
+  pinned source against the stack, fetches, extracts, verifies the digest, runs the generator before the credentials
+  endpoint, and reports `sourceDigest` and `generator`. `RunnerContext.fetchSource` became `source` (fetch plus
+  token, the token a known secret); `RunnerStack.path` became `source` (path and scope). Test support: a tar builder
+  for malicious archives, a fake generator.
+- `supervisor.ts`: `kill(-pgid)` now also tolerates `EPERM`. macOS answers `EPERM` instead of `ESRCH` for a group
+  whose members have exited but are not reaped; under full-suite load this threw from the exit handler and failed
+  "kills the whole process group" (seen in the first full run, never in four isolated runs; the two full runs
+  after the fix passed, which does not prove the race is gone).
+
+Forked: nothing from errtraq (`blob-s3`'s mechanics were not needed: the S3 source makes HEAD and GET requests
+through the already-forked `awsRequest`, and `boundedBody` replaces `checkedStream`). THIRD_PARTY_NOTICES.md is
+unchanged. No dependency was added.
+
+Decisions where ARCHITECTURE.md was silent (recorded in "Stack registry" and "Sources"):
+
+- `source.type` names a deployment `sources` key, and the selection's manifest (`capabilities.sourceKind`) gives
+  the kind; one GitHub selection is one App installation.
+- S3 sources are one `.tar.gz` object pinned by `versionId`; the `prefix` form is refused (one `versionId` cannot pin
+  many objects). Archives are tar.gz for both kinds.
+- `scope` (default `path`) is what the runner extracts; a stack that calls `../../modules/x` sets `scope` to a
+  common ancestor. This follows the brief's "the stack's path only" by default and keeps monorepo layouts possible.
+- GitHub requests always name a fully qualified ref; a `sha` must be on it (fork-network commits are refused).
+  `allowedRefs` stays in `preconditions` (exact refs), passed to `resolve`; it is refused for S3 sources, and so is
+  `requireSourceShaClaim`.
+- The content digest is a tree digest, not an archive hash (GitHub tarballs are generated on the fly), recorded by
+  the plan job and checked by the apply job; the registry entry is re-checked against the pinned source in the
+  runner, so a tampered job record cannot point a stack at other code.
+- Generators: `errtraq` only; an exact version that the image ships; run before the credentials endpoint starts,
+  with an empty environment; the generated root's digest is on the plan record and an apply regenerates and compares
+  (a non-deterministic generator therefore cannot be applied). `lockFile` supplies the lock file Terraform needs.
+
+Not verified (no network, no cloud): the real GitHub API (the fakes follow the documented shapes of
+`POST /app/installations/{id}/access_tokens`, `GET /repos/{o}/{r}`, `git/ref`, `git/tags`, `compare`, `tarball`), real
+S3 (HEAD and GET with `versionId`, `?versioning`), the HCL modules (`terraform validate` needs the AWS provider), and a
+real errtraq generator run (the mechanism is tested with a fake generator; image packaging is TODO(S6)).
+
+Found wrong or underspecified in ARCHITECTURE.md:
+
+- The S3 example (`prefix: prod/network/`) cannot be pinned by one `versionId`; replaced by `key`.
+- "Verifies the content hash against the job record" did not say what is hashed or who records it; a hash of
+  GitHub's archive bytes would not be stable.
+- Resolving a bare `sha` is unsafe on GitHub (fork networks); the architecture implied `ref` or `sha`.
+- Whether the runner extracts the whole repository or the stack's path was open; local module calls outside `path`
+  need more than `path`.
+- The derived-grant validation had no way to say a capability needs no cloud access (`accessFreeCapabilities`).
+- Generators: errtraq's `infra generate` executes the TypeScript stack file, which is repository code. It runs as
+  the runner's user in the runner's container, so it can read the runner's own environment (`/proc/<ppid>/environ`:
+  the ECS task-role URI, Lambda's `AWS_*` keys) and call those endpoints, even though its own environment is empty
+  and the credentials endpoint is not up yet. Terraform cannot do this (no `http` or `external` provider), so this is
+  a new exposure. Options for S6: run generators in a separate executor or container, drop to another uid (needs the
+  runner to start with the privilege), or allow only generators that do not execute repository code. Needs the
+  user's decision before errtraq generators are enabled in a deployment.
+- errtraq-generated roots reference `errtraq build` artifacts and import errtraq packages; "plans the generated root"
+  is not achievable with `infra generate` alone.
+- The runner's egress allow-list must include the source hosts (it said "the source host"; GitHub needs the API and
+  `codeload.github.com`).
+
+Verified: `pnpm typecheck`, `pnpm lint` (biome and the layering check), `pnpm test` (48 files: 46 passed, 2 skipped;
+705 tests passed, 28 skipped, up from 609; two consecutive full runs), `pnpm build` all exit 0;
+`SEIFERT_TEST_TERRAFORM=1` real-terraform test passes against terraform 1.15.8 with the fetched-archive path.

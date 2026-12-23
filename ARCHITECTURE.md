@@ -256,9 +256,9 @@ A stack entry:
 
 ```yaml
 prod-network:
-  source: { type: github, repoId: 123456789, repo: org/infra, path: envs/prod/network }
-  # or: { type: s3, bucket: infra-src, prefix: prod/network/ }
-  generator: null                  # or { tool: errtraq, version: "x.y.z", stackFile: deploy/stack.ts }
+  source: { type: github, repoId: 123456789, repo: org/infra, path: envs/prod/network, scope: envs/prod }
+  # or: { type: s3, bucket: infra-src, key: prod/network/stack.tar.gz }
+  generator: null                  # or { tool: errtraq, version: "x.y.z", stackFile: deploy/stack.ts, lockFile: deploy/.terraform.lock.hcl }
   terraform: { version: "1.10.5" }
   executor: ecs
   maxTimeout: 45m
@@ -279,8 +279,21 @@ of `s`, `m`, `h` or `d` (`queueTimeout` defaults to `1h`), `terraform.version` m
 Terraform, `executor` must name a deployment executor whose `maxTimeoutSec` covers `maxTimeout`, at most one
 credential slot is allowed until S8, and `variables` declare `type` (`string`, `number`, `bool`) with optional
 `pattern` (matched in full), `enum`, `minimum`, `maximum` and `maxLength` (default 1024). A request may set only
-declared variables; the scheduler checks them at submission and the runner again. `source`, `generator`, `approval`
-and the slot fields beyond `id` are opaque until their slices.
+declared variables; the scheduler checks them at submission and the runner again. `source` and `generator` are
+parsed by `core/sources.ts` (S5, see [Sources](#sources)); `approval` and the slot fields beyond `id` are opaque
+until their slices.
+
+- `source.type` is a key of the deployment's `sources`; that selection's manifest (`capabilities.sourceKind`) decides
+  the kind. Without the deployment (`RegistryOptions.sources` absent) the type must itself be `github` or `s3`.
+- `github`: `repoId` (the identity), `repo` (`owner/name`, where the API is asked), `path`, optional `scope`.
+- `s3`: `bucket` (no dots), `key` of one `.tar.gz` or `.tgz` object, `path`, optional `scope`. The form with
+  `prefix` is refused at `stacks.<name>.source.prefix`: a prefix of many objects cannot be pinned by one
+  `versionId`. The key must lie inside one of the selection's `locations`.
+- `path` is the root module (or the generator's working directory); `scope` is what the runner extracts, `path`
+  by default, or an ancestor of it when the root calls local modules elsewhere in the repository.
+- `preconditions.allowedRefs` and `requireSourceShaClaim` apply to GitHub sources only and are refused otherwise.
+- `generator`: `null`, or `{ tool, version, ... }` for a tool the runner image ships; unknown tools are refused at
+  `stacks.<name>.generator.tool`, a version the image does not ship at `.version` (`RegistryOptions.generators`).
 
 ## Sources
 
@@ -289,7 +302,7 @@ holds the target's credentials: if a client could choose the source, it could ru
 
 - **Resolution at submit time.** The API resolves the reference to an immutable version and stores it on the job:
   - GitHub: ref to commit SHA through a GitHub App installation token, read-only, scoped to the registered repository.
-  - S3: key to `versionId`; the bucket must have versioning enabled and the stack's prefix is fixed.
+  - S3: key to `versionId`; the bucket must have versioning enabled and the stack's archive key is fixed.
 - **Fetch in the runner.** The orchestrator's Prepare step mints a fresh installation token and stores it in the vault
   under the job's encryption context; the runner decrypts it, fetches the tarball at the pinned SHA, and verifies the
   content hash against the job record.
@@ -298,6 +311,77 @@ holds the target's credentials: if a client could choose the source, it could ru
   generator in the sandbox (for example `errtraq infra generate` on an errtraq stack file), and plans the generated root.
   The generator's version is part of the plan record. Errtraq never runs `terraform apply`; this is how Seifert applies
   errtraq deployments.
+
+### The Source port and its adapters (S5)
+
+`core/sources.ts`, `packages/adapters/source-github-app`, `packages/adapters/source-s3`, contract suite
+`testing/source-contract.ts`.
+
+- **Port.** `resolve(stack, { ref?, sha?, versionId? }, { allowedRefs? }) -> PinnedSource` (`api`, at submission),
+  `mint(pinned) -> { token, expiresAt } | null` (`steps`, at Prepare), `fetch(pinned, access) -> { format: "tar.gz",
+  body, stripTopLevel }` (runner). Errors are `SourceError`s with a code (`invalid`, `not-allowed`, `not-found`,
+  `not-pinned`, `denied`, `too-large`, `corrupt`, `unavailable`) and a path. A `PinnedSource` is
+  `{ kind: github, type, repoId, repo, ref, sha, path, scope, digest? }` or
+  `{ kind: s3, type, bucket, key, versionId, path, scope, digest? }`; `fetch` parses its argument with that schema
+  and refuses anything else (`not-pinned`: a branch name or short SHA, an S3 version `null`) before any request.
+- **Requests.** GitHub: a fully qualified `ref` (`refs/heads/<b>` or `refs/tags/<t>`, git's ref-name rules) is
+  required, and must be in `allowedRefs` when set; an optional `sha` must be the ref's head or an ancestor of it
+  (the compare API: `status: ahead` and the merge base equal to it). A bare SHA is never enough: GitHub serves
+  commits of any fork in the network through the parent repository's API. S3: no ref or SHA; an optional
+  `versionId`, else the current version.
+- **GitHub identity.** Every installation token is minted with `repository_ids: [repoId]` and `permissions:
+  { contents: read }`, and refused if GitHub grants anything else (beyond `metadata: read`) or other repositories.
+  A repository re-created under the registered name is therefore invisible to it; `resolve` also requires the name to
+  answer with `repoId`, and treats a redirect (a rename) as an error that names the registry. The App JWT is RS256
+  over WebCrypto (`iat` 60 s back, `exp` 9 minutes ahead), from the PEM GitHub issues (PKCS#1, wrapped into PKCS#8)
+  read through the `SecretSource`; one selection is one App installation (several owners need several `sources`
+  keys). `fetch` calls the tarball endpoint with the minted token and follows one redirect to an allowed archive host
+  (`codeload.github.com`) over HTTPS without the token.
+- **S3.** `resolve` requires the bucket's versioning to be `Enabled` (`GetBucketVersioning`) and the object to have a
+  real version ID (an object written while versioning was off has the version `null` and can be overwritten); a
+  delete marker is `not-found`. `fetch` reads `?versionId=` only and checks the answer carries that version. Requests
+  are SigV4-signed with `seifert-aws-signing`; there is no AWS SDK.
+- **Limits.** Adapters bound the compressed archive (`maxArchiveBytes`, 256 MiB by default); S3 refuses an oversize
+  object already at `resolve`.
+- **Requirement rows.** `source-github-app`: `resolve` and `mint` are `secretsmanager:GetSecretValue` on the App key
+  secret (`infra/modules/aws/github-app-secret`); `fetch` needs no cloud access. `source-s3`: `resolve` is
+  `s3:GetBucketVersioning` on the buckets and `s3:GetObject`, `s3:GetObjectVersion` on the location prefixes
+  (`infra/modules/aws/s3-source`); `fetch` is `s3:GetObjectVersion` only; `mint` needs nothing. A manifest lists such
+  capabilities in `accessFreeCapabilities`, so an IAM platform accepts their `null` policy.
+- **Content digest.** "The content hash on the job record" is `treeDigest` (`sources.ts`), computed by the runner
+  over the extracted scope: the SHA-256 of `seifert-tree-v1` and one JSON line per file (`[path, "f", sha256,
+  executable]`) or symlink (`[path, "l", target]`), sorted by UTF-8 path; directories, owners and timestamps do not
+  count. It is not a hash of the archive bytes, because GitHub generates tarballs on the fly and does not promise
+  identical bytes for one commit. The plan job reports it (`PlanResult.sourceDigest`), the scheduler stores it on the
+  plan record's `source.digest`, an apply job carries its plan's pinned source with it, and the runner refuses an
+  apply whose fetched tree differs (or that has no digest). Nothing is obtainable at resolve time that the runner
+  could check against the extracted tree.
+- **Scheduler.** With `SchedulerOptions.sources` (by `sources` key) and a stack with a `source`, `submit` resolves
+  plan and auto jobs and stores `source` on the job (`sha` is `pinnedVersion`: the commit or the version ID, so
+  coalescing and `lastAppliedSha` keep working). An apply takes its plan's `source` and refuses a request naming
+  `ref`, `sha` or `versionId`. `plan.completed` must carry the digest when the job has a source. Resolution happens
+  before the store is touched, so a refused source leaves no job.
+- **Extraction (runner, `archive.ts`).** A strict reader of gzip-compressed ustar with pax (`path`, `linkpath`,
+  `size`) and GNU long names, over `node:zlib`, no tar library. Refused: absolute paths, `..`, empty segments,
+  backslashes, control characters, invalid UTF-8, over-long or over-deep paths (from any header); devices, FIFOs,
+  sparse and unknown entry types; global pax headers that set a path or size; two metadata headers for one entry;
+  duplicate paths and paths under a file or a symlink; absolute symlinks and symlinks that resolve (following the
+  archive's own symlinks, as the kernel does: `s -> .` then `t -> s/../x` escapes) outside the scope; hardlinks to
+  anything but a regular file extracted before them (they become copies); more than 50 000 entries, a file over
+  256 MiB, over 1 GiB of file data or a decompressed stream past its bound; bad checksums, truncation, and non-zero
+  bytes after the end marker. Files are created with `O_EXCL | O_NOFOLLOW` and symlinks only after every file.
+  GitHub's top-level `<owner>-<repo>-<sha>/` is stripped; entries outside `scope` are read but not written.
+- **Runner order.** The pinned source must match the stack's registry entry (`pinnedSourceIssues`) before the fetch;
+  the source token is a known secret for redaction; then extraction and the digest check, then the generator, then
+  the credentials endpoint, the pre-init checks and `init`.
+- **Generators.** Supported now: `errtraq` (`{ tool: errtraq, version, stackFile, lockFile? }`, paths relative to
+  `path`). The tool is baked into the runner image at the versions stacks may pin (TODO(S6): packaging) and run as an
+  absolute executable with fixed arguments (`infra generate --stack <file> --out <dir> --module-source vendor`), no
+  shell, under the deadline supervisor, with an environment built from nothing (`PATH` its own directory, scratch
+  `HOME` and `TMPDIR`, `LANG`, `NO_COLOR`) and its output through the secret scanner. It runs before the credentials
+  endpoint starts, so no target credentials exist yet. Its output root is digested (special files and symlinks out of
+  it are refused); the plan record keeps `{ tool, version, digest }`, and an apply regenerates and refuses a root
+  with another digest. `lockFile` is copied into the generated root (refused if the generator wrote one too).
 
 ## Jobs, queueing and concurrency
 
