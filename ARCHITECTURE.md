@@ -47,7 +47,7 @@ L2  Core services    auth & grants, policy, scheduler (queue/lease/fencing), pla
                      provisioner exclusion, approvals (obligations/quorum/carry-over), credential slots, audit
 L1  Ports            Store, Orchestrator, Executor, Source, Blob, Vault, Notifier, Reviewer, Signer; Clock/Id/Logger
 L0  Adapters         dynamodb/sqlite · step-functions/in-process · lambda/ecs/codebuild/local-docker ·
-                     github-app/s3-versioned · s3/fs · kms-envelope/local-key · eventbridge/github-pr/slack · lambda/http · aws-kms/secret
+                     github-app/s3-versioned · s3/fs · kms/local · eventbridge/github-pr/slack · lambda/http · aws-kms/secret
 ```
 
 Rules, as in errtraq:
@@ -131,7 +131,7 @@ deployments/       example deployment configs
 | `Orchestrator` | Start a job workflow, resume a waiting gate, stop a job. | `orchestrator-sfn`, `orchestrator-inprocess` (standalone) |
 | `Executor` | `start(job)`, `status(handle)`, `cancel(handle)`, and a manifest stating `maxTimeout`, disk and network capabilities. | `executor-lambda`, `executor-ecs`, `executor-codebuild`, `executor-local-docker` |
 | `Source` | `resolve(ref) -> pinned version` at submit time; `fetch(pinned) -> tarball` in the runner. | `source-github-app`, `source-s3` |
-| `Blob` | Plan files, plan JSON, results, redacted logs. The S3 bucket is versioned; old versions expire per prefix, configurable, by default after 1 day for `plans/` (plan files hold sensitive values) and 30 days for `jobs/`. | `blob-s3`, `blob-fs` |
+| `Blob` | Plan files, plan JSON, results, redacted logs (`BlobStore` in TypeScript: `Blob` is the Web-standard global). The S3 bucket is versioned; old versions expire per prefix, configurable, by default after 1 day for `plans/` (plan files hold sensitive values) and 30 days for `jobs/`. | `blob-s3`, `blob-fs` |
 | `Vault` | Encrypt and decrypt short-lived secrets (approver credentials, GitHub installation tokens) bound to an encryption context; MAC plan digests with the deployment's fingerprint key (a KMS `HMAC_256` key, `GenerateMac`), which never leaves the vault. | `vault-kms`, `vault-local` |
 | `Notifier` | Deliver approval and job events. At least once. | `notifier-eventbridge`, `notifier-github-pr`, `notifier-slack` |
 | `Reviewer` | Managed AI reviewer: given a redacted review bundle, return a schema-checked verdict. | `reviewer-lambda`, `reviewer-http` |
@@ -144,6 +144,61 @@ Port semantics that are part of the contract:
 - `Source.resolve` returns an immutable reference (commit SHA, S3 `versionId`); `fetch` refuses anything else.
 - `Executor.cancel` must lead to the runner's graceful-stop path when the runner is alive.
 - Notifier and reviewer calls are idempotent on `(event id)` and `(plan id, reviewer id)`.
+
+### Vault, Blob, Executor and Orchestrator (S6a)
+
+`core/vault.ts`, `core/blob.ts`, `core/executor.ts`, `core/orchestrator.ts`; contract suites in `packages/testing`
+(`vault-contract.ts`, `blob-contract.ts`, `executor-contract.ts` with a `FakeRunner`, `orchestrator-contract.ts`
+with a `MemoryOrchestrator`).
+
+- **Vault.** `encrypt(plaintext, context) -> ciphertext`, `decrypt(ciphertext, context)`, `fingerprintKey` (a
+  `FingerprintKey`, so it goes to `planFingerprint` unchanged). The context is a string map of the keys `jobId`,
+  `purpose` (`source-token`, `credentials`), `planId`, `slot`, `principal`; `jobId` and `purpose` are required,
+  because the runner's decrypt is scoped by `jobId`. Plaintexts are at most 4096 bytes (KMS `Encrypt`; there is no
+  envelope encryption). A context mismatch, a tampered ciphertext or another key is `denied`. The source token's
+  context is `{ jobId, purpose: source-token }` (`sourceTokenContext`).
+  - `vault-kms`: KMS `Encrypt` / `Decrypt` (the key named on decrypt too) with the context, and `GenerateMac`
+    (`HMAC_SHA_256`) on a separate `HMAC_256` key. Module `kms-vault`: `encrypt` (api, dashboard, steps) needs a
+    `jobId` and only known context keys; `decrypt` (runner) needs `kms:EncryptionContext:jobId` equal to the
+    session's `seifert:job` tag; `mac` (runner, requirement row `vault runner mac`). The key policy also denies every
+    decrypt outside the caller's own job tag, so no identity policy can let the API decrypt; with the runner role
+    ARNs given (`decrypt_role_arns`, `mac_role_arns`, TODO(S6c)) it denies every other role as well.
+  - `vault-local`: AES-256-GCM with the canonical context as additional data and HMAC-SHA-256, both derived with
+    HKDF from one master secret (at least 32 bytes, base64). Every role reads the same key, so the API could
+    decrypt; it requires `long-lived-process` and is meant for the standalone platform only.
+- **Blob.** `put(key, bytes | stream, { contentType })`, `get(key, { maxBytes, version? })`, `head(key)`. Keys
+  are exactly `plans/<planId>/<name>` or `jobs/<jobId>/<name>` (`planBlobKey`, `jobBlobKey`); anything else is
+  refused before the backend. Every write records its SHA-256 and is bounded by the adapter's `maxObjectBytes`
+  (256 MiB by default; one `PutObject` with `x-amz-checksum-sha256`, no multipart); reads are bounded by the
+  caller's `maxBytes`. A missing key is `null`. Capabilities: `read` (api, dashboard, steps: both prefixes),
+  `job-read` and `job-write` (runner: `plans/${seifert:plan}/` and `jobs/${seifert:job}/` only, nothing when a tag is
+  absent; `job-read` includes `s3:ListBucket` on those prefixes so a missing object answers 404). `blob-fs` keeps no
+  versions.
+- **Executor.** `start(job) -> handle`, `status(handle)`, `cancel(handle)`. Manifest capabilities checked at
+  validation: `maxTimeoutSec`, `ephemeralDiskGiB`, `network` (`private-subnets` or `host`), `gracefulCancel: true`.
+  - **The job ID** is the only thing the runner gets from the executor: `SEIFERT_JOB_ID` in its environment (ECS
+    container override, CodeBuild environment override; the Lambda invocation payload in S9). The runner loads
+    everything else from the store. Nothing secret is in a start request (RunTask overrides are readable with
+    `ecs:DescribeTasks`).
+  - `start` is idempotent per job (ECS `clientToken` = the job ID, 12 hours). `status` reports `starting`,
+    `running`, `stopping`, `stopped` (with the exit code) or `gone`; the job's outcome is the runner's report, not
+    the exit code. `cancel` of a stopped or unknown run does nothing.
+  - **ECS.** `runTaskRequest(settings, job)` builds the one RunTask request (Fargate, private subnets, no public
+    IP, task tags `seifert:job`, `seifert:stack`, `seifert:plan`, `startedBy: seifert-runner`), and
+    `toStatesParameters` capitalizes it for Step Functions' `ecs:runTask.sync`, so the state machine (S6b) and
+    the adapter start the runner identically; job values may be JSONata expressions there. `status` and `cancel`
+    ignore a task whose `seifert:job` tag is not the handle's job. Module `ecs-runner`: read-only root filesystem,
+    a writable `/tmp` volume on ephemeral storage, an init process, all capabilities dropped, `stopTimeout` 120 s
+    (Fargate's maximum), separate task and execution roles, its own log group, HTTPS-only egress.
+  - **Cancel path.** `StopTask` makes ECS send SIGTERM, wait `stopTimeout`, then SIGKILL. The runner treats SIGTERM
+    as cancellation: one SIGINT to Terraform, the hard stop after the cancel grace (60 s by default), SIGKILL to its
+    process group 10 s later, then its report. 120 s covers that with about 50 s for the report; the runner's
+    cancel grace must stay below about 100 s for ECS's SIGKILL never to come first.
+- **Orchestrator.** `start({ jobId })` is idempotent (Step Functions: the execution name is the job ID, so job
+  IDs are at most 80 characters); `resume({ jobId, token, outcome })` completes a waiting gate once (a used token
+  is `conflict`, an unknown one `not-found`); `stop({ jobId }, reason)` ends a workflow and is a no-op for a
+  finished or unknown one. The workflow's own cleanup (stopping the executor, releasing the lease) is the
+  engine's. Adapters are S6b.
 
 ## Authentication
 
@@ -466,6 +521,12 @@ Facts of the layout (S4, `packages/adapters/store-dynamodb`, `core/store.ts`):
   only, under `RUN#<jobId>`. Its IAM session is tagged with its job ID, and DynamoDB and S3 permissions are limited to
   that job's keys by `dynamodb:LeadingKeys` and prefix conditions on the tag. Status transitions belong to the
   orchestrator. Runner writes are not fenced: they touch only the runner's own job.
+  **Open (S6a, needs a decision):** which session carries the tags. An ECS task role's (or a Lambda function role's,
+  or a CodeBuild service role's) session has no per-task tags, so the tag-scoped policies grant the task role
+  nothing on their own. If the runner assumes a job role itself with `sts:TagSession`, the tag value is
+  self-asserted and the confinement only guards against runner bugs; if the orchestrator assumes it with the tags
+  and hands the session over, it is role chaining (1 hour, no refresh by the runner) and the session must travel
+  somewhere the runner can read before it has a scoped session. See [Open questions](#open-questions).
 
 Statuses:
 
@@ -486,7 +547,8 @@ Killing Terraform mid-apply can leave the state lock held and the state unwritte
 3. **Backstop:** Step Functions `TimeoutSeconds` on the executor task, plus the executor's own limit (the Lambda
    function timeout, CodeBuild `timeoutInMinutes`). ECS has no native limit, so it relies on Step Functions stopping the
    task. That Step Functions stops the ECS task and the CodeBuild build on timeout and abort is to be verified in S6; the
-   runner's own deadlines hold regardless.
+   runner's own deadlines hold regardless. A stopped ECS task gets SIGTERM and, `stopTimeout` (120 s) later, SIGKILL
+   (see [Vault, Blob, Executor and Orchestrator](#vault-blob-executor-and-orchestrator-s6a)).
 
 ```
 effectiveTimeout = min(request.timeout, stack.maxTimeout, executor.maxTimeout, minOverSlots(credentialExpiry) - now - margin)
@@ -860,8 +922,8 @@ a subset of the HCL modules). Each forked file starts with a provenance note nam
   is hand-written.
 - **HCL modules.** Forked: `lambda-app`, `dynamodb`, `s3`, `kms-signing-key`, `alb-lambda-target`, `static-site`,
   `private-network`. New: `step-functions`, `ecs-runner`, `codebuild-runner`, `lambda-runner`, `api-gateway`,
-  `verified-access`, `github-app-secret`, and `target-roles` (installed in each target account:
-  the read-only plan role, the target role, and the slot roles' trust policies).
+  `verified-access`, `github-app-secret`, `s3-source`, `kms-vault`, and `target-roles` (installed in each target
+  account: the read-only plan role, the target role, and the slot roles' trust policies).
 - **Build.** `seifert build` produces the Lambda bundles, the runner image context, and the dashboard via a pinned `og`.
   `seifert infra generate` writes the Terraform root.
 
@@ -908,6 +970,11 @@ to destroy its table, its KMS keys and the audit bucket.
 | Later | Generators as a separate credential-free executor run, and errtraq packaging; token issuer for machine clients (AWS IAM bridge); session policies derived from plans; other clouds and IaC tools |
 
 ## Open questions
+
+- How does the runner get an IAM session tagged with `seifert:job`, `seifert:plan` and `seifert:stack` (see "Runner
+  writes")? Options: the runner assumes a job role itself (self-asserted tags); the orchestrator assumes it and
+  hands the session over (role chaining, 1 hour); one role per job; or dropping tag confinement for runner
+  identity and relying on the task role plus the vault context. Blocks wiring the runner in S6b.
 
 - Human approval channel: Seifert's API, CLI and dashboard only, or also GitHub reviews and Slack actions mirrored in?
 - Should AI reviewers start in advisory mode only (shown, never counted)?

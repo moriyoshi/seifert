@@ -1,22 +1,39 @@
 # TODO
 
-- S6/S7/S11: the Orchestrator, Executor, Blob, Vault (S6), Notifier (S7) and Reviewer (S11) port interfaces and
-  their contract suites. Store (S4) and Source (S5, `core/sources.ts`, `testing/source-contract.ts`) are done.
-- S6: the `Vault` port's `fingerprintKey` (not needed by the store or scheduler, so not S4), `vault-kms` over a KMS `HMAC_256` key (`GenerateMac`), `vault-local`
-  over a WebCrypto key, a requirement row `vault runner mac` and the key in the vault HCL module.
-- S6: the `s3` module's runner policies scoped by the `seifert:job` and `seifert:plan` session tags, the `blob-s3`
-  adapter, and the audit export bucket with Object Lock (the audit records exist in the store since S4).
-- S6: tag the runner's session with `seifert:job` (the `job-write` policy of the `dynamodb` module requires it), and
-  decide how the executors pass the job ID; the runner reads its job and writes its `RunnerJournal`.
-- S6: adapt `infra/modules/aws/lambda-app` to Seifert (drop `queue_triggers`, `cron_triggers`,
+- S7/S11: the Notifier (S7) and Reviewer (S11) port interfaces and their contract suites. Store (S4), Source (S5),
+  Vault, Blob, Executor and Orchestrator (S6a) are done.
+- S6b (needs the user's decision first): which IAM session carries the runner's `seifert:job` / `seifert:plan` /
+  `seifert:stack` tags. An ECS task role session has no per-task tags, so the tag-scoped `job-write`, `job-read`,
+  `decrypt` policies grant the task role nothing by themselves (ARCHITECTURE.md, "Runner writes" and "Open
+  questions"). The job ID itself is decided: `SEIFERT_JOB_ID` (`RUNNER_JOB_ID_ENV`).
+- S6c: the audit export bucket with Object Lock, with the exporter that writes it (the audit records exist in the
+  store since S4).
+- S6b: the deployed runtime forms of `vault-kms` (`SEIFERT_VAULT_KEY_ID`, `SEIFERT_VAULT_MAC_KEY_ID`), `blob-s3`
+  (`SEIFERT_BLOB_BUCKET`) and `executor-ecs` (`SEIFERT_ECS_RUNNER`, the module's `run_task_settings` JSON): bindings
+  to `create` config, credentials from the host.
+- S6b: `orchestrator-sfn` and `orchestrator-inprocess` against `runOrchestratorContract`; the state machine's RunTask
+  from `toStatesParameters(runTaskRequest(...))` (`executor-ecs`); check that Step Functions' `ecs:runTask.sync`
+  accepts `ClientToken`, `Tags` and `StartedBy` as passed.
+- S6c: `executor-local-docker` (not built in S6a) against `runExecutorContract`, opt-in, skipping without docker.
+- S6c: pass the runner role to `kms-vault`'s `decrypt_role_arns` and `mac_role_arns` by name, not by output
+  (`ecs-runner` takes the vault's policies as inputs, so an output reference would be a module cycle); check with real
+  KMS that `${aws:PrincipalTag/seifert:job}` works in the key policy's deny conditions.
+- S6c: `ecs-runner` inputs from the deployment: the image from `seifert build` (pinned by digest), the private
+  subnets from `private-network` outputs, static `SEIFERT_*` settings; the AWS platform must not build a Lambda for
+  the `runner` role (the descriptor hands the runner's grants to the task role).
+- S6c: adapt `infra/modules/aws/lambda-app` to Seifert (drop `queue_triggers`, `cron_triggers`,
   `bootstrap_secret_name`, `ingest_public_url`, `release_public_url`, `auth_config`, `issuer_config`, the UI
-  shell inputs and the `ERRTRAQ_*` environment names) and write the `step-functions`, `ecs-runner`,
-  `codebuild-runner`, `lambda-runner`, `api-gateway`, `verified-access`, `github-app-secret`, `target-roles`
-  and vault modules.
-- S6: the Step Functions state machine's IAM, which requirement rows cannot express yet; replace the
-  placeholder `executor` / `orchestrator` `run` row and the scoped `job-write` and `decrypt` conditions.
+  shell inputs and the `ERRTRAQ_*` environment names) and write the `step-functions`, `codebuild-runner`,
+  `lambda-runner`, `api-gateway`, `verified-access` and `target-roles` modules.
+- Later: multipart uploads in `blob-s3` for objects over one `PutObject` (`maxObjectBytes`, 256 MiB by default);
+  KMS throttling (`ThrottlingException`) is not in `aws-signing`'s retry codes for `kms` and `ecs`.
+- S8: the vault context requires `jobId` (the runner's decrypt is scoped by it), but credential records are per plan
+  (`CRED#<planId>#<slot>`) and may be supplied before the apply job exists; decide the credentials context then.
+- S6b: the Step Functions state machine's IAM, which requirement rows cannot express yet (`ecs-runner`'s `run` policy
+  is what the steps role holds for the `executor` row; the state machine needs the same plus `events:PutTargets` /
+  `PutRule` / `DescribeRule` for `.sync`). The scoped `job-write`, `job-read`, `decrypt` conditions exist (S6a).
 - S6: the deployed runtime (errtraq's `constructDeployedStack`), not forked in S0.
-- S6: validate a generated root with `terraform validate` once real adapters and modules exist.
+- S6c: validate a generated root with `terraform validate` once the platform composes the adapters and modules.
 - S6: decide whether `static-site` is needed at all (the dashboard Lambda serves its own assets).
 - S6: deliver `issuers` and `proxyAuth` to the api and dashboard functions as environment values (resolving
   `signerPublicJwks()` and config references), with errtraq's size budget check (`authSettingsIssues`).
@@ -47,9 +64,11 @@
 - S8: delete a plan's credential records on staleness, completion, rejection and cancellation (the scheduler has
   `TODO(S8)` where the slot IDs are needed); armed applies waiting for the lease until their credentials' deadline.
 - S10: secondary indexes for cross-stack listings (my queue, jobs by principal), if the dashboard needs them.
-- S6: wire the runner's entry point (`packages/runner/src/main.ts`): job loading, the `Store`, `Source`, `Blob` and
-  `Vault` ports behind the runner's local interfaces (`packages/runner/src/ports.ts`), the plan and target role
-  sessions (`SourceIdentity`, session tags) as the credential provider, and the image's `SEIFERT_*` settings.
+- S6b: wire the runner's entry point (`packages/runner/src/main.ts`): the job ID from `SEIFERT_JOB_ID`, job loading,
+  the `Store`, `Source`, `BlobStore` and `Vault` ports behind the runner's local interfaces
+  (`packages/runner/src/ports.ts`; `Vault.fingerprintKey` is `RunnerContext.fingerprintKey` as it is), the plan and
+  target role sessions (`SourceIdentity`, session tags) as the credential provider, and the image's `SEIFERT_*`
+  settings. Keep the supervisor's cancel grace below about 100 s (ECS `stopTimeout` is 120 s).
 - S6: the pre-init checks that need AWS or the store: caller identity in the stack's account and region,
   `NEEDS_ATTENTION` (the scheduler already keeps applies from starting), required job tags.
 - S6: the runner image: pin both base images by digest and the terraform 1.15.8 checksums in
@@ -63,9 +82,9 @@
   runner builds `RunnerContext.source` from `Source.fetch` and the decrypted token; pass `registrySourceOptions` and
   the image's generator versions to `parseStackRegistry`; the orchestrator gives an auto job's apply phase its plan
   record's source digest and generator record (the job record has no digest).
-- S6: the runner's egress allow-list for sources (`api.github.com`, `codeload.github.com` or the GHES host, the S3
-  endpoints), and the `github-app-secret` and `s3-source` modules in the generated root (no `terraform test` suites
-  yet: the AWS provider is not cached here).
+- S6c: the runner's egress allow-list for sources (`api.github.com`, `codeload.github.com` or the GHES host, the S3
+  endpoints), and the `github-app-secret` and `s3-source` modules in the generated root (both pass `terraform
+  validate` since S6a; no `terraform test` suites).
 - S6: scope the S3 source's runner `fetch` policy to the job's stack (`seifert:stack` session tag), which needs a key
   convention carrying the stack name.
 - Later (decided 2026-12-23): generators as a separate executor run with no cloud credentials beyond writing its own
@@ -77,6 +96,5 @@
 - Later: recover locals in the source scan, so `config-graph` need not treat each module's locals as one opaque node.
 - Later: follow provider configurations in `config-graph` (plan JSON `configuration.provider_config` and each
   resource's `provider_config_key`); today the exclusion verification round catches a dependency missed that way.
-- S6: expose the S3 module's per-prefix `noncurrent_version_retention_days` and the deployment-wide default
-  backstop margin (`SchedulerOptions.backstopMarginMs`) in the deployment config; run the `s3` module's
-  `terraform test` (it needs the AWS provider, not cached here).
+- S6b: expose the deployment-wide default backstop margin (`SchedulerOptions.backstopMarginMs`) in the deployment
+  config (the S3 retention is `blob-s3`'s `noncurrentVersionRetentionDays` since S6a).

@@ -518,3 +518,74 @@ The user approved the three S5 recommendations:
   image ships no generator, so the registry refuses every `generator`.
 - errtraq packaging is decided with that run, not in S6.
 - `scope` defaults to the stack's `path`.
+
+## 2026-12-23 — S6a: Vault, Blob, Executor and Orchestrator ports and their AWS and local adapters
+
+Built:
+
+- `packages/core`: `vault.ts` (`Vault`, `VaultError`, context rules, `sourceTokenContext`, `canonicalContext`),
+  `blob.ts` (`BlobStore`, `BlobError`, `planBlobKey`, `jobBlobKey`, `parseBlobKey`, bounded reads and writes,
+  `sha256Hex`), `executor.ts` (`Executor`, `ExecutorHandle`, `ExecutorStatus`, `RUNNER_JOB_ID_ENV`,
+  `checkExecutorJob`, `executorCapabilitySchemas`), `orchestrator.ts` (`Orchestrator`, `GateResumption`,
+  `OrchestratorError`). Requirement rows: `vault runner mac`; the runner's blob rows became `job-read` and
+  `job-write` (scoped). `requiredCapabilities.executor` checks all four executor capabilities.
+- `packages/testing`: `runVaultContract` (5 cases), `runBlobContract` (5), `runExecutorContract` (6, with
+  `FakeRunner`), `runOrchestratorContract` (4, run against `MemoryOrchestrator`).
+- Adapters, each `manifest` / `create` / `infra` and its contract suite in `pnpm test`: `vault-local` (WebCrypto
+  AES-GCM with the context as additional data, HKDF-derived HMAC key), `vault-kms` (KMS JSON `Encrypt`, `Decrypt`,
+  `GenerateMac` over `seifert-aws-signing`), `blob-fs` (Node fs, data and metadata trees, atomic renames),
+  `blob-s3` (`PutObject` with `x-amz-checksum-sha256`, `GetObject`, `HeadObject`), `executor-ecs` (`RunTask`,
+  `DescribeTasks`, `StopTask`; `runTaskRequest` and `toStatesParameters` shared with the S6b state machine).
+  Offline fakes of KMS, S3 and ECS follow the documented request and response shapes.
+- HCL: `infra/modules/aws/kms-vault` and `ecs-runner` (new, with mock-provider `terraform test` suites); the `s3`
+  module's `job-read` and `job-write` policies on the `seifert:job` / `seifert:plan` tags and `s3:GetObjectVersion`
+  on `read`.
+- The fingerprint key: the runner's `RunnerContext.fingerprintKey` already takes a `FingerprintKey`, which is what
+  `Vault.fingerprintKey` is; the vault contract checks `planFingerprint` over each adapter's key. `main.ts` is not
+  wired (S6b).
+
+Decisions where ARCHITECTURE.md was silent (recorded in "Ports", "Runner writes", "Timeouts", "Open questions"):
+
+- The executor passes only the job ID, as `SEIFERT_JOB_ID`; nothing secret goes in a start request.
+- Vault contexts: fixed key set, `jobId` and `purpose` required, plaintext at most 4096 bytes (direct KMS
+  `Encrypt`, no envelope). Two KMS keys (symmetric and `HMAC_256`); the key policy repeats the job-tag condition as
+  a deny, so the API cannot decrypt even if granted.
+- The Blob port's TypeScript name is `BlobStore` (`Blob` is a global); keys are exactly `plans/<id>/<name>` and
+  `jobs/<id>/<name>`; one `PutObject` bounded by `maxObjectBytes` (256 MiB), no multipart.
+- Executor capabilities: `maxTimeoutSec`, `ephemeralDiskGiB`, `network`, `gracefulCancel`. ECS `stopTimeout` is
+  120 s (Fargate's maximum), which covers the runner's 60 s cancel grace, 10 s kill grace and its report.
+  `clientToken` = job ID makes `start` idempotent; `status` ignores tasks tagged for another job.
+- Orchestrator: execution name = job ID (so at most 80 characters), resume tokens are single-use.
+- `vault-local` and `blob-fs` require `long-lived-process` (and `blob-fs` `writable-filesystem`), not
+  `shared-process-state`: the standalone runner is a separate process reading the same key and directory.
+- `executor-local-docker` was not built (left TODO(S6c)): the ECS adapter covers the port's semantics and the
+  standalone platform that would use it is S6c.
+- The audit export bucket was not added (TODO(S6c)): without its exporter it would be an empty bucket.
+- `blob-s3` exposes the module's per-prefix noncurrent version retention (`noncurrentVersionRetentionDays`).
+
+Verified: `pnpm install --frozen-lockfile`, `pnpm typecheck`, `pnpm lint`, `pnpm test`, `pnpm build` all exit 0;
+`pnpm test` twice: 57 files (55 passed, 2 skipped), 762 tests passed, 28 skipped, both runs (S5 ended at 705 passed).
+Terraform 1.15.8 with hashicorp/aws v6.75.0 (downloaded from registry.terraform.io into a plugin cache under
+`.agents-workspace/tmp`, modules copied there, nothing committed): `terraform test` s3 6/6, kms-vault 3/3,
+ecs-runner 5/5, dynamodb 3/3, kms-signing-key 6/6; `terraform validate` github-app-secret, s3-source, kms-vault,
+ecs-runner, s3; `terraform fmt -check -recursive infra` clean.
+
+Not verified (no cloud): real KMS, S3 and ECS (the fakes follow the documented JSON and REST shapes); that KMS key
+policies accept `${aws:PrincipalTag/seifert:job}` in a deny condition; that Step Functions' `ecs:runTask.sync`
+accepts `ClientToken`, `Tags` and `StartedBy` as `toStatesParameters` renders them; Fargate's acceptance of the task
+definition (dropping all capabilities with an init process, the `/tmp` bind volume on a read-only root); no
+generated root uses the new modules yet.
+
+Found wrong or underspecified in ARCHITECTURE.md:
+
+- "Its IAM session is tagged with its job ID": an ECS task role session (and a Lambda or CodeBuild role session)
+  carries no per-task tags, so nothing tags it. Self-assumed job roles make the tag self-asserted; orchestrator-
+  assumed sessions hit the 1 hour role-chaining cap and need a delivery path. Recorded as an open question; needs
+  the user's decision before S6b wires the runner.
+- "The key policy lets only the runner role decrypt" needs the runner role's ARN in the vault module, while the
+  runner's task role takes the vault's policies: by output that is a module cycle, so the role must be named.
+- "kms-envelope" in the layering diagram: KMS `Encrypt` is used directly (secrets are small), not envelope
+  encryption.
+- The vault context requires `jobId` for the runner's scope, but credentials are stored per plan and may be lent
+  before the apply job exists (S8).
+- `Blob` clashes with the Web-standard global of that name in TypeScript.
