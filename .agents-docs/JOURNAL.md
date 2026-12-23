@@ -317,3 +317,9 @@ Found wrong or underspecified in ARCHITECTURE.md:
   point.
 - The runner image as a Lambda container needs the Lambda runtime API loop (TODO(S9)); ARCHITECTURE.md says one image
   serves all three executors without mentioning it.
+
+## 2026-12-23 — Multi-slot credentials: design chosen
+
+The per-slot loopback IMDS endpoints selected by named profiles (S3 recommendation, ARCHITECTURE.md "Runner") is the
+planned design. S8 verifies it against the real AWS provider before implementing it, also comparing the provider's
+own `ec2_metadata_service_endpoint` argument, and stops and reports if verification fails.

@@ -518,7 +518,7 @@ exclusion, upload artifacts; or, for an apply: fetch, verify the plan hash, re-c
     credentials (the Lambda function role's `AWS_*` variables, the ECS task-role URI, CodeBuild's variables) never
     reach Terraform, and a final check refuses any `AWS_*`, `ECS_CONTAINER_METADATA_*`, Lambda, CodeBuild, `TF_*`
     (`TF_LOG`, `TF_CLI_ARGS`, `TF_VAR_*`) or `SEIFERT_*` variable the runner did not set.
-  - **Several credential slots: recommendation pending a decision** (S3 implements one slot; a stack with more is
+  - **Several credential slots: planned design, confirmed in S8** (S3 implements one slot; a stack with more is
     refused at `stack.credentials.slots`). Each provider alias would need its own credentials, and the options are:
     - Per-slot container endpoints: impossible, `AWS_CONTAINER_CREDENTIALS_FULL_URI` is one variable for every
       provider process.
@@ -530,7 +530,7 @@ exclusion, upload artifacts; or, for an apply: fetch, verify the plan hash, re-c
       `aws_s3_object` could carry them out to any bucket; redaction only catches verbatim copies. Rejected.
     - Provider `assume_role` from one base identity: slot roles trust only human principals and each slot has its own
       approver, so there is no single base. Rejected.
-    - **Recommended: per-slot loopback IMDS endpoints selected by named profiles.** The runner writes a shared config
+    - **Chosen (pending verification in S8): per-slot loopback IMDS endpoints selected by named profiles.** The runner writes a shared config
       file (`AWS_CONFIG_FILE`) with one `[profile seifert-slot-<id>]` per slot holding only
       `ec2_metadata_service_endpoint = http://127.0.0.1:<port>/` (no secrets on disk), serves each slot's session on
       its own port with the IMDSv2 protocol (a `PUT` with `X-aws-ec2-metadata-token-ttl-seconds` for a session token,
@@ -539,7 +539,8 @@ exclusion, upload artifacts; or, for an apply: fetch, verify the plan hash, re-c
       Like the container endpoint, configuration can read the URLs but cannot send the required headers. To verify
       before adopting it (S8, it needs the AWS provider and so the network): that the provider's credential chain
       honours a profile's `ec2_metadata_service_endpoint`, that `skip_metadata_api_check` or a missing profile fails
-      closed, and the redaction of every slot's values.
+      closed, and the redaction of every slot's values. Also compare the provider's own `ec2_metadata_service_endpoint`
+      argument as an alternative to the profile key. If verification fails, S8 stops and reports instead of falling back.
 - **Redaction.** Output and artifacts are scanned for credential patterns and known secret values; a match aborts the
   job. `TF_LOG` is forced off. The patterns are AWS access key IDs (`AKIA`, `ASIA`; not the non-secret unique IDs such
   as `AROA`), AWS secret keys next to their name, and GitHub tokens; the known values are every credential the

@@ -32,10 +32,11 @@
   actors are matched in `http/auth.ts`; recent-authentication checks for approve, reject, unlock and cancel.
 - Later: minting Seifert tokens (the token issuer for machine clients); the claim set is fixed in
   `seifertTokenClaimsSchema`.
-- S8 (needs the user's decision): the multi-slot credential mechanism. Recommended: per-slot loopback IMDS endpoints
+- S8: the multi-slot credential mechanism. Chosen (2026-12-23), pending verification: per-slot loopback IMDS endpoints
   selected by named profiles (ARCHITECTURE.md, "Runner"). Verify against the real AWS provider first: a profile's
   `ec2_metadata_service_endpoint` is honoured, `skip_metadata_api_check` and a missing profile fail closed. Until
-  then the runner refuses stacks with more than one slot (`stack.credentials.slots`).
+  then the runner refuses stacks with more than one slot (`stack.credentials.slots`). Also compare the provider's
+  own `ec2_metadata_service_endpoint` argument.
 - S4: refuse more than one credential slot in registry validation too, validate job `variables` against the stack's
   declared ones, and check `terraform.version` is a valid constraint the image's Terraform satisfies.
 - S6: wire the runner's entry point (`packages/runner/src/main.ts`): job loading, the `Store`, `Source`, `Blob` and
