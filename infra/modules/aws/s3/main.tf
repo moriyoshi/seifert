@@ -38,8 +38,10 @@ resource "aws_s3_bucket_policy" "tls" {
 # Versioning keeps an overwritten or deleted plan file recoverable (the apply also checks the hash
 # against the plan record); noncurrent versions expire after a per-prefix retention, short for
 # `plans/` by default because plan files hold sensitive values.
-# TODO(S6): runner policies scoped by the `seifert:job` and `seifert:plan` session tags; the
-# audit export bucket with Object Lock.
+# The runner's `job-read` and `job-write` are confined to its own plan's and job's directory by
+# the `seifert:plan` and `seifert:job` tags of its IAM session, and grant nothing when a tag is
+# absent (an unlock job has no plan). TODO(S6c): the audit export bucket with Object Lock, with
+# the exporter that writes it.
 resource "aws_s3_bucket_versioning" "this" {
   bucket = aws_s3_bucket.this.id
   versioning_configuration { status = "Enabled" }
@@ -69,7 +71,7 @@ locals {
   }
   policies = {
     for capability, actions in {
-      read   = ["s3:GetObject"]
+      read   = ["s3:GetObject", "s3:GetObjectVersion"]
       write  = ["s3:PutObject", "s3:AbortMultipartUpload"]
       delete = ["s3:DeleteObject"]
       list   = ["s3:ListBucket"]
@@ -92,6 +94,41 @@ locals {
         Statement = [{
           Effect   = "Allow", Action = actions,
           Resource = [for prefix in prefixes : "${aws_s3_bucket.this.arn}/${prefix}*"]
+        }]
+      })
+    }
+  }
+}
+locals {
+  # `$${...}` is the IAM policy variable, escaped from Terraform interpolation.
+  runner_scopes = {
+    job  = { tag = "aws:PrincipalTag/seifert:job", prefix = "jobs/$${aws:PrincipalTag/seifert:job}/" }
+    plan = { tag = "aws:PrincipalTag/seifert:plan", prefix = "plans/$${aws:PrincipalTag/seifert:plan}/" }
+  }
+  runner_policies = {
+    job-read = {
+      primary = jsonencode({
+        Version = "2012-10-17"
+        Statement = concat(
+          [for scope, s in local.runner_scopes : {
+            Sid       = "Read${title(scope)}Objects", Effect = "Allow", Action = ["s3:GetObject", "s3:GetObjectVersion"]
+            Resource  = "${aws_s3_bucket.this.arn}/${s.prefix}*"
+            Condition = { Null = { (s.tag) = "false" } }
+          }],
+          [for scope, s in local.runner_scopes : {
+            Sid       = "List${title(scope)}Objects", Effect = "Allow", Action = ["s3:ListBucket"], Resource = aws_s3_bucket.this.arn
+            Condition = { Null = { (s.tag) = "false" }, StringLike = { "s3:prefix" = ["${s.prefix}*"] } }
+          }],
+        )
+      })
+    }
+    job-write = {
+      primary = jsonencode({
+        Version = "2012-10-17"
+        Statement = [for scope, s in local.runner_scopes : {
+          Sid       = "Write${title(scope)}Objects", Effect = "Allow", Action = ["s3:PutObject"]
+          Resource  = "${aws_s3_bucket.this.arn}/${s.prefix}*"
+          Condition = { Null = { (s.tag) = "false" } }
         }]
       })
     }

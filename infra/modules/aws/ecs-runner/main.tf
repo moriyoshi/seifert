@@ -1,0 +1,154 @@
+# The runner on ECS Fargate for the `executor-ecs` adapter (ARCHITECTURE.md, "Runner" and
+# "Timeouts"). One cluster and one task definition; each job is one task started by RunTask with
+# the job ID as `SEIFERT_JOB_ID` (the adapter's `runTaskRequest`, shared with the state machine).
+#
+# - The container's root filesystem is read-only; `/tmp` is a writable volume on the task's
+#   ephemeral storage (the runner's `workRoot`). An init process reaps orphans and forwards signals.
+# - `stopTimeout` is 120 s, Fargate's maximum: StopTask sends SIGTERM, which the runner treats as
+#   cancellation (one SIGINT to Terraform, the hard stop after its cancel grace, then its report),
+#   and only after 120 s does ECS send SIGKILL.
+# - No public IP and no ingress; the security group allows HTTPS egress only (AWS endpoints and the
+#   source hosts; TODO(S6c): the per-job egress allow-list in front of it).
+# - The execution role can only pull the image and write this log group; the task role holds the
+#   runner's derived policies. TODO(S6b): the tagged, job-scoped session those policies expect.
+data "aws_caller_identity" "current" {}
+data "aws_partition" "current" {}
+data "aws_region" "current" {}
+locals {
+  partition   = data.aws_partition.current.partition
+  account     = data.aws_caller_identity.current.account_id
+  region      = data.aws_region.current.region
+  family      = "${var.name}-runner"
+  container   = "runner"
+  ecr         = try(regex("^([0-9]{12})\\.dkr\\.ecr\\.([a-z0-9-]+)\\.amazonaws\\.com(?:\\.cn)?/([^:@]+)", var.image), null)
+  ecr_repo    = local.ecr == null ? null : "arn:${local.partition}:ecr:${local.ecr[1]}:${local.ecr[0]}:repository/${local.ecr[2]}"
+  task_prefix = "arn:${local.partition}:ecs:${local.region}:${local.account}:task/${aws_ecs_cluster.this.name}"
+}
+resource "aws_ecs_cluster" "this" {
+  name = local.family
+  tags = var.tags
+}
+resource "aws_cloudwatch_log_group" "this" {
+  name              = "/seifert/${var.name}/runner"
+  retention_in_days = var.log_retention_days
+  skip_destroy      = var.protection == "production"
+  tags              = var.tags
+}
+locals {
+  assume_ecs_tasks = jsonencode({ Version = "2012-10-17", Statement = [{
+    Effect = "Allow", Principal = { Service = "ecs-tasks.amazonaws.com" }, Action = "sts:AssumeRole",
+    Condition = {
+      StringEquals = { "aws:SourceAccount" = local.account }
+      ArnLike      = { "aws:SourceArn" = "arn:${local.partition}:ecs:${local.region}:${local.account}:*" }
+    }
+  }] })
+}
+resource "aws_iam_role" "execution" {
+  name_prefix        = "${substr(var.name, 0, 24)}-runner-exec-"
+  assume_role_policy = local.assume_ecs_tasks
+  tags               = var.tags
+}
+resource "aws_iam_role_policy" "execution" {
+  role = aws_iam_role.execution.id
+  policy = jsonencode({ Version = "2012-10-17", Statement = concat(
+    [{ Sid = "WriteLogs", Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], Resource = "${aws_cloudwatch_log_group.this.arn}:*" }],
+    local.ecr_repo == null ? [] : [
+      { Sid = "EcrToken", Effect = "Allow", Action = ["ecr:GetAuthorizationToken"], Resource = "*" },
+      { Sid = "PullImage", Effect = "Allow", Action = ["ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer", "ecr:BatchCheckLayerAvailability"], Resource = local.ecr_repo },
+    ],
+  ) })
+}
+resource "aws_iam_role" "task" {
+  name_prefix        = "${substr(var.name, 0, 24)}-runner-task-"
+  assume_role_policy = local.assume_ecs_tasks
+  tags               = var.tags
+}
+resource "aws_iam_role_policy" "task" {
+  count  = length(var.task_role_policies)
+  role   = aws_iam_role.task.id
+  name   = "derived-${count.index}"
+  policy = var.task_role_policies[count.index]
+}
+resource "aws_security_group" "this" {
+  name_prefix = "${substr(var.name, 0, 24)}-runner-"
+  description = "Seifert ${var.name} runner tasks: HTTPS egress only"
+  vpc_id      = var.vpc_id
+  tags        = var.tags
+}
+resource "aws_vpc_security_group_egress_rule" "https" {
+  security_group_id = aws_security_group.this.id
+  description       = "HTTPS to AWS endpoints and source hosts"
+  ip_protocol       = "tcp"
+  from_port         = 443
+  to_port           = 443
+  cidr_ipv4         = "0.0.0.0/0"
+}
+resource "aws_ecs_task_definition" "this" {
+  family                   = local.family
+  requires_compatibilities = ["FARGATE"]
+  network_mode             = "awsvpc"
+  cpu                      = tostring(var.cpu)
+  memory                   = tostring(var.memory)
+  execution_role_arn       = aws_iam_role.execution.arn
+  task_role_arn            = aws_iam_role.task.arn
+  runtime_platform {
+    operating_system_family = "LINUX"
+    cpu_architecture        = var.architecture
+  }
+  ephemeral_storage {
+    size_in_gib = var.ephemeral_storage_gib
+  }
+  volume {
+    name = "tmp"
+  }
+  container_definitions = jsonencode([{
+    name                   = local.container
+    image                  = var.image
+    essential              = true
+    readonlyRootFilesystem = true
+    stopTimeout            = 120
+    linuxParameters = {
+      initProcessEnabled = true
+      capabilities       = { drop = ["ALL"] }
+    }
+    mountPoints = [{ sourceVolume = "tmp", containerPath = "/tmp", readOnly = false }]
+    environment = [for key in sort(keys(var.environment)) : { name = key, value = var.environment[key] }]
+    logConfiguration = {
+      logDriver = "awslogs"
+      options = {
+        "awslogs-group"         = aws_cloudwatch_log_group.this.name
+        "awslogs-region"        = local.region
+        "awslogs-stream-prefix" = local.container
+      }
+    }
+  }])
+  tags = var.tags
+}
+locals {
+  policies = {
+    # The `steps` role: start runner tasks of this family in this cluster, watch and stop them.
+    run = {
+      primary = jsonencode({ Version = "2012-10-17", Statement = [
+        {
+          Sid       = "RunRunnerTasks", Effect = "Allow", Action = ["ecs:RunTask"],
+          Resource  = "arn:${local.partition}:ecs:${local.region}:${local.account}:task-definition/${local.family}:*",
+          Condition = { ArnEquals = { "ecs:cluster" = aws_ecs_cluster.this.arn } }
+        },
+        {
+          Sid       = "WatchAndStopRunnerTasks", Effect = "Allow", Action = ["ecs:DescribeTasks", "ecs:StopTask"],
+          Resource  = "${local.task_prefix}/*",
+          Condition = { ArnEquals = { "ecs:cluster" = aws_ecs_cluster.this.arn } }
+        },
+        {
+          Sid       = "TagAtLaunch", Effect = "Allow", Action = ["ecs:TagResource"], Resource = "${local.task_prefix}/*",
+          Condition = { StringEquals = { "ecs:CreateAction" = "RunTask" } }
+        },
+        {
+          Sid       = "PassRunnerRoles", Effect = "Allow", Action = ["iam:PassRole"],
+          Resource  = [aws_iam_role.task.arn, aws_iam_role.execution.arn],
+          Condition = { StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" } }
+        },
+      ] })
+    }
+  }
+}

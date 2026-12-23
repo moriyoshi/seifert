@@ -51,6 +51,32 @@
       "@moriyoshi/seifert-source-s3/deployment": [
         "packages/adapters/source-s3/src/deployment.ts"
       ],
+      "@moriyoshi/seifert-vault-local": [
+        "packages/adapters/vault-local/src/index.ts"
+      ],
+      "@moriyoshi/seifert-vault-local/deployment": [
+        "packages/adapters/vault-local/src/deployment.ts"
+      ],
+      "@moriyoshi/seifert-vault-kms": [
+        "packages/adapters/vault-kms/src/index.ts"
+      ],
+      "@moriyoshi/seifert-vault-kms/deployment": [
+        "packages/adapters/vault-kms/src/deployment.ts"
+      ],
+      "@moriyoshi/seifert-blob-fs": ["packages/adapters/blob-fs/src/index.ts"],
+      "@moriyoshi/seifert-blob-fs/deployment": [
+        "packages/adapters/blob-fs/src/deployment.ts"
+      ],
+      "@moriyoshi/seifert-blob-s3": ["packages/adapters/blob-s3/src/index.ts"],
+      "@moriyoshi/seifert-blob-s3/deployment": [
+        "packages/adapters/blob-s3/src/deployment.ts"
+      ],
+      "@moriyoshi/seifert-executor-ecs": [
+        "packages/adapters/executor-ecs/src/index.ts"
+      ],
+      "@moriyoshi/seifert-executor-ecs/deployment": [
+        "packages/adapters/executor-ecs/src/deployment.ts"
+      ],
       "@moriyoshi/seifert-runner": ["packages/runner/src/index.ts"]
     }
   },

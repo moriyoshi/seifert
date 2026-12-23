@@ -19,6 +19,23 @@
     "table_arn": "string",
     "table_name": "string"
   },
+  "ecs-runner": {
+    "cluster_arn": "string",
+    "container_name": "string",
+    "execution_role_arn": "string",
+    "log_group_name": "string",
+    "policies": {
+      "run": {
+        "primary": "json-document"
+      }
+    },
+    "run_task_settings": "string",
+    "security_group_id": "string",
+    "subnet_ids": "string[]",
+    "task_definition_arn": "string",
+    "task_definition_family": "string",
+    "task_role_arn": "string"
+  },
   "github-app-secret": {
     "policies": {
       "mint": {
@@ -52,6 +69,21 @@
     },
     "public_key": "string"
   },
+  "kms-vault": {
+    "key_arn": "string",
+    "mac_key_arn": "string",
+    "policies": {
+      "decrypt": {
+        "primary": "json-document"
+      },
+      "encrypt": {
+        "primary": "json-document"
+      },
+      "mac": {
+        "primary": "json-document"
+      }
+    }
+  },
   "lambda-app": {
     "alb_api_url": "string",
     "alb_load_balancer_arn": "string",
@@ -78,6 +110,12 @@
     "bucket_name": "string",
     "policies": {
       "delete": {
+        "primary": "json-document"
+      },
+      "job-read": {
+        "primary": "json-document"
+      },
+      "job-write": {
         "primary": "json-document"
       },
       "list": {

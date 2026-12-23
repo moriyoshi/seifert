@@ -36,6 +36,21 @@
     },
     {
       "path": "./packages/adapters/source-s3"
+    },
+    {
+      "path": "./packages/adapters/vault-local"
+    },
+    {
+      "path": "./packages/adapters/vault-kms"
+    },
+    {
+      "path": "./packages/adapters/blob-fs"
+    },
+    {
+      "path": "./packages/adapters/blob-s3"
+    },
+    {
+      "path": "./packages/adapters/executor-ecs"
     }
   ]
 }

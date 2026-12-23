@@ -9,6 +9,6 @@ output "bucket_arn" {
   description = "errtraq-type=string; errtraq-keys=; Private S3 bucket ARN"
 }
 output "policies" {
-  value       = local.policies
-  description = "errtraq-type=map(map(json-document)); errtraq-keys=read.primary,write.primary,delete.primary,list.primary; JSON-encoded capability policies keyed by resource purpose"
+  value       = merge(local.policies, local.runner_policies)
+  description = "errtraq-type=map(map(json-document)); errtraq-keys=read.primary,write.primary,delete.primary,list.primary,job-read.primary,job-write.primary; JSON-encoded capability policies keyed by resource purpose; job-read and job-write are the runner's, scoped by its session tags"
 }

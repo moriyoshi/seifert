@@ -11,7 +11,7 @@ run "policies_and_lifecycle" {
   assert {
     condition = alltrue([for purpose, prefixes in { primary = ["plans/", "jobs/"] } :
       jsonencode(jsondecode(output.policies.read[purpose])) == jsonencode({ Version = "2012-10-17", Statement = [
-        { Effect = "Allow", Action = ["s3:GetObject"], Resource = [for prefix in prefixes : "${aws_s3_bucket.this.arn}/${prefix}*"] },
+        { Effect = "Allow", Action = ["s3:GetObject", "s3:GetObjectVersion"], Resource = [for prefix in prefixes : "${aws_s3_bucket.this.arn}/${prefix}*"] },
         { Effect = "Allow", Action = ["s3:ListBucket"], Resource = aws_s3_bucket.this.arn, Condition = { StringLike = { "s3:prefix" = [for prefix in prefixes : "${prefix}*"] } } }
       ] }) &&
       jsonencode(jsondecode(output.policies.write[purpose])) == jsonencode({ Version = "2012-10-17", Statement = [{ Effect = "Allow", Action = ["s3:PutObject", "s3:AbortMultipartUpload"], Resource = [for prefix in prefixes : "${aws_s3_bucket.this.arn}/${prefix}*"] }] }) &&
@@ -21,7 +21,7 @@ run "policies_and_lifecycle" {
     error_message = "Every S3 policy must match its capability and prefix-scoped resources exactly."
   }
   assert {
-    condition     = toset(keys(output.policies)) == toset(["read", "write", "delete", "list"]) && alltrue([for policies in values(output.policies) : toset(keys(policies)) == toset(["primary"])])
+    condition     = toset(keys(output.policies)) == toset(["read", "write", "delete", "list", "job-read", "job-write"]) && alltrue([for policies in values(output.policies) : toset(keys(policies)) == toset(["primary"])])
     error_message = "Policy output shape must match the descriptor."
   }
   assert {
@@ -31,6 +31,33 @@ run "policies_and_lifecycle" {
   assert {
     condition     = aws_s3_bucket_versioning.this.versioning_configuration[0].status == "Enabled" && one([for rule in aws_s3_bucket_lifecycle_configuration.this.rule : rule.abort_incomplete_multipart_upload[0].days_after_initiation if rule.id == "abort-incomplete-uploads"]) == 7 && { for rule in aws_s3_bucket_lifecycle_configuration.this.rule : rule.filter[0].prefix => rule.noncurrent_version_expiration[0].noncurrent_days if startswith(rule.id, "expire-noncurrent-") } == { "plans/" = 1, "jobs/" = 30 } && length(aws_s3_bucket_lifecycle_configuration.this.rule) == 3
     error_message = "Versioning is on; incomplete uploads abort after 7 days; old plan versions expire after 1 day and old job versions after 30; nothing current expires."
+  }
+}
+run "runner_policies_scoped_by_session_tags" {
+  command = apply
+  variables {
+    name = "example"
+    tags = {}
+  }
+  assert {
+    condition = jsonencode(jsondecode(output.policies["job-read"].primary)) == jsonencode({ Version = "2012-10-17", Statement = [
+      { Sid = "ReadJobObjects", Effect = "Allow", Action = ["s3:GetObject", "s3:GetObjectVersion"], Resource = "${aws_s3_bucket.this.arn}/jobs/$${aws:PrincipalTag/seifert:job}/*", Condition = { Null = { "aws:PrincipalTag/seifert:job" = "false" } } },
+      { Sid = "ReadPlanObjects", Effect = "Allow", Action = ["s3:GetObject", "s3:GetObjectVersion"], Resource = "${aws_s3_bucket.this.arn}/plans/$${aws:PrincipalTag/seifert:plan}/*", Condition = { Null = { "aws:PrincipalTag/seifert:plan" = "false" } } },
+      { Sid = "ListJobObjects", Effect = "Allow", Action = ["s3:ListBucket"], Resource = aws_s3_bucket.this.arn, Condition = { Null = { "aws:PrincipalTag/seifert:job" = "false" }, StringLike = { "s3:prefix" = ["jobs/$${aws:PrincipalTag/seifert:job}/*"] } } },
+      { Sid = "ListPlanObjects", Effect = "Allow", Action = ["s3:ListBucket"], Resource = aws_s3_bucket.this.arn, Condition = { Null = { "aws:PrincipalTag/seifert:plan" = "false" }, StringLike = { "s3:prefix" = ["plans/$${aws:PrincipalTag/seifert:plan}/*"] } } },
+    ] })
+    error_message = "The runner reads only its own job's and plan's objects, and only with the tags present."
+  }
+  assert {
+    condition = jsonencode(jsondecode(output.policies["job-write"].primary)) == jsonencode({ Version = "2012-10-17", Statement = [
+      { Sid = "WriteJobObjects", Effect = "Allow", Action = ["s3:PutObject"], Resource = "${aws_s3_bucket.this.arn}/jobs/$${aws:PrincipalTag/seifert:job}/*", Condition = { Null = { "aws:PrincipalTag/seifert:job" = "false" } } },
+      { Sid = "WritePlanObjects", Effect = "Allow", Action = ["s3:PutObject"], Resource = "${aws_s3_bucket.this.arn}/plans/$${aws:PrincipalTag/seifert:plan}/*", Condition = { Null = { "aws:PrincipalTag/seifert:plan" = "false" } } },
+    ] })
+    error_message = "The runner writes only its own job's and plan's objects, and only with the tags present."
+  }
+  assert {
+    condition     = !can(regex("s3:(\\*|DeleteObject|PutBucket|PutObjectAcl)", output.policies["job-write"].primary)) && !can(regex("\\\"Resource\\\":\\\"[^\\\"]*/(jobs|plans)/\\*\\\"", output.policies["job-read"].primary))
+    error_message = "The runner policies must not delete, administer the bucket or reach other jobs' prefixes."
   }
 }
 run "custom_noncurrent_retention" {

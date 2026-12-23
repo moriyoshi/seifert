@@ -1,0 +1,208 @@
+import {
+  type AdapterManifest,
+  type AdapterSelection,
+  type DeploymentView,
+  deploymentValue,
+  type InfraDescriptor,
+  type InfraValue,
+  out,
+} from "@moriyoshi/seifert-core";
+import { z } from "zod";
+
+/** The environment binding that carries the module's run-task settings (JSON) to `steps`. */
+export const ECS_RUNNER_BINDING = "SEIFERT_ECS_RUNNER";
+/** Fargate allows at most 120 s between SIGTERM and SIGKILL; the module sets the maximum. */
+export const ECS_STOP_TIMEOUT_SEC = 120;
+
+/** Fargate's valid memory sizes (MiB) per CPU size (units). */
+const FARGATE_MEMORY: Record<
+  number,
+  { min: number; max: number; step: number }
+> = {
+  256: { min: 512, max: 2048, step: 512 },
+  512: { min: 1024, max: 4096, step: 1024 },
+  1024: { min: 2048, max: 8192, step: 1024 },
+  2048: { min: 4096, max: 16384, step: 1024 },
+  4096: { min: 8192, max: 30720, step: 1024 },
+  8192: { min: 16384, max: 61440, step: 4096 },
+  16384: { min: 32768, max: 122880, step: 8192 },
+};
+
+const LOG_RETENTION_DAYS = [
+  1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827,
+  2192, 2557, 2922, 3288, 3653,
+];
+
+export const selectionConfigSchema = z
+  .strictObject({
+    region: z
+      .string()
+      .regex(/^[a-z]{2}(?:-[a-z]+)+-\d$/)
+      .optional(),
+    endpoint: z.url().optional(),
+    requestTimeoutMs: z.number().int().min(1).max(300000).optional(),
+    /** The VPC of the runner's security group. */
+    vpcId: z.string().regex(/^vpc-[0-9a-f]{8,17}$/),
+    /** Private subnets for the tasks; tasks get no public IP, so egress needs NAT or endpoints. */
+    subnets: z
+      .array(z.string().regex(/^subnet-[0-9a-f]{8,17}$/))
+      .min(1)
+      .max(16),
+    /** The runner image, pinned by digest (TODO(S6c): from `seifert build`). */
+    image: z
+      .string()
+      .max(1024)
+      .regex(
+        /^[^\s@]+@sha256:[0-9a-f]{64}$/,
+        "must be pinned by digest (<repository>@sha256:<64 hex>)",
+      ),
+    cpu: z
+      .number()
+      .int()
+      .refine((cpu) => Object.hasOwn(FARGATE_MEMORY, cpu), {
+        message:
+          "must be a Fargate CPU size: 256, 512, 1024, 2048, 4096, 8192 or 16384",
+      })
+      .default(1024),
+    memoryMiB: z.number().int().default(2048),
+    architecture: z.enum(["x86_64", "arm64"]).default("x86_64"),
+    /** Fargate ephemeral storage: 21 to 200 GiB, the runner's `/tmp`. */
+    ephemeralDiskGiB: z.number().int().min(21).max(200).default(21),
+    /** The longest job this executor accepts; 24 h by default, at most 7 days. */
+    maxTimeoutSec: z
+      .number()
+      .int()
+      .min(60)
+      .max(7 * 86400)
+      .default(86400),
+    logRetentionDays: z
+      .number()
+      .int()
+      .refine((days) => LOG_RETENTION_DAYS.includes(days), {
+        message: "must be a CloudWatch Logs retention period",
+      })
+      .default(30),
+  })
+  .superRefine((config, ctx) => {
+    const range = FARGATE_MEMORY[config.cpu];
+    if (
+      range &&
+      (config.memoryMiB < range.min ||
+        config.memoryMiB > range.max ||
+        (config.memoryMiB - range.min) % range.step !== 0)
+    )
+      ctx.addIssue({
+        code: "custom",
+        path: ["memoryMiB"],
+        message: `Fargate with cpu ${config.cpu} takes ${range.min} to ${range.max} MiB in steps of ${range.step}`,
+      });
+  });
+export type SelectionConfig = z.input<typeof selectionConfigSchema>;
+type ParsedConfig = z.output<typeof selectionConfigSchema>;
+
+const baseManifest: AdapterManifest<SelectionConfig> = {
+  id: "executor-ecs",
+  kind: "executor",
+  configSchema: selectionConfigSchema,
+  capabilities: {
+    maxTimeoutSec: 86400,
+    ephemeralDiskGiB: 21,
+    network: "private-subnets",
+    gracefulCancel: true,
+  },
+  runtimes: ["node"],
+  requires: ["aws-credentials"],
+};
+export const manifest = baseManifest;
+
+/** The runner role's derived policies: the ECS task role holds them (TODO(S6b), see `infra`). */
+function runnerPolicies(view: DeploymentView): InfraValue[] {
+  return view.functions
+    .filter((fn) => fn.roles.includes("runner"))
+    .flatMap((fn) =>
+      fn.policies.flatMap((grant) =>
+        grant.policyOutput ? [grant.policyOutput] : [],
+      ),
+    );
+}
+
+/**
+ * HCL module contract (`infra/modules/aws/ecs-runner`): a cluster, the runner's task definition
+ * (Fargate, read-only root filesystem, a writable `/tmp` volume on ephemeral storage, an init
+ * process, `stopTimeout` 120 s, logs to its own log group), a task role holding the runner's
+ * derived policies and an execution role that can only pull the image and write the logs, and a
+ * security group with HTTPS egress only. The `run` policy (the `steps` role: start, status,
+ * cancel) is `ecs:RunTask` on the task definition family in this cluster, `ecs:DescribeTasks` and
+ * `ecs:StopTask` on the cluster's tasks, `ecs:TagResource` at task creation, and `iam:PassRole`
+ * of the two roles to ECS only.
+ *
+ * TODO(S6b): the runner's job-scoped session. The runner's policies are conditioned on the
+ * `seifert:job` / `seifert:plan` session tags, and an ECS task role session carries no tags of its
+ * own; how the runner gets a tagged session is open (ARCHITECTURE.md, "Runner writes").
+ */
+export const infra: InfraDescriptor<SelectionConfig> = {
+  module: {
+    provider: "aws",
+    component: "ecs-runner",
+    outputs: {
+      cluster_arn: "string",
+      task_definition_family: "string",
+      task_definition_arn: "string",
+      container_name: "string",
+      security_group_id: "string",
+      subnet_ids: "string[]",
+      task_role_arn: "string",
+      execution_role_arn: "string",
+      log_group_name: "string",
+      run_task_settings: "string",
+      policies: { map: { map: "json-document" } },
+    },
+  },
+  inputs: (config, deployment) => {
+    const parsed: ParsedConfig = selectionConfigSchema.parse(config);
+    return {
+      name: deploymentValue("name"),
+      tags: deploymentValue("tags"),
+      protection: deploymentValue("protection"),
+      vpc_id: parsed.vpcId,
+      subnet_ids: [...parsed.subnets],
+      image: parsed.image,
+      cpu: parsed.cpu,
+      memory: parsed.memoryMiB,
+      architecture: parsed.architecture === "arm64" ? "ARM64" : "X86_64",
+      ephemeral_storage_gib: parsed.ephemeralDiskGiB,
+      log_retention_days: parsed.logRetentionDays,
+      task_role_policies: runnerPolicies(deployment),
+    };
+  },
+  resources: { primary: out("cluster_arn") },
+  capabilities: { run: { primary: out("policies", "run", "primary") } },
+  bindings: [
+    {
+      name: ECS_RUNNER_BINDING,
+      kind: "env",
+      purpose: "primary",
+      value: out("run_task_settings"),
+    },
+  ],
+};
+
+/** An ECS Fargate executor of an AWS deployment, keyed under `executors`. */
+export function ecsExecutor(
+  config: SelectionConfig,
+): AdapterSelection<SelectionConfig> {
+  const parsed = selectionConfigSchema.parse(config);
+  return {
+    manifest: {
+      ...baseManifest,
+      capabilities: {
+        ...baseManifest.capabilities,
+        maxTimeoutSec: parsed.maxTimeoutSec,
+        ephemeralDiskGiB: parsed.ephemeralDiskGiB,
+      },
+    },
+    infra,
+    config: parsed,
+    runtimeModule: "@moriyoshi/seifert-executor-ecs",
+  };
+}
