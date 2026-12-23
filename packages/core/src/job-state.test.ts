@@ -176,3 +176,25 @@ describe("job state machine", () => {
         expect(reachableFrom.has(status), status).toBe(true);
   });
 });
+
+describe("the unlock job", () => {
+  it("runs in the apply phase and succeeds through apply.completed", () => {
+    const job = run(
+      newJob("u", "unlock"),
+      { type: "lease.wait" },
+      { type: "lease.acquired", fencingToken: 3 },
+      { type: "executor.started", fencingToken: 3 },
+      { type: "apply.completed", fencingToken: 3 },
+    );
+    expect(job).toMatchObject({ status: "SUCCEEDED", phase: "apply" });
+    const running = run(
+      newJob("v", "unlock"),
+      { type: "lease.wait" },
+      { type: "lease.acquired", fencingToken: 1 },
+      { type: "executor.started", fencingToken: 1 },
+    );
+    expect(
+      transition(running, running, { type: "plan.completed", fencingToken: 1 }),
+    ).toMatchObject({ ok: false, reason: "invalid" });
+  });
+});

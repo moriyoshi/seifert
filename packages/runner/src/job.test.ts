@@ -355,6 +355,15 @@ describe("plan job", () => {
       ctx,
     );
     expect(slots.issues[0]?.path).toBe("stack.credentials.slots");
+    const undeclared = await runPlanJob(
+      planJob({
+        stack: { ...STACK, variables: { image_tag: { type: "string" } } },
+        variables: { image_tag: "v1", other: "x" },
+      }),
+      ctx,
+    );
+    expect(undeclared.status).toBe("PRECONDITION_FAILED");
+    expect(undeclared.issues.map((i) => i.path)).toEqual(["variables.other"]);
   });
   it("applies the plan-phase preconditions to the targeted plan", async () => {
     const { ctx } = await context();

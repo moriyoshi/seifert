@@ -1,0 +1,500 @@
+/**
+ * The `Store` port (ARCHITECTURE.md, "Ports" and "Jobs, queueing and concurrency"): jobs, queue
+ * entries, the stack lease, stack state, plans, approval decisions, credential records, audit
+ * events and the runner's own records.
+ *
+ * Writes go through `transact`, a list of typed operations applied atomically, each with its own
+ * condition. The domain logic (which operations make up a submission, an acquisition or an apply's
+ * completion) lives once, in the scheduler (`scheduler.ts`); adapters only map operations onto
+ * conditional writes, and the contract suite in `packages/testing` checks every condition.
+ */
+import type { Job, JobStatus } from "./job-state.js";
+import type { Actor, PrincipalKind } from "./principal.js";
+import { type PlansMode, SLOT_ID, STACK_NAME_RULE } from "./stack-registry.js";
+
+export type JsonValue =
+  | null
+  | boolean
+  | number
+  | string
+  | JsonValue[]
+  | { [key: string]: JsonValue };
+
+/** Job, plan, decision and audit event IDs: safe in store keys, IAM tag values and S3 prefixes. */
+export const RECORD_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+/** Who asked, decided or acted; the audit keeps the canonical ID and, later, the raw claims. */
+export interface PrincipalSnapshot {
+  kind: PrincipalKind | "system";
+  issuer: string;
+  subject: string;
+  canonicalId: string;
+  actor: Actor | "system";
+  /** TODO(S6): the verified claims, for the audit trail. */
+  claims?: Record<string, JsonValue>;
+}
+
+/** The scheduler's own identity, for events no principal caused (staleness, lease expiry). */
+export const SYSTEM_PRINCIPAL: PrincipalSnapshot = {
+  kind: "system",
+  issuer: "seifert",
+  subject: "scheduler",
+  canonicalId: "system:scheduler",
+  actor: "system",
+};
+
+export interface JobRecord extends Job {
+  stack: string;
+  submittedAt: number;
+  updatedAt: number;
+  requester: PrincipalSnapshot;
+  /** The stack's `plans` mode when the job was submitted. */
+  plans: PlansMode;
+  /** The pinned source version (commit SHA or S3 `versionId`). TODO(S5): the full pinned source. */
+  sha?: string;
+  /** For a plan or auto job, the plan it produced; for an apply job, the plan it applies. */
+  planId?: string;
+  /** `effectiveTimeout` in milliseconds, computed at submission (ARCHITECTURE.md, "Timeouts"). */
+  timeoutMs: number;
+  /** The stack's `queueTimeout` in milliseconds. */
+  queueTimeoutMs: number;
+  /** The queue entry's key while the job waits for the lease. */
+  queueKey?: string;
+  /** When the current phase was queued; `queueTimeoutMs` runs from here. */
+  queuedAt: number;
+  /** The hard deadline (epoch ms) of the current phase, fixed when it started. */
+  deadline?: number;
+  /** The stack's apply generation when the current phase started. */
+  generation?: number;
+  /** Values for the stack's declared variables, validated at submission. */
+  variables?: Record<string, JsonValue>;
+  /** For an `unlock` job: the attention it clears and the lock ID to force-unlock. */
+  unlock?: { attentionId: string; lockId?: string };
+  /** For a `coalesce` plan replaced by a newer one. */
+  replacedBy?: string;
+  /** Why the job ended, for terminal statuses. */
+  outcome?: { reason: string; message?: string };
+  /** TODO(S6): artifact pointers copied from the runner's records, the executor handle. */
+}
+
+export interface QueueEntry {
+  stack: string;
+  /** Sorts in FIFO order: `<position, 15 digits>#<jobId>`. */
+  key: string;
+  jobId: string;
+  kind: Job["kind"];
+  phase: Job["phase"];
+  sha?: string;
+  enqueuedAt: number;
+}
+
+export interface LeaseRecord {
+  stack: string;
+  /** Monotonic per stack; kept when the lease is released so the next one is larger. */
+  fencingToken: number;
+  /** The holder, absent once released or reaped. */
+  holder?: { jobId: string; acquiredAt: number; expiresAt: number };
+}
+
+export type AttentionReason = "lock-may-be-held" | "lease-expired";
+export interface Attention {
+  id: string;
+  since: number;
+  reason: AttentionReason;
+  /** The job whose runner may have left the Terraform state lock held. */
+  jobId: string;
+  /** The lock ID the runner recorded, when it could parse one. */
+  lockId?: string;
+  /** The force-unlock job clearing it, once requested. */
+  unlockJobId?: string;
+}
+
+export interface StackState {
+  stack: string;
+  /** Compare-and-set version; a stack without a state record is version 0. */
+  version: number;
+  /** Bumped by every successful apply; a plan is current only at the generation it was made at. */
+  generation: number;
+  lastAppliedSha?: string;
+  /** Set while the stack is `NEEDS_ATTENTION`. */
+  attention?: Attention;
+  /** TODO(S6): the standing "N excluded changes pending" count. */
+  excludedChanges?: number;
+}
+
+export type PlanState = "valid" | "stale" | "applied";
+export interface PlanRecord {
+  id: string;
+  stack: string;
+  /** The plan (or auto) job that produced it. */
+  jobId: string;
+  version: number;
+  state: PlanState;
+  /** The stack's apply generation the plan was computed against. */
+  generation: number;
+  createdAt: number;
+  sha?: string;
+  /** SHA-256 of `plan.bin`, hex. */
+  sha256: string;
+  /** SHA-256 of the plan JSON, hex. */
+  jsonSha256: string;
+  /** Change-set fingerprint (`hmac-sha256:<hex>`). */
+  fingerprint: string;
+  obligationFingerprints: Record<string, string>;
+  /** The job that made it stale or applied it. */
+  closedBy?: string;
+  closedAt?: number;
+  /** TODO(S7): tier, obligations and approval state. */
+  summary?: JsonValue;
+}
+
+/** Append-only (ARCHITECTURE.md, "Approvals"). TODO(S7): carry-over links, stages. */
+export interface DecisionRecord {
+  id: string;
+  planId: string;
+  stack: string;
+  at: number;
+  decision: "approve" | "reject" | "withdraw";
+  obligationIds: string[];
+  principal: PrincipalSnapshot;
+  /** What the approver saw: the plan hash and the obligation fingerprints. */
+  planSha256: string;
+  fingerprints: Record<string, string>;
+  comment?: string;
+}
+
+/** TODO(S8): validation results and the principal binding. */
+export interface CredentialRecord {
+  planId: string;
+  slot: string;
+  /** Vault ciphertext, base64. */
+  ciphertext: string;
+  principal: PrincipalSnapshot;
+  callerArn: string;
+  suppliedAt: number;
+  /** Epoch ms; the record is absent for reads after it, and the backend's TTL deletes it. */
+  expiresAt: number;
+}
+
+export interface AuditEvent {
+  stack: string;
+  at: number;
+  id: string;
+  type: string;
+  principal: PrincipalSnapshot;
+  jobId?: string;
+  planId?: string;
+  data?: JsonValue;
+}
+
+export interface RunnerProgressRecord {
+  at: number;
+  step: string;
+  message: string;
+}
+export interface ArtifactPointerRecord {
+  name: string;
+  sha256: string;
+  size: number;
+  location: string;
+}
+export interface RunnerReportRecord {
+  at: number;
+  status: string;
+  /** Whether Terraform may still hold the state lock, and its ID when known. */
+  lock?: { mayBeHeld: boolean; id?: string };
+  report: JsonValue;
+}
+export interface RunnerRecords {
+  progress: RunnerProgressRecord[];
+  warnings: JsonValue[];
+  artifacts: ArtifactPointerRecord[];
+  report?: RunnerReportRecord;
+}
+
+/**
+ * The runner's writes, for its own job only (ARCHITECTURE.md, "Runner writes"). They live apart
+ * from the job record (`RUN#<jobId>` in DynamoDB), so the runner's session, confined to its job's
+ * keys, cannot touch the status, version or fencing token.
+ */
+export interface RunnerJournal {
+  readonly jobId: string;
+  progress(event: { step: string; message: string }): Promise<void>;
+  warning(warning: JsonValue): Promise<void>;
+  /** Idempotent per name; a different pointer under a name already written is refused. */
+  artifact(pointer: ArtifactPointerRecord): Promise<void>;
+  /** Written once; a second, different report is refused. */
+  report(report: RunnerReportRecord): Promise<void>;
+}
+
+export type StoreOp =
+  /** Condition: the job does not exist. */
+  | { op: "putJob"; job: JobRecord }
+  /** Condition: the stored job has the expected status and version. */
+  | {
+      op: "updateJob";
+      job: JobRecord;
+      expected: { status: JobStatus; version: number };
+    }
+  /** Condition: the entry does not exist. */
+  | { op: "enqueue"; entry: QueueEntry }
+  /** Condition: the entry exists. */
+  | { op: "dequeue"; stack: string; key: string }
+  /**
+   * The single conditional write of lease acquisition. Condition: with `expectedToken: null`, no
+   * lease record exists; otherwise the record's token is `expectedToken` and it has no holder or
+   * its holder expired (`expiresAt < now`). The new token must be `expectedToken + 1` (1 first).
+   */
+  | {
+      op: "takeLease";
+      stack: string;
+      expectedToken: number | null;
+      now: number;
+      jobId: string;
+      fencingToken: number;
+      acquiredAt: number;
+      expiresAt: number;
+    }
+  /**
+   * Condition: held by `jobId` with `fencingToken` (and, with `unexpiredAt`, `expiresAt` after
+   * it). Removes the holder and keeps the token.
+   */
+  | {
+      op: "releaseLease";
+      stack: string;
+      jobId: string;
+      fencingToken: number;
+      unexpiredAt?: number;
+    }
+  /** Condition: the holder with `fencingToken` expired (`expiresAt < now`). Removes the holder. */
+  | { op: "reapLease"; stack: string; fencingToken: number; now: number }
+  /** Condition: held by `jobId` with `fencingToken` and `expiresAt > unexpiredAt`. */
+  | {
+      op: "checkLease";
+      stack: string;
+      jobId: string;
+      fencingToken: number;
+      unexpiredAt: number;
+    }
+  /** Condition: the stored version is `expectedVersion` (0: no state record). */
+  | { op: "putState"; state: StackState; expectedVersion: number }
+  /** Condition: the stored version is `version` (0: no state record). */
+  | { op: "checkState"; stack: string; version: number }
+  /** Condition: the plan does not exist. */
+  | { op: "putPlan"; plan: PlanRecord }
+  /** Condition: the stored version is `expectedVersion`. */
+  | { op: "updatePlan"; plan: PlanRecord; expectedVersion: number }
+  /** Condition: the stored version is `version`. */
+  | { op: "checkPlan"; planId: string; version: number }
+  /** Condition: the decision does not exist (append-only). */
+  | { op: "putDecision"; decision: DecisionRecord }
+  /** Unconditional: a new supply replaces the slot's record. */
+  | { op: "putCredential"; credential: CredentialRecord }
+  /** Unconditional and idempotent. */
+  | { op: "deleteCredential"; planId: string; slot: string }
+  /** Condition: the event does not exist (append-only). */
+  | { op: "putAudit"; event: AuditEvent };
+
+export type TransactResult =
+  | { ok: true }
+  /** `failed` is the index of an operation whose condition did not hold (-1 when unknown). */
+  | { ok: false; failed: number };
+
+export interface Store {
+  /** Apply every operation or none. */
+  transact(ops: readonly StoreOp[]): Promise<TransactResult>;
+  getJob(id: string): Promise<JobRecord | null>;
+  getLease(stack: string): Promise<LeaseRecord | null>;
+  getStackState(stack: string): Promise<StackState | null>;
+  /** The stack's queue in FIFO order, read consistently. */
+  listQueue(stack: string, limit?: number): Promise<QueueEntry[]>;
+  getPlan(id: string): Promise<PlanRecord | null>;
+  /** IDs of the stack's plans in state `valid`, read consistently. */
+  listValidPlans(stack: string): Promise<string[]>;
+  getDecision(id: string): Promise<DecisionRecord | null>;
+  /** The plan's decisions in `(at, id)` order. */
+  listDecisions(planId: string): Promise<DecisionRecord[]>;
+  /** The slot's record, or null when there is none or it expired at `now`. */
+  getCredential(
+    planId: string,
+    slot: string,
+    now: number,
+  ): Promise<CredentialRecord | null>;
+  /** The stack's audit events in `(at, id)` order, from after the `after` cursor. */
+  listAudit(
+    stack: string,
+    options?: { after?: string; limit?: number },
+  ): Promise<{ events: AuditEvent[]; next?: string }>;
+  /** The runner's writer for one job. */
+  runnerJournal(jobId: string): RunnerJournal;
+  readRunnerRecords(jobId: string): Promise<RunnerRecords>;
+  close?(): void | Promise<void>;
+}
+
+/** A store was called in a way the contract forbids (a bug in the caller, not a conflict). */
+export class StoreUsageError extends Error {
+  override name = "StoreUsageError";
+}
+/** A runner journal write conflicts with what is already recorded. */
+export class RunnerJournalConflictError extends Error {
+  override name = "RunnerJournalConflictError";
+}
+
+/** DynamoDB's `TransactWriteItems` limit; every adapter enforces the same. */
+export const MAX_TRANSACTION_ITEMS = 100;
+const POSITION_DIGITS = 15;
+
+/** A queue key: the position (epoch ms, or 0 for an unlock job) and the job ID. */
+export function queueKey(position: number, jobId: string): string {
+  if (!Number.isSafeInteger(position) || position < 0)
+    throw new StoreUsageError("queue position must be a non-negative integer");
+  return `${String(position).padStart(POSITION_DIGITS, "0")}#${jobId}`;
+}
+/** The audit sort key `<ts>#<id>`, which is also the listing cursor. */
+export function auditKey(at: number, id: string): string {
+  if (!Number.isSafeInteger(at) || at < 0)
+    throw new StoreUsageError("audit time must be a non-negative integer");
+  return `${String(at).padStart(POSITION_DIGITS, "0")}#${id}`;
+}
+export const AUDIT_CURSOR = /^[0-9]{15}#[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const QUEUE_KEY = /^[0-9]{15}#[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+function id(value: string, what: string): string {
+  if (!RECORD_ID.test(value))
+    throw new StoreUsageError(`invalid ${what} ${JSON.stringify(value)}`);
+  return value;
+}
+function stack(value: string): string {
+  if (!STACK_NAME_RULE.test(value))
+    throw new StoreUsageError(`invalid stack name ${JSON.stringify(value)}`);
+  return value;
+}
+function slot(value: string): string {
+  if (!SLOT_ID.test(value))
+    throw new StoreUsageError(`invalid slot ${JSON.stringify(value)}`);
+  return value;
+}
+function time(value: number, what: string): void {
+  if (!Number.isSafeInteger(value) || value < 0)
+    throw new StoreUsageError(`${what} must be a non-negative integer`);
+}
+
+/**
+ * The logical items an operation touches. Adapters map them to their own keys; the list is how
+ * `checkTransaction` refuses two operations on one item (DynamoDB refuses them too) and counts
+ * the transaction's size.
+ */
+export function opItems(op: StoreOp): string[] {
+  switch (op.op) {
+    case "putJob":
+    case "updateJob":
+      stack(op.job.stack);
+      return [`job/${id(op.job.id, "job id")}`];
+    case "enqueue":
+      if (!QUEUE_KEY.test(op.entry.key))
+        throw new StoreUsageError("invalid queue key");
+      id(op.entry.jobId, "job id");
+      return [`stack/${stack(op.entry.stack)}/queue/${op.entry.key}`];
+    case "dequeue":
+      if (!QUEUE_KEY.test(op.key))
+        throw new StoreUsageError("invalid queue key");
+      return [`stack/${stack(op.stack)}/queue/${op.key}`];
+    case "takeLease":
+      if (op.fencingToken !== (op.expectedToken ?? 0) + 1)
+        throw new StoreUsageError(
+          "a new fencing token is the previous one plus 1",
+        );
+      time(op.expiresAt, "expiresAt");
+      id(op.jobId, "job id");
+      return [`stack/${stack(op.stack)}/lease`];
+    case "releaseLease":
+    case "checkLease":
+      id(op.jobId, "job id");
+      return [`stack/${stack(op.stack)}/lease`];
+    case "reapLease":
+      return [`stack/${stack(op.stack)}/lease`];
+    case "putState":
+      if (op.state.version !== op.expectedVersion + 1)
+        throw new StoreUsageError("a stack state's version grows by 1");
+      return [`stack/${stack(op.state.stack)}/state`];
+    case "checkState":
+      return [`stack/${stack(op.stack)}/state`];
+    case "putPlan":
+    case "updatePlan":
+      if (op.op === "updatePlan" && op.plan.version !== op.expectedVersion + 1)
+        throw new StoreUsageError("a plan's version grows by 1");
+      return [
+        `plan/${id(op.plan.id, "plan id")}`,
+        `stack/${stack(op.plan.stack)}/plan/${op.plan.id}`,
+      ];
+    case "checkPlan":
+      return [`plan/${id(op.planId, "plan id")}`];
+    case "putDecision":
+      stack(op.decision.stack);
+      time(op.decision.at, "decision time");
+      return [
+        `approval/${id(op.decision.id, "decision id")}`,
+        `plan/${id(op.decision.planId, "plan id")}/decision/${op.decision.id}`,
+      ];
+    case "putCredential":
+      time(op.credential.expiresAt, "expiresAt");
+      return [
+        `cred/${id(op.credential.planId, "plan id")}/${slot(op.credential.slot)}`,
+      ];
+    case "deleteCredential":
+      return [`cred/${id(op.planId, "plan id")}/${slot(op.slot)}`];
+    case "putAudit":
+      id(op.event.id, "audit event id");
+      return [
+        `audit/${stack(op.event.stack)}/${auditKey(op.event.at, op.event.id)}`,
+      ];
+  }
+}
+
+/** Refuse malformed transactions the same way in every adapter. */
+export function checkTransaction(ops: readonly StoreOp[]): void {
+  if (!ops.length)
+    throw new StoreUsageError("a transaction needs an operation");
+  const seen = new Set<string>();
+  for (const op of ops)
+    for (const item of opItems(op)) {
+      if (seen.has(item))
+        throw new StoreUsageError(
+          `two operations on ${item} in one transaction`,
+        );
+      seen.add(item);
+    }
+  if (seen.size > MAX_TRANSACTION_ITEMS)
+    throw new StoreUsageError(
+      `a transaction touches at most ${MAX_TRANSACTION_ITEMS} items`,
+    );
+}
+
+/** Check a runner journal's job ID and an artifact pointer before an adapter writes them. */
+export function checkRunnerJobId(jobId: string): string {
+  return id(jobId, "job id");
+}
+export function checkArtifactPointer(pointer: ArtifactPointerRecord): void {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(pointer.name))
+    throw new StoreUsageError("invalid artifact name");
+  if (!/^[0-9a-f]{64}$/.test(pointer.sha256))
+    throw new StoreUsageError("an artifact's sha256 is 64 hex digits");
+  time(pointer.size, "artifact size");
+}
+/** Whether two JSON values are equal (for the idempotent runner writes). */
+export function sameJson(a: unknown, b: unknown): boolean {
+  return canonicalJson(a) === canonicalJson(b);
+}
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value !== null && typeof value === "object")
+    return `{${Object.keys(value)
+      .sort()
+      .filter((key) => (value as Record<string, unknown>)[key] !== undefined)
+      .map(
+        (key) =>
+          `${JSON.stringify(key)}:${canonicalJson((value as Record<string, unknown>)[key])}`,
+      )
+      .join(",")}}`;
+  return JSON.stringify(value);
+}

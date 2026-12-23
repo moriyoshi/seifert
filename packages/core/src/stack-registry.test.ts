@@ -1,0 +1,180 @@
+import { describe, expect, it } from "vitest";
+import { STACK_NAME } from "./authorization.js";
+import {
+  parseDuration,
+  parseStackRegistry,
+  STACK_NAME_RULE,
+  validateJobVariables,
+} from "./stack-registry.js";
+
+const entry = (overrides: Record<string, unknown> = {}) => ({
+  source: {
+    type: "github",
+    repoId: 123456789,
+    repo: "org/infra",
+    path: "envs/prod/network",
+  },
+  terraform: { version: "~> 1.15.0" },
+  executor: "ecs",
+  maxTimeout: "45m",
+  queueTimeout: "10m",
+  target: {
+    accountId: "111111111111",
+    region: "ap-northeast-1",
+    roleArn: "arn:aws:iam::111111111111:role/seifert-target",
+  },
+  planAccess: { roleArn: "arn:aws:iam::111111111111:role/seifert-plan" },
+  variables: {
+    image_tag: { type: "string", pattern: "^v\\d+\\.\\d+\\.\\d+$" },
+  },
+  ...overrides,
+});
+const options = {
+  executors: { ecs: { maxTimeoutSec: 86_400 }, lambda: { maxTimeoutSec: 900 } },
+  terraformVersion: "1.15.8",
+};
+const paths = (input: unknown) => {
+  const result = parseStackRegistry(input, options);
+  return result.ok ? [] : result.issues.map((i) => i.path);
+};
+
+describe("stack registry", () => {
+  it("parses an entry with its defaults and limits", () => {
+    const result = parseStackRegistry({ "prod-network": entry() }, options);
+    expect(result.ok).toBe(true);
+    const stack = result.ok ? result.registry.get("prod-network") : undefined;
+    expect(stack).toMatchObject({
+      name: "prod-network",
+      maxTimeoutMs: 45 * 60_000,
+      queueTimeoutMs: 10 * 60_000,
+      plans: "serialize",
+      provisioners: { mode: "exclude" },
+      credentials: { slots: [] },
+    });
+  });
+
+  it("uses one stack name rule in the registry and in grants", () => {
+    expect(STACK_NAME).toBe(STACK_NAME_RULE);
+    for (const name of ["prod-network", "a", "x1", "a".repeat(63)])
+      expect(STACK_NAME_RULE.test(name)).toBe(true);
+    for (const name of [
+      "Prod",
+      "-a",
+      "a-",
+      "a.b",
+      "a_b",
+      "a#b",
+      "a".repeat(64),
+      "",
+    ])
+      expect(STACK_NAME_RULE.test(name)).toBe(false);
+    expect(paths({ Prod: entry() })).toEqual(["stacks.Prod"]);
+  });
+
+  it("refuses more than one credential slot, naming the setting", () => {
+    expect(
+      paths({ net: entry({ credentials: { slots: [{ id: "prod" }] } }) }),
+    ).toEqual([]);
+    expect(
+      paths({
+        net: entry({ credentials: { slots: [{ id: "a" }, { id: "b" }] } }),
+      }),
+    ).toEqual(["stacks.net.credentials.slots"]);
+    expect(
+      paths({ net: entry({ credentials: { slots: [{ id: "Bad#" }] } }) }),
+    ).toEqual(["stacks.net.credentials.slots.0.id"]);
+  });
+
+  it("checks the Terraform constraint against the runner image", () => {
+    expect(
+      paths({ net: entry({ terraform: { version: ">= 1.16.0" } }) }),
+    ).toEqual(["stacks.net.terraform.version"]);
+    expect(
+      paths({ net: entry({ terraform: { version: "one point ten" } }) }),
+    ).toEqual(["stacks.net.terraform.version"]);
+    expect(parseStackRegistry({}, { terraformVersion: "x" })).toMatchObject({
+      ok: false,
+      issues: [{ path: "terraformVersion" }],
+    });
+  });
+
+  it("checks the executor and its maximum timeout", () => {
+    expect(paths({ net: entry({ executor: "codebuild" }) })).toEqual([
+      "stacks.net.executor",
+    ]);
+    expect(
+      paths({ net: entry({ executor: "lambda", maxTimeout: "16m" }) }),
+    ).toEqual(["stacks.net.maxTimeout"]);
+    expect(
+      paths({ net: entry({ executor: "lambda", maxTimeout: "15m" }) }),
+    ).toEqual([]);
+    expect(paths({ net: entry({ maxTimeout: "45 minutes" }) })).toEqual([
+      "stacks.net.maxTimeout",
+    ]);
+    expect(paths({ net: entry({ plans: "random" }) })).toEqual([
+      "stacks.net.plans",
+    ]);
+  });
+
+  it("refuses bad variable declarations", () => {
+    expect(
+      paths({
+        net: entry({ variables: { x: { type: "bool", pattern: "a" } } }),
+      }),
+    ).toEqual(["stacks.net.variables.x"]);
+    expect(
+      paths({
+        net: entry({ variables: { x: { type: "string", pattern: "(" } } }),
+      }),
+    ).toEqual(["stacks.net.variables.x.pattern"]);
+    expect(
+      paths({ net: entry({ variables: { "1x": { type: "string" } } }) }),
+    ).toEqual(["stacks.net.variables.1x"]);
+    expect(
+      paths({ net: entry({ variables: { constructor: { type: "string" } } }) }),
+    ).toEqual(["stacks.net.variables.constructor"]);
+  });
+
+  it("parses durations", () => {
+    expect(parseDuration("30s")).toBe(30_000);
+    expect(parseDuration("2h")).toBe(7_200_000);
+    expect(parseDuration("7d")).toBe(604_800_000);
+    for (const text of ["0m", "1.5h", "10", "m", "-1m"])
+      expect(parseDuration(text)).toBeUndefined();
+  });
+});
+
+describe("job variables", () => {
+  const declared = {
+    image_tag: { type: "string" as const, pattern: "v\\d+\\.\\d+\\.\\d+" },
+    replicas: { type: "number" as const, minimum: 1, maximum: 9 },
+    debug: { type: "bool" as const },
+    tier: { type: "string" as const, enum: ["small", "large"] },
+  };
+  const at = (variables: unknown) =>
+    validateJobVariables(declared, variables).map((i) => i.path);
+  it("accepts declared values within their constraints", () => {
+    expect(at(undefined)).toEqual([]);
+    expect(
+      at({ image_tag: "v1.2.3", replicas: 3, debug: false, tier: "small" }),
+    ).toEqual([]);
+  });
+  it("refuses undeclared names, wrong types and values outside the constraints", () => {
+    expect(at({ other: 1 })).toEqual(["variables.other"]);
+    expect(at({ ["__proto__"]: 1, toString: "x" })).toEqual([
+      "variables.__proto__",
+      "variables.toString",
+    ]);
+    expect(at(JSON.parse('{"__proto__": 1}'))).toEqual(["variables.__proto__"]);
+    expect(at({ image_tag: "v1.2.3-rc1" })).toEqual(["variables.image_tag"]);
+    expect(at({ image_tag: 1 })).toEqual(["variables.image_tag"]);
+    expect(at({ replicas: 10 })).toEqual(["variables.replicas"]);
+    expect(at({ replicas: Number.NaN })).toEqual(["variables.replicas"]);
+    expect(at({ debug: "true" })).toEqual(["variables.debug"]);
+    expect(at({ tier: "medium" })).toEqual(["variables.tier"]);
+    expect(at([])).toEqual(["variables"]);
+    expect(at({ image_tag: "x".repeat(2000) })).toEqual([
+      "variables.image_tag",
+    ]);
+  });
+});

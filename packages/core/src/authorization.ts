@@ -3,8 +3,10 @@
  * "Authorization"). Grants are matched once, when a credential is verified, into `StackAccess`
  * entries; deciding a request is then a pure function of that access, a stack and a scope.
  */
+
 import type { GrantSetting } from "./auth-settings.js";
 import { claimAt, conditionsMatch } from "./claims.js";
+import { STACK_NAME_RULE } from "./stack-registry.js";
 
 /** Every scope the API checks. Grants naming anything else are rejected. */
 export const SCOPES = [
@@ -64,11 +66,8 @@ export function scopeSatisfied(
 
 /** The reserved `stacks` entry meaning every stack. */
 export const ALL_STACKS = "*all";
-/**
- * Shape of a stack name in grants. TODO(S4): keep in step with the stack registry's own rule
- * once the registry schema exists.
- */
-export const STACK_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+/** Shape of a stack name in grants: the stack registry's own rule (`stack-registry.ts`). */
+export const STACK_NAME = STACK_NAME_RULE;
 
 /** What one matching grant allows: these scopes (and their implications) on these stacks. */
 export interface StackAccess {

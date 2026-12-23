@@ -4,17 +4,22 @@ import type {
   Preconditions,
   ProviderAllowEntry,
   ProvisionerPolicy,
+  VariableDeclaration,
 } from "@moriyoshi/seifert-core";
 import type { CredentialProvider } from "./credentials-endpoint.js";
 
 /**
  * What the runner needs from the rest of Seifert, as narrow local interfaces. The core ports they
- * stand for are defined in later slices: the job record and progress writes (`Store`, TODO(S4)),
- * the pinned source (`Source`, TODO(S5)), plan files and artifacts (`Blob`, TODO(S4)/TODO(S6)), the
- * fingerprint key and decrypted credentials (`Vault`, TODO(S4)/TODO(S6)/TODO(S8)).
+ * stand for: the job record and progress writes (`Store`, `RunnerJournal`; wiring TODO(S6)),
+ * the pinned source (`Source`, TODO(S5)), plan files and artifacts (`Blob`, TODO(S6)), the
+ * fingerprint key and decrypted credentials (`Vault`, TODO(S6)/TODO(S8)).
  */
 
-/** The parts of a stack registry entry the runner reads (TODO(S4): the registry's own type). */
+/**
+ * The parts of a stack registry entry the runner reads. The registry's own type is
+ * `StackEntryView` (`core/stack-registry.ts`); TODO(S6): derive this from it when the runner loads
+ * its job from the store.
+ */
 export interface RunnerStack {
   name: string;
   /** The directory of the root module inside the source, `.` for the top. */
@@ -26,6 +31,8 @@ export interface RunnerStack {
   provisioners: ProvisionerPolicy;
   preconditions?: Preconditions;
   credentials?: { slots: readonly { id: string }[] };
+  /** The stack's declared variables; a plan job may set only these. */
+  variables?: Readonly<Record<string, VariableDeclaration>>;
 }
 
 interface JobBase {
@@ -50,7 +57,7 @@ export interface PlanJob extends JobBase {
   lock: boolean;
   /** The obligations whose fingerprints the plan records (TODO(S7): from the approval policy). */
   obligations: readonly { id: string; scope: ChangeScope }[];
-  /** Values for the stack's declared variables (TODO(S4): validated against the registry). */
+  /** Values for the stack's declared variables, checked against `stack.variables`. */
   variables?: Readonly<Record<string, unknown>>;
 }
 
@@ -73,7 +80,7 @@ export interface ArtifactPointer {
 }
 
 export interface ArtifactSink {
-  /** Store an artifact (TODO(S4)/TODO(S6): the `Blob` port, under the job's prefix). */
+  /** Store an artifact (TODO(S6): the `Blob` port, under the job's prefix). */
   put(
     name: string,
     body: Uint8Array,
@@ -99,16 +106,16 @@ export interface RunnerContext {
   killGraceMs?: number;
   /** Fetch the job's pinned source into an empty directory and verify it (TODO(S5)). */
   fetchSource(destination: string): Promise<void>;
-  /** The plan's saved `plan.bin` for an apply (TODO(S4)/TODO(S6)). */
+  /** The plan's saved `plan.bin` for an apply (TODO(S6)). */
   fetchPlanFile(planId: string): Promise<Uint8Array>;
   /** The session Terraform gets through the credentials endpoint (TODO(S6), slots TODO(S8)). */
   credentials: CredentialProvider;
   /** Secrets the runner holds besides served credentials (source tokens), never to be output. */
   knownSecrets?: readonly { name: string; value: string }[];
-  /** The deployment's fingerprint key, held by the vault (TODO(S4)/TODO(S6)). */
+  /** The deployment's fingerprint key, held by the vault (TODO(S6)). */
   fingerprintKey: FingerprintKey;
   artifacts: ArtifactSink;
-  /** Progress for the job record (TODO(S4)). */
+  /** Progress for the job record (`RunnerJournal.progress`; wiring TODO(S6)). */
   progress?: (event: ProgressEvent) => void;
   /**
    * Accept local state. Only for tests and local experiments: executors are ephemeral, so a

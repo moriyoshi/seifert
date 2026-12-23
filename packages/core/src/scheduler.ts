@@ -1,0 +1,1088 @@
+/**
+ * The scheduler (ARCHITECTURE.md, "Jobs, queueing and concurrency"): submission, the per-stack
+ * FIFO queue, the stack lease with fencing, staleness after an apply, lost locks
+ * (`NEEDS_ATTENTION`) and the force-unlock job. It is pure over the `Store` port and an injected
+ * clock and ID source, so every adapter gets the same behaviour and the contract suite can drive
+ * it with a virtual clock.
+ *
+ * Every step reads, computes the next records with `job-state.ts`, and writes them with one
+ * `Store.transact`. A conflicting concurrent write makes the transaction fail; the step then reads
+ * again, up to `maxAttempts` times, and reports `contended` rather than waiting. Waiting (the
+ * `WaitForLease` loop, retries after contention) belongs to the orchestrator (TODO(S6)).
+ */
+import {
+  FENCED_EVENTS,
+  type JobEvent,
+  type JobStatus,
+  LEASED_STATUSES,
+  newJob,
+  TERMINAL_STATUSES,
+  transition,
+} from "./job-state.js";
+import type { Clock, IdGenerator } from "./ports.js";
+import type {
+  PlansMode,
+  RegistryIssue,
+  VariableDeclaration,
+} from "./stack-registry.js";
+import { validateJobVariables } from "./stack-registry.js";
+import {
+  type Attention,
+  type AuditEvent,
+  type JobRecord,
+  type JsonValue,
+  type LeaseRecord,
+  type PlanRecord,
+  type PrincipalSnapshot,
+  queueKey,
+  type StackState,
+  type Store,
+  type StoreOp,
+  SYSTEM_PRINCIPAL,
+} from "./store.js";
+
+/** What the scheduler reads from a stack's registry entry (`StackEntryView` satisfies it). */
+export interface SchedulerStack {
+  name: string;
+  plans: PlansMode;
+  maxTimeoutMs: number;
+  queueTimeoutMs: number;
+  variables: Readonly<Record<string, VariableDeclaration>>;
+}
+
+export interface SchedulerOptions {
+  store: Store;
+  clock: Clock;
+  ids: IdGenerator;
+  /**
+   * Added to a phase's hard deadline to give the lease's `expiresAt`: the time the backstop
+   * (Step Functions `TimeoutSeconds`, the executor's own limit) needs to stop the executor.
+   * Default 10 minutes.
+   */
+  backstopMarginMs?: number;
+  /** Reads and writes per step before it reports `contended`. Default 16. */
+  maxAttempts?: number;
+}
+
+export interface SubmitRequest {
+  stack: SchedulerStack;
+  kind: "plan" | "apply" | "auto";
+  requester: PrincipalSnapshot;
+  /** `effectiveTimeout` in milliseconds, at most the stack's `maxTimeout`. */
+  timeoutMs: number;
+  /** The pinned source version (TODO(S5): resolved by the Source port). */
+  sha?: string;
+  /** For an apply: the plan to apply. */
+  planId?: string;
+  variables?: Record<string, JsonValue>;
+}
+
+export type Refusal<R extends string> = {
+  ok: false;
+  reason: R;
+  message: string;
+  issues?: RegistryIssue[];
+};
+
+export type SubmitOutcome =
+  | { ok: true; job: JobRecord; replaced: string[] }
+  | Refusal<
+      | "invalid"
+      | "needs-attention"
+      | "plan-not-current"
+      | "plan-not-armed"
+      | "contended"
+    >;
+
+export type AcquireOutcome =
+  | { outcome: "acquired"; job: JobRecord }
+  | {
+      outcome: "waiting";
+      reason: "not-head" | "held" | "needs-attention" | "contended";
+      job: JobRecord;
+    }
+  | { outcome: "timed-out"; job: JobRecord }
+  | { outcome: "stale"; job: JobRecord }
+  | { outcome: "cancelled"; job: JobRecord }
+  | { outcome: "not-waiting"; job: JobRecord }
+  | { outcome: "missing" };
+
+export type StepOutcome =
+  | { ok: true; job: JobRecord }
+  | Refusal<
+      | "missing"
+      | "conflict"
+      | "terminal"
+      | "invalid"
+      | "fenced"
+      | "leased"
+      | "contended"
+    >;
+
+/** What a finished plan phase records (the runner's `PlanRecord`). */
+export interface PlanResult {
+  sha256: string;
+  jsonSha256: string;
+  fingerprint: string;
+  obligationFingerprints: Record<string, string>;
+  summary?: JsonValue;
+}
+
+export interface FinishExtras {
+  /** For `plan.completed`. */
+  plan?: PlanResult;
+  /** What the runner reported about the state lock (or, with no report, what the orchestrator assumes). */
+  lock?: { mayBeHeld: boolean; id?: string };
+  outcome?: { reason: string; message?: string };
+}
+
+export type FinishEvent = Extract<
+  JobEvent,
+  {
+    type:
+      | "plan.completed"
+      | "plan.noApplicableChanges"
+      | "apply.completed"
+      | "precondition.failed"
+      | "failed"
+      | "timed.out"
+      | "cancelled";
+  }
+>;
+
+export type AdvanceEvent = Extract<
+  JobEvent,
+  {
+    type:
+      | "gate.opened"
+      | "approval.met"
+      | "approval.rejected"
+      | "approval.expired"
+      | "credentials.met"
+      | "credentials.expired"
+      | "stale"
+      | "apply.queued"
+      | "cancelled"
+      | "failed";
+  }
+>;
+
+export type UnlockOutcome =
+  | { ok: true; job: JobRecord }
+  | Refusal<"not-needed" | "unlock-pending" | "contended">;
+
+const WAITING: ReadonlySet<JobStatus> = new Set(["QUEUED", "WAITING_LEASE"]);
+const GATED: ReadonlySet<JobStatus> = new Set([
+  "PLANNED",
+  "AWAITING_APPROVAL",
+  "AWAITING_CREDENTIALS",
+  "ARMED",
+]);
+/** Real fencing tokens start at 1; a `parallel` plan takes no lease and carries 0. */
+export const UNLEASED_FENCING_TOKEN = 0;
+const DEFAULT_BACKSTOP_MARGIN_MS = 10 * 60_000;
+
+/** Whether the job's current phase takes the stack lease. */
+export function takesLease(job: Pick<JobRecord, "phase" | "plans">): boolean {
+  return !(job.phase === "plan" && job.plans === "parallel");
+}
+
+/** A plan can still be applied: valid, and computed at the stack's current apply generation. */
+export function planIsCurrent(
+  plan: PlanRecord | null,
+  state: StackState | null,
+): boolean {
+  return (
+    plan !== null &&
+    plan.state === "valid" &&
+    plan.generation === (state?.generation ?? 0)
+  );
+}
+
+function positionOf(key: string): number {
+  return Number(key.slice(0, 15));
+}
+
+export class Scheduler {
+  private readonly store: Store;
+  private readonly clock: Clock;
+  private readonly ids: IdGenerator;
+  private readonly margin: number;
+  private readonly attempts: number;
+
+  constructor(options: SchedulerOptions) {
+    this.store = options.store;
+    this.clock = options.clock;
+    this.ids = options.ids;
+    this.margin = options.backstopMarginMs ?? DEFAULT_BACKSTOP_MARGIN_MS;
+    this.attempts = options.maxAttempts ?? 16;
+    if (!Number.isSafeInteger(this.margin) || this.margin < 0)
+      throw new RangeError("backstopMarginMs must be a non-negative integer");
+  }
+
+  private audit(
+    stack: string,
+    type: string,
+    fields: Partial<Pick<AuditEvent, "jobId" | "planId" | "data">> & {
+      principal?: PrincipalSnapshot;
+    } = {},
+  ): StoreOp {
+    const { principal, ...rest } = fields;
+    return {
+      op: "putAudit",
+      event: {
+        stack,
+        at: this.clock.now(),
+        id: this.ids.next(),
+        type,
+        principal: principal ?? SYSTEM_PRINCIPAL,
+        ...rest,
+      },
+    };
+  }
+
+  /** Apply a job event to a stored job; the record's `version` and `status` come from it. */
+  private step(
+    job: JobRecord,
+    event: JobEvent,
+    patch: Partial<JobRecord> = {},
+  ):
+    | { ok: true; next: JobRecord; op: StoreOp }
+    | Refusal<"conflict" | "terminal" | "invalid" | "fenced"> {
+    const result = transition(job, job, event);
+    if (!result.ok) return result;
+    // `result.job` is the whole record with the new status, version, phase and token.
+    const next: JobRecord = {
+      ...(result.job as JobRecord),
+      ...patch,
+      updatedAt: this.clock.now(),
+    };
+    for (const key of Object.keys(patch) as (keyof JobRecord)[])
+      if (patch[key] === undefined) delete next[key];
+    return {
+      ok: true,
+      next,
+      op: {
+        op: "updateJob",
+        job: next,
+        expected: { status: job.status, version: job.version },
+      },
+    };
+  }
+
+  /** Submit a plan, apply or auto job (ARCHITECTURE.md, "Jobs, queueing and concurrency"). */
+  async submit(request: SubmitRequest): Promise<SubmitOutcome> {
+    const { stack, kind } = request;
+    const issues = validateJobVariables(stack.variables, request.variables);
+    if (
+      !Number.isSafeInteger(request.timeoutMs) ||
+      request.timeoutMs <= 0 ||
+      request.timeoutMs > stack.maxTimeoutMs
+    )
+      issues.push({
+        path: "timeout",
+        message: `must be a positive number of milliseconds within the stack's maxTimeout (${stack.maxTimeoutMs})`,
+      });
+    if (kind === "apply" && request.planId === undefined)
+      issues.push({ path: "planId", message: "an apply names its plan" });
+    if (kind !== "apply" && request.planId !== undefined)
+      issues.push({ path: "planId", message: "only an apply names a plan" });
+    if (issues.length)
+      return {
+        ok: false,
+        reason: "invalid",
+        message: issues.map((i) => `${i.path}: ${i.message}`).join("; "),
+        issues,
+      };
+    for (let attempt = 0; attempt < this.attempts; attempt++) {
+      const now = this.clock.now();
+      const id = this.ids.next();
+      const state = await this.store.getStackState(stack.name);
+      const ops: StoreOp[] = [];
+      let sha = request.sha;
+      if (kind !== "plan") {
+        if (state?.attention)
+          return {
+            ok: false,
+            reason: "needs-attention",
+            message: `stack ${stack.name} needs attention (${state.attention.reason}); applies are blocked until it is unlocked`,
+          };
+        ops.push({
+          op: "checkState",
+          stack: stack.name,
+          version: state?.version ?? 0,
+        });
+      }
+      if (kind === "apply") {
+        const plan = await this.store.getPlan(request.planId as string);
+        if (!plan || plan.stack !== stack.name || !planIsCurrent(plan, state))
+          return {
+            ok: false,
+            reason: "plan-not-current",
+            message: `plan ${request.planId} is not a current plan of stack ${stack.name}`,
+          };
+        const planJob = await this.store.getJob(plan.jobId);
+        // TODO(S7): the approval evaluator decides; until then the plan job must be ARMED.
+        if (planJob?.kind !== "plan" || planJob.status !== "ARMED")
+          return {
+            ok: false,
+            reason: "plan-not-armed",
+            message: `plan ${plan.id} is not armed for an apply`,
+          };
+        if (sha !== undefined && plan.sha !== undefined && sha !== plan.sha)
+          return {
+            ok: false,
+            reason: "invalid",
+            message: "an apply reuses its plan's pinned source",
+          };
+        sha = plan.sha;
+        ops.push({ op: "checkPlan", planId: plan.id, version: plan.version });
+      }
+      const job: JobRecord = {
+        ...newJob(id, kind),
+        stack: stack.name,
+        submittedAt: now,
+        updatedAt: now,
+        queuedAt: now,
+        requester: request.requester,
+        plans: stack.plans,
+        timeoutMs: request.timeoutMs,
+        queueTimeoutMs: stack.queueTimeoutMs,
+        ...(sha === undefined ? {} : { sha }),
+        planId: kind === "apply" ? (request.planId as string) : this.ids.next(),
+        ...(request.variables ? { variables: request.variables } : {}),
+      };
+      const replaced: string[] = [];
+      let position = now;
+      if (takesLease(job)) {
+        if (kind === "plan" && stack.plans === "coalesce" && sha !== undefined)
+          for (const entry of await this.store.listQueue(stack.name)) {
+            if (entry.kind !== "plan" || entry.sha !== sha) continue;
+            const older = await this.store.getJob(entry.jobId);
+            if (!older || !WAITING.has(older.status)) continue;
+            const cancelled = this.step(
+              older,
+              { type: "cancelled" },
+              {
+                replacedBy: id,
+                queueKey: undefined,
+                outcome: {
+                  reason: "coalesced",
+                  message: `replaced by the newer plan ${id} for the same source`,
+                },
+              },
+            );
+            if (!cancelled.ok) continue;
+            ops.push(
+              cancelled.op,
+              { op: "dequeue", stack: stack.name, key: entry.key },
+              this.audit(stack.name, "job.coalesced", {
+                jobId: older.id,
+                data: { replacedBy: id },
+              }),
+            );
+            replaced.push(older.id);
+            position = Math.min(position, positionOf(entry.key));
+          }
+        job.queueKey = queueKey(position, id);
+        ops.push({
+          op: "enqueue",
+          entry: {
+            stack: stack.name,
+            key: job.queueKey,
+            jobId: id,
+            kind,
+            phase: job.phase,
+            ...(sha === undefined ? {} : { sha }),
+            enqueuedAt: now,
+          },
+        });
+      }
+      ops.unshift({ op: "putJob", job });
+      ops.push(
+        this.audit(stack.name, "job.submitted", {
+          jobId: id,
+          planId: job.planId,
+          principal: request.requester,
+          data: { kind },
+        }),
+      );
+      const result = await this.store.transact(ops);
+      if (result.ok) return { ok: true, job, replaced };
+    }
+    return {
+      ok: false,
+      reason: "contended",
+      message: `stack ${stack.name} is contended; retry the submission`,
+    };
+  }
+
+  /**
+   * The `WaitForLease` step: move a waiting job towards the lease. Only the head of the stack's
+   * queue may take it, by one conditional write (`takeLease`) in a transaction with the job's
+   * `lease.acquired` transition and its dequeue. A `parallel` plan takes no lease.
+   */
+  async acquire(jobId: string): Promise<AcquireOutcome> {
+    let last: JobRecord | undefined;
+    for (let attempt = 0; attempt < this.attempts; attempt++) {
+      const job = await this.store.getJob(jobId);
+      if (!job) return { outcome: "missing" };
+      last = job;
+      if (LEASED_STATUSES.has(job.status)) return { outcome: "acquired", job };
+      if (!WAITING.has(job.status)) return { outcome: "not-waiting", job };
+      const now = this.clock.now();
+      if (job.status === "QUEUED") {
+        const waiting = this.step(job, { type: "lease.wait" });
+        if (waiting.ok) await this.store.transact([waiting.op]);
+        continue;
+      }
+      if (now > job.queuedAt + job.queueTimeoutMs) {
+        const timedOut = await this.endWaiting(
+          job,
+          { type: "timed.out" },
+          {
+            reason: "queue-timeout",
+            message: `waited longer than the queue timeout (${job.queueTimeoutMs} ms) for the lease`,
+          },
+        );
+        if (timedOut) return { outcome: "timed-out", job: timedOut };
+        continue;
+      }
+      const state = await this.store.getStackState(job.stack);
+      if (!takesLease(job)) {
+        const started = this.step(
+          job,
+          { type: "lease.acquired", fencingToken: UNLEASED_FENCING_TOKEN },
+          { deadline: now + job.timeoutMs, generation: state?.generation ?? 0 },
+        );
+        if (!started.ok) return { outcome: "not-waiting", job };
+        if ((await this.store.transact([started.op])).ok)
+          return { outcome: "acquired", job: started.next };
+        continue;
+      }
+      const [head] = await this.store.listQueue(job.stack, 1);
+      if (!job.queueKey || head?.jobId !== job.id)
+        return { outcome: "waiting", reason: "not-head", job };
+      const lease = await this.store.getLease(job.stack);
+      const holder = lease?.holder;
+      if (holder && holder.expiresAt >= now)
+        return { outcome: "waiting", reason: "held", job };
+      const expired = holder !== undefined;
+      const ops: StoreOp[] = [];
+      if (job.kind === "unlock") {
+        if (
+          !state?.attention ||
+          state.attention.id !== job.unlock?.attentionId
+        ) {
+          const ended = await this.endWaiting(
+            job,
+            { type: "cancelled" },
+            {
+              reason: "attention-cleared",
+              message: "the attention this job was to clear is gone",
+            },
+          );
+          if (ended) return { outcome: "cancelled", job: ended };
+          continue;
+        }
+        ops.push({
+          op: "checkState",
+          stack: job.stack,
+          version: state.version,
+        });
+      } else if (job.phase === "apply") {
+        if (state?.attention)
+          return { outcome: "waiting", reason: "needs-attention", job };
+        if (expired && lease) {
+          // The previous holder never released the lease: its runner may have left the state lock
+          // held. Mark the stack and let the apply wait for the force-unlock.
+          await this.store.transact([
+            {
+              op: "reapLease",
+              stack: job.stack,
+              fencingToken: lease.fencingToken,
+              now,
+            },
+            this.attention(job.stack, state, {
+              reason: "lease-expired",
+              jobId: holder.jobId,
+            }),
+            this.audit(job.stack, "stack.needsAttention", {
+              jobId: holder.jobId,
+              data: {
+                reason: "lease-expired",
+                fencingToken: lease.fencingToken,
+              },
+            }),
+          ]);
+          continue;
+        }
+        const plan = job.planId ? await this.store.getPlan(job.planId) : null;
+        if (!planIsCurrent(plan, state)) {
+          const stale = await this.endWaiting(
+            job,
+            { type: "stale" },
+            {
+              reason: "plan-stale",
+              message: `plan ${job.planId} is no longer current`,
+            },
+          );
+          if (stale) return { outcome: "stale", job: stale };
+          continue;
+        }
+        ops.push(
+          { op: "checkState", stack: job.stack, version: state?.version ?? 0 },
+          {
+            op: "checkPlan",
+            planId: (plan as PlanRecord).id,
+            version: (plan as PlanRecord).version,
+          },
+        );
+      }
+      if (expired && lease && job.phase === "plan" && !state?.attention)
+        ops.push(
+          this.attention(job.stack, state, {
+            reason: "lease-expired",
+            jobId: (holder as NonNullable<typeof holder>).jobId,
+          }),
+        );
+      const fencingToken = (lease?.fencingToken ?? 0) + 1;
+      const deadline = now + job.timeoutMs;
+      const acquired = this.step(
+        job,
+        { type: "lease.acquired", fencingToken },
+        {
+          deadline,
+          generation: state?.generation ?? 0,
+          queueKey: undefined,
+        },
+      );
+      if (!acquired.ok) return { outcome: "not-waiting", job };
+      ops.unshift(
+        {
+          op: "takeLease",
+          stack: job.stack,
+          expectedToken: lease ? lease.fencingToken : null,
+          now,
+          jobId: job.id,
+          fencingToken,
+          acquiredAt: now,
+          expiresAt: deadline + this.margin,
+        },
+        acquired.op,
+        { op: "dequeue", stack: job.stack, key: job.queueKey },
+      );
+      ops.push(
+        this.audit(job.stack, "lease.acquired", {
+          jobId: job.id,
+          data: {
+            fencingToken,
+            expiresAt: deadline + this.margin,
+            ...(expired ? { tookOverFrom: holder?.jobId ?? null } : {}),
+          },
+        }),
+      );
+      if ((await this.store.transact(ops)).ok)
+        return { outcome: "acquired", job: acquired.next };
+    }
+    return last
+      ? { outcome: "waiting", reason: "contended", job: last }
+      : { outcome: "missing" };
+  }
+
+  private attention(
+    stack: string,
+    state: StackState | null,
+    fields: Pick<Attention, "reason" | "jobId" | "lockId">,
+  ): StoreOp {
+    const version = state?.version ?? 0;
+    return {
+      op: "putState",
+      expectedVersion: version,
+      state: {
+        stack,
+        generation: 0,
+        ...state,
+        version: version + 1,
+        attention: state?.attention ?? {
+          id: this.ids.next(),
+          since: this.clock.now(),
+          ...fields,
+        },
+      },
+    };
+  }
+
+  /** End a waiting job (timeout, staleness, cancellation) and drop its queue entry. */
+  private async endWaiting(
+    job: JobRecord,
+    event: JobEvent,
+    outcome: { reason: string; message: string },
+  ): Promise<JobRecord | undefined> {
+    const ended = this.step(job, event, { queueKey: undefined, outcome });
+    if (!ended.ok) return undefined;
+    const ops: StoreOp[] = [ended.op];
+    if (job.queueKey)
+      ops.push({ op: "dequeue", stack: job.stack, key: job.queueKey });
+    ops.push(
+      this.audit(job.stack, `job.${ended.next.status.toLowerCase()}`, {
+        jobId: job.id,
+        data: { reason: outcome.reason },
+      }),
+    );
+    return (await this.store.transact(ops)).ok ? ended.next : undefined;
+  }
+
+  /** `executor.started`, accepted only while the job holds the lease it was given. */
+  async start(jobId: string, fencingToken: number): Promise<StepOutcome> {
+    for (let attempt = 0; attempt < this.attempts; attempt++) {
+      const job = await this.store.getJob(jobId);
+      if (!job) return { ok: false, reason: "missing", message: jobId };
+      const started = this.step(job, {
+        type: "executor.started",
+        fencingToken,
+      });
+      if (!started.ok) return started;
+      const ops: StoreOp[] = [started.op];
+      if (takesLease(job))
+        ops.push({
+          op: "checkLease",
+          stack: job.stack,
+          jobId,
+          fencingToken,
+          unexpiredAt: this.clock.now(),
+        });
+      if ((await this.store.transact(ops)).ok)
+        return { ok: true, job: started.next };
+      const fenced = await this.leaseLost(job, fencingToken);
+      if (fenced) return fenced;
+    }
+    return { ok: false, reason: "contended", message: jobId };
+  }
+
+  private async leaseLost(
+    job: JobRecord,
+    fencingToken: number,
+  ): Promise<Refusal<"fenced"> | undefined> {
+    if (!takesLease(job)) return undefined;
+    const lease = await this.store.getLease(job.stack);
+    if (
+      lease?.holder?.jobId === job.id &&
+      lease.fencingToken === fencingToken &&
+      lease.holder.expiresAt > this.clock.now()
+    )
+      return undefined;
+    return {
+      ok: false,
+      reason: "fenced",
+      message: `job ${job.id} no longer holds the lease of stack ${job.stack} with token ${fencingToken}`,
+    };
+  }
+
+  /**
+   * Leave a leased status: the runner's outcome as the orchestrator records it, in one transaction
+   * with the lease's release. Success events need the lease still held and unexpired; `failed`,
+   * `timed.out` and `cancelled` land even after the lease was lost. The caller must know the
+   * executor has stopped: releasing the lease while Terraform runs would let applies overlap.
+   */
+  async finish(
+    jobId: string,
+    fencingToken: number,
+    event: FinishEvent,
+    extras: FinishExtras = {},
+  ): Promise<StepOutcome> {
+    const fenced = FENCED_EVENTS.has(event.type);
+    let release = true;
+    for (let attempt = 0; attempt < this.attempts; attempt++) {
+      const job = await this.store.getJob(jobId);
+      if (!job) return { ok: false, reason: "missing", message: jobId };
+      if (!LEASED_STATUSES.has(job.status))
+        return {
+          ok: false,
+          reason: TERMINAL_STATUSES.has(job.status) ? "terminal" : "invalid",
+          message: `job ${jobId} is ${job.status}, not running`,
+        };
+      const now = this.clock.now();
+      const finished = this.step(
+        job,
+        event,
+        extras.outcome ? { outcome: extras.outcome } : {},
+      );
+      if (!finished.ok) return finished;
+      const ops: StoreOp[] = [finished.op];
+      const leased = takesLease(job);
+      if (leased && release)
+        ops.push({
+          op: "releaseLease",
+          stack: job.stack,
+          jobId,
+          fencingToken,
+          ...(fenced ? { unexpiredAt: now } : {}),
+        });
+      const state = await this.store.getStackState(job.stack);
+      let next: StackState | null = state;
+      if (event.type === "plan.completed") {
+        if (!extras.plan)
+          return {
+            ok: false,
+            reason: "invalid",
+            message: "plan.completed records the plan",
+          };
+        ops.push({
+          op: "putPlan",
+          plan: {
+            ...extras.plan,
+            id: job.planId as string,
+            stack: job.stack,
+            jobId,
+            version: 1,
+            state: "valid",
+            generation: job.generation ?? 0,
+            createdAt: now,
+            ...(job.sha === undefined ? {} : { sha: job.sha }),
+          },
+        });
+      }
+      let applied = false;
+      if (event.type === "apply.completed") {
+        const base: StackState = state ?? {
+          stack: job.stack,
+          version: 0,
+          generation: 0,
+        };
+        if (job.kind === "unlock") {
+          next = { ...base };
+          if (next.attention?.id === job.unlock?.attentionId)
+            delete next.attention;
+        } else {
+          const plan = job.planId ? await this.store.getPlan(job.planId) : null;
+          if (!plan)
+            return {
+              ok: false,
+              reason: "invalid",
+              message: "the applied plan is missing",
+            };
+          applied = true;
+          next = {
+            ...base,
+            generation: base.generation + 1,
+            ...(plan.sha === undefined ? {} : { lastAppliedSha: plan.sha }),
+          };
+          ops.push({
+            op: "updatePlan",
+            expectedVersion: plan.version,
+            plan: {
+              ...plan,
+              version: plan.version + 1,
+              state: "applied",
+              closedBy: jobId,
+              closedAt: now,
+            },
+          });
+          if (job.kind === "apply") {
+            const planJob = await this.store.getJob(plan.jobId);
+            if (planJob?.status === "ARMED") {
+              const done = this.step(planJob, { type: "plan.applied" });
+              if (done.ok) ops.push(done.op);
+            }
+          }
+        }
+      }
+      if (extras.lock?.mayBeHeld) {
+        const base: StackState = next ?? {
+          stack: job.stack,
+          version: 0,
+          generation: 0,
+        };
+        if (!base.attention)
+          next = {
+            ...base,
+            attention: {
+              id: this.ids.next(),
+              since: now,
+              reason: "lock-may-be-held",
+              jobId,
+              ...(extras.lock.id ? { lockId: extras.lock.id } : {}),
+            },
+          };
+        ops.push(
+          this.audit(job.stack, "stack.needsAttention", {
+            jobId,
+            data: {
+              reason: "lock-may-be-held",
+              ...(extras.lock.id ? { lockId: extras.lock.id } : {}),
+            },
+          }),
+        );
+      }
+      if (next && next !== state) {
+        const version = state?.version ?? 0;
+        ops.push({
+          op: "putState",
+          expectedVersion: version,
+          state: { ...next, version: version + 1 },
+        });
+      }
+      ops.push(
+        this.audit(job.stack, `job.${finished.next.status.toLowerCase()}`, {
+          jobId,
+          ...(job.planId ? { planId: job.planId } : {}),
+          data: { event: event.type, fencingToken },
+        }),
+      );
+      if ((await this.store.transact(ops)).ok) {
+        if (applied) await this.sweepStale(job.stack);
+        return { ok: true, job: finished.next };
+      }
+      if (leased && release) {
+        const lease = await this.store.getLease(job.stack);
+        const ours =
+          lease?.holder?.jobId === jobId && lease.fencingToken === fencingToken;
+        if (
+          fenced &&
+          (!ours || (lease?.holder?.expiresAt ?? 0) <= this.clock.now())
+        )
+          return {
+            ok: false,
+            reason: "fenced",
+            message: `job ${jobId} no longer holds the lease of stack ${job.stack} with token ${fencingToken}`,
+          };
+        // The lease is gone (reaped or taken over): record the outcome without it.
+        if (!ours) release = false;
+      }
+    }
+    return { ok: false, reason: "contended", message: jobId };
+  }
+
+  /**
+   * Staleness (ARCHITECTURE.md): every plan of the stack computed at an older apply generation
+   * becomes `stale`, and its plan job `STALE`. The generation bump in the apply's own transaction
+   * already makes them unusable; this sweep records it and is safe to repeat.
+   */
+  async sweepStale(stack: string): Promise<string[]> {
+    const state = await this.store.getStackState(stack);
+    const marked: string[] = [];
+    for (const planId of await this.store.listValidPlans(stack))
+      for (let attempt = 0; attempt < this.attempts; attempt++) {
+        const plan = await this.store.getPlan(planId);
+        if (plan?.state !== "valid" || planIsCurrent(plan, state)) break;
+        const now = this.clock.now();
+        const ops: StoreOp[] = [
+          {
+            op: "updatePlan",
+            expectedVersion: plan.version,
+            plan: {
+              ...plan,
+              version: plan.version + 1,
+              state: "stale",
+              closedAt: now,
+            },
+          },
+        ];
+        const planJob = await this.store.getJob(plan.jobId);
+        if (planJob && planJob.phase === "plan" && GATED.has(planJob.status)) {
+          const stale = this.step(
+            planJob,
+            { type: "stale" },
+            {
+              outcome: {
+                reason: "plan-stale",
+                message: "another apply changed the stack",
+              },
+            },
+          );
+          if (stale.ok) ops.push(stale.op);
+        }
+        ops.push(
+          this.audit(stack, "plan.stale", { planId, jobId: plan.jobId }),
+        );
+        // TODO(S8): delete the plan's credential records (the slots come from the registry).
+        if ((await this.store.transact(ops)).ok) {
+          marked.push(planId);
+          break;
+        }
+      }
+    return marked;
+  }
+
+  /**
+   * Events outside the lease: the approval gate (`gate.opened`, `approval.*`, `credentials.*`),
+   * an auto job's `apply.queued` (which enqueues its apply phase), and `stale` or `cancelled` for
+   * a job that is waiting or gated. Leased jobs leave their status through `finish`.
+   */
+  async advance(
+    jobId: string,
+    event: AdvanceEvent,
+    principal: PrincipalSnapshot = SYSTEM_PRINCIPAL,
+  ): Promise<StepOutcome> {
+    for (let attempt = 0; attempt < this.attempts; attempt++) {
+      const job = await this.store.getJob(jobId);
+      if (!job) return { ok: false, reason: "missing", message: jobId };
+      if (LEASED_STATUSES.has(job.status))
+        return {
+          ok: false,
+          reason: "leased",
+          message: `job ${jobId} holds the lease; stop its executor and finish it`,
+        };
+      const now = this.clock.now();
+      const patch: Partial<JobRecord> = {};
+      if (WAITING.has(job.status)) patch.queueKey = undefined;
+      if (event.type === "apply.queued") {
+        patch.queuedAt = now;
+        patch.queueKey = queueKey(now, job.id);
+      }
+      const stepped = this.step(job, event, patch);
+      if (!stepped.ok) return stepped;
+      const ops: StoreOp[] = [stepped.op];
+      if (WAITING.has(job.status) && job.queueKey)
+        ops.push({ op: "dequeue", stack: job.stack, key: job.queueKey });
+      if (event.type === "apply.queued")
+        ops.push({
+          op: "enqueue",
+          entry: {
+            stack: job.stack,
+            key: stepped.next.queueKey as string,
+            jobId,
+            kind: job.kind,
+            phase: "apply",
+            ...(job.sha === undefined ? {} : { sha: job.sha }),
+            enqueuedAt: now,
+          },
+        });
+      ops.push(
+        this.audit(job.stack, `job.${event.type}`, { jobId, principal }),
+      );
+      if ((await this.store.transact(ops)).ok)
+        return { ok: true, job: stepped.next };
+    }
+    return { ok: false, reason: "contended", message: jobId };
+  }
+
+  /**
+   * Mark a stack `NEEDS_ATTENTION` for a job that ended outside `finish` (an executor that died
+   * without a report). New applies are blocked until a force-unlock job clears it.
+   */
+  async markNeedsAttention(
+    stack: string,
+    fields: Pick<Attention, "jobId" | "lockId"> & {
+      reason?: Attention["reason"];
+    },
+  ): Promise<StackState | undefined> {
+    for (let attempt = 0; attempt < this.attempts; attempt++) {
+      const state = await this.store.getStackState(stack);
+      if (state?.attention) return state;
+      const op = this.attention(stack, state, {
+        reason: fields.reason ?? "lock-may-be-held",
+        jobId: fields.jobId,
+        ...(fields.lockId ? { lockId: fields.lockId } : {}),
+      });
+      if (
+        (
+          await this.store.transact([
+            op,
+            this.audit(stack, "stack.needsAttention", {
+              jobId: fields.jobId,
+              data: { reason: fields.reason ?? "lock-may-be-held" },
+            }),
+          ])
+        ).ok
+      )
+        return (op as Extract<StoreOp, { op: "putState" }>).state;
+    }
+    return undefined;
+  }
+
+  /**
+   * Clearing `NEEDS_ATTENTION` (`stack:unlock`, checked by the caller) runs a force-unlock job with
+   * the lock ID the runner recorded. The job goes to the front of the queue and is the only
+   * apply-phase job that may take the lease while the stack needs attention; its success clears it.
+   * TODO(S6): the runner's force-unlock, and finding the lock ID in the backend when none was
+   * recorded.
+   */
+  async requestUnlock(
+    stack: Pick<SchedulerStack, "name" | "plans" | "queueTimeoutMs">,
+    requester: PrincipalSnapshot,
+    timeoutMs: number,
+  ): Promise<UnlockOutcome> {
+    for (let attempt = 0; attempt < this.attempts; attempt++) {
+      const state = await this.store.getStackState(stack.name);
+      const attention = state?.attention;
+      if (!state || !attention)
+        return {
+          ok: false,
+          reason: "not-needed",
+          message: `stack ${stack.name} does not need attention`,
+        };
+      if (attention.unlockJobId) {
+        const pending = await this.store.getJob(attention.unlockJobId);
+        if (pending && !TERMINAL_STATUSES.has(pending.status))
+          return {
+            ok: false,
+            reason: "unlock-pending",
+            message: `force-unlock job ${pending.id} is already ${pending.status}`,
+          };
+      }
+      const now = this.clock.now();
+      const id = this.ids.next();
+      const job: JobRecord = {
+        ...newJob(id, "unlock"),
+        stack: stack.name,
+        submittedAt: now,
+        updatedAt: now,
+        queuedAt: now,
+        requester,
+        plans: stack.plans,
+        timeoutMs,
+        queueTimeoutMs: stack.queueTimeoutMs,
+        queueKey: queueKey(0, id),
+        unlock: {
+          attentionId: attention.id,
+          ...(attention.lockId ? { lockId: attention.lockId } : {}),
+        },
+      };
+      const result = await this.store.transact([
+        { op: "putJob", job },
+        {
+          op: "enqueue",
+          entry: {
+            stack: stack.name,
+            key: job.queueKey as string,
+            jobId: id,
+            kind: "unlock",
+            phase: "apply",
+            enqueuedAt: now,
+          },
+        },
+        {
+          op: "putState",
+          expectedVersion: state.version,
+          state: {
+            ...state,
+            version: state.version + 1,
+            attention: { ...attention, unlockJobId: id },
+          },
+        },
+        this.audit(stack.name, "stack.unlockRequested", {
+          jobId: id,
+          principal: requester,
+          data: { attentionId: attention.id },
+        }),
+      ]);
+      if (result.ok) return { ok: true, job };
+    }
+    return { ok: false, reason: "contended", message: stack.name };
+  }
+
+  /** Whether a plan can still be applied. */
+  async planCurrent(planId: string): Promise<boolean> {
+    const plan = await this.store.getPlan(planId);
+    return plan
+      ? planIsCurrent(plan, await this.store.getStackState(plan.stack))
+      : false;
+  }
+}
+
+/** For tests and the orchestrator: whether a lease record is held at `now`. */
+export function leaseHeld(lease: LeaseRecord | null, now: number): boolean {
+  return lease?.holder !== undefined && lease.holder.expiresAt >= now;
+}

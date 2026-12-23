@@ -1,6 +1,7 @@
 // Forked from errtraq (https://github.com/moriyoshi/errtraq) packages/core/src/ports.ts (Logger, SecretSource only)
 // at 49f7ff726f9be0533f1f8999ad5fd6e897b5d3a1. See THIRD_PARTY_NOTICES.md.
-// TODO(S1): the Store, Orchestrator, Executor, Source, Blob, Vault, Notifier and Reviewer ports.
+// The `Store` port is in `store.ts` (S4). TODO(S5): `Source`; TODO(S6): `Orchestrator`, `Executor`,
+// `Blob`, `Vault`; TODO(S7): `Notifier`; TODO(S11): `Reviewer`.
 
 export interface Logger {
   debug(message: string, fields?: Record<string, unknown>): void;
@@ -11,3 +12,14 @@ export interface Logger {
 export interface SecretSource {
   read(identifier: string): Promise<string>;
 }
+
+/** Wall-clock time in epoch milliseconds. Injected so the scheduler is testable. */
+export interface Clock {
+  now(): number;
+}
+/** Fresh identifiers (job, plan, decision and audit event IDs). */
+export interface IdGenerator {
+  next(): string;
+}
+export const systemClock: Clock = { now: () => Date.now() };
+export const randomIds: IdGenerator = { next: () => crypto.randomUUID() };

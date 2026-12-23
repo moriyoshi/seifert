@@ -6,7 +6,8 @@ import type { ApplyJob, PlanJob, RunnerContext } from "./ports.js";
  * SIGINT start the graceful-stop path: Terraform gets one interrupt, then the hard stop after the
  * cancel grace.
  *
- * TODO(S4): load the job record from the Store and write progress and the report back.
+ * TODO(S6): load the job record from the Store and write progress and the report through its
+ * `RunnerJournal` (`core/store.ts`; the DynamoDB policy `job-write` confines it to the job).
  * TODO(S5): fetch the pinned source through the Source port.
  * TODO(S6): the Blob, Vault and session wiring (plan and target roles), and the executor's way of
  * passing the job ID; TODO(S9): the Lambda runtime API loop for the Lambda executor.

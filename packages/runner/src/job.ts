@@ -35,6 +35,7 @@ import {
   scanCoverageIssues,
   scanModuleSources,
   summarizeChanges,
+  validateJobVariables,
   verifyTargetedPlan,
 } from "@moriyoshi/seifert-core";
 import { startCredentialsEndpoint } from "./credentials-endpoint.js";
@@ -285,6 +286,12 @@ async function prepare(
           "more than one credential slot is not supported until the multi-slot mechanism is decided",
       },
     ]);
+  // The API validates a request's variables at submission (`Scheduler.submit`); the runner checks
+  // them again against the stack it was given, so a tampered job record cannot add inputs.
+  if (job.kind === "plan") {
+    const invalid = validateJobVariables(stack.variables ?? {}, job.variables);
+    if (invalid.length) throw refuse(invalid);
+  }
   const { merged, issues } = mergePreconditions(
     stack.preconditions ?? {},
     job.request?.preconditions,
@@ -303,7 +310,7 @@ async function prepare(
         message: "the job's deadline has passed or its grace is negative",
       },
     ]);
-  // TODO(S4)/TODO(S6): caller identity, source SHA, NEEDS_ATTENTION and required job tags are
+  // TODO(S6): caller identity, source SHA, NEEDS_ATTENTION and required job tags are
   // checked where the job record and sessions live.
   const windows = evaluateChangeWindows(merged.changeWindows, {
     phase: job.kind,

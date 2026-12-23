@@ -49,9 +49,17 @@ export const LEASED_STATUSES: ReadonlySet<JobStatus> = new Set([
 
 /**
  * `plan` jobs end at `ARMED` and close as `SUCCEEDED` when an `apply` job applies them. `auto`
- * jobs continue from `ARMED` into an apply phase of their own.
+ * jobs continue from `ARMED` into an apply phase of their own. `unlock` is the force-unlock job
+ * that clears a stack's `NEEDS_ATTENTION`: it runs in the apply phase, takes the lease like an
+ * apply and succeeds through `apply.completed`.
  */
-export type JobKind = "plan" | "apply" | "auto";
+export type JobKind = "plan" | "apply" | "auto" | "unlock";
+export const JOB_KINDS: readonly JobKind[] = [
+  "plan",
+  "apply",
+  "auto",
+  "unlock",
+];
 export type JobPhase = "plan" | "apply";
 
 export interface Job {
@@ -131,7 +139,7 @@ export const JOB_TRANSITIONS: Readonly<Record<JobEventType, readonly Rule[]>> =
       {
         from: ["RUNNING"],
         to: "SUCCEEDED",
-        kinds: ["apply", "auto"],
+        kinds: ["apply", "auto", "unlock"],
         phase: "apply",
       },
     ],
@@ -205,7 +213,13 @@ export type TransitionResult =
       message: string;
     };
 
-const FENCED_EVENTS: ReadonlySet<JobEventType> = new Set([
+/**
+ * Events that always carry the current lease's fencing token: the success path of a leased job.
+ * A store refuses them unless the stack's lease is still held, unexpired, with that token.
+ * Terminal events (`failed`, `timed.out`, `cancelled`) may carry the token but must still land
+ * after the lease is lost, so the orchestrator can close a job whose runner died.
+ */
+export const FENCED_EVENTS: ReadonlySet<JobEventType> = new Set([
   "executor.started",
   "plan.completed",
   "plan.noApplicableChanges",
@@ -290,7 +304,7 @@ export function newJob(id: string, kind: JobKind): Job {
   return {
     id,
     kind,
-    phase: kind === "apply" ? "apply" : "plan",
+    phase: kind === "apply" || kind === "unlock" ? "apply" : "plan",
     status: "QUEUED",
     version: 0,
   };
