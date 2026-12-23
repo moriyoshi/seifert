@@ -77,7 +77,19 @@
       "@moriyoshi/seifert-executor-ecs/deployment": [
         "packages/adapters/executor-ecs/src/deployment.ts"
       ],
-      "@moriyoshi/seifert-runner": ["packages/runner/src/index.ts"]
+      "@moriyoshi/seifert-runner": ["packages/runner/src/index.ts"],
+      "@moriyoshi/seifert-orchestrator-inprocess": [
+        "packages/adapters/orchestrator-inprocess/src/index.ts"
+      ],
+      "@moriyoshi/seifert-orchestrator-inprocess/deployment": [
+        "packages/adapters/orchestrator-inprocess/src/deployment.ts"
+      ],
+      "@moriyoshi/seifert-orchestrator-sfn": [
+        "packages/adapters/orchestrator-sfn/src/index.ts"
+      ],
+      "@moriyoshi/seifert-orchestrator-sfn/deployment": [
+        "packages/adapters/orchestrator-sfn/src/deployment.ts"
+      ]
     }
   },
   "include": ["packages/core/src/**/*.ts", "packages/http/src/**/*.ts"]

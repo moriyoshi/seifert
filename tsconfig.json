@@ -51,6 +51,12 @@
     },
     {
       "path": "./packages/adapters/executor-ecs"
+    },
+    {
+      "path": "./packages/adapters/orchestrator-inprocess"
+    },
+    {
+      "path": "./packages/adapters/orchestrator-sfn"
     }
   ]
 }

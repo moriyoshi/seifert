@@ -43,6 +43,7 @@ exports[`Terraform generator > renders the example deployment deterministically 
             "\${module.store.policies[\\"write\\"][\\"primary\\"]}",
             "\${module.orchestrator.policies[\\"start\\"][\\"primary\\"]}",
             "\${module.orchestrator.policies[\\"signal\\"][\\"primary\\"]}",
+            "\${module.orchestrator.policies[\\"stop\\"][\\"primary\\"]}",
             "\${module.source-github.policies[\\"resolve\\"][\\"primary\\"]}",
             "\${module.blob.policies[\\"read\\"][\\"primary\\"]}",
             "\${module.vault.policies[\\"encrypt\\"][\\"primary\\"]}"
@@ -62,6 +63,7 @@ exports[`Terraform generator > renders the example deployment deterministically 
             "\${module.store.policies[\\"write\\"][\\"primary\\"]}",
             "\${module.orchestrator.policies[\\"start\\"][\\"primary\\"]}",
             "\${module.orchestrator.policies[\\"signal\\"][\\"primary\\"]}",
+            "\${module.orchestrator.policies[\\"stop\\"][\\"primary\\"]}",
             "\${module.blob.policies[\\"read\\"][\\"primary\\"]}",
             "\${module.vault.policies[\\"encrypt\\"][\\"primary\\"]}"
           ]
@@ -97,7 +99,7 @@ exports[`Terraform generator > renders the example deployment deterministically 
           "policies": [
             "\${module.store.policies[\\"read\\"][\\"primary\\"]}",
             "\${module.store.policies[\\"write\\"][\\"primary\\"]}",
-            "\${module.executor-ecs.policies[\\"run\\"][\\"primary\\"]}",
+            "\${module.executor-ecs.policies[\\"control\\"][\\"primary\\"]}",
             "\${module.source-github.policies[\\"mint\\"][\\"primary\\"]}",
             "\${module.blob.policies[\\"read\\"][\\"primary\\"]}",
             "\${module.vault.policies[\\"encrypt\\"][\\"primary\\"]}"

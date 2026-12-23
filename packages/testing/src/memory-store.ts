@@ -9,6 +9,7 @@ import {
   checkRunnerJobId,
   checkTransaction,
   type DecisionRecord,
+  type JobPhase,
   type JobRecord,
   type JsonValue,
   type LeaseRecord,
@@ -42,7 +43,7 @@ interface RunnerState {
   progress: RunnerProgressRecord[];
   warnings: JsonValue[];
   artifacts: Map<string, ArtifactPointerRecord>;
-  report?: RunnerReportRecord;
+  reports: Partial<Record<JobPhase, RunnerReportRecord>>;
 }
 
 const copy = <T>(value: T): T => structuredClone(value);
@@ -302,7 +303,7 @@ export class MemoryStore implements Store {
   private runnerState(jobId: string): RunnerState {
     let state = this.runner.get(jobId);
     if (!state) {
-      state = { progress: [], warnings: [], artifacts: new Map() };
+      state = { progress: [], warnings: [], artifacts: new Map(), reports: {} };
       this.runner.set(jobId, state);
     }
     return state;
@@ -338,11 +339,12 @@ export class MemoryStore implements Store {
       report: async (report) => {
         await this.pause();
         const state = this.runnerState(jobId);
-        if (state.report && !sameJson(state.report, report))
+        const existing = state.reports[report.phase];
+        if (existing && !sameJson(existing, report))
           throw new RunnerJournalConflictError(
-            "the job's report is already recorded",
+            `the job's ${report.phase} report is already recorded`,
           );
-        state.report = copy(report);
+        state.reports[report.phase] = copy(report);
       },
     };
   }
@@ -350,14 +352,15 @@ export class MemoryStore implements Store {
   async readRunnerRecords(jobId: string): Promise<RunnerRecords> {
     await this.pause();
     const state = this.runner.get(jobId);
-    if (!state) return { progress: [], warnings: [], artifacts: [] };
+    if (!state)
+      return { progress: [], warnings: [], artifacts: [], reports: {} };
     return copy({
       progress: state.progress,
       warnings: state.warnings,
       artifacts: [...state.artifacts.values()].sort((a, b) =>
         a.name < b.name ? -1 : 1,
       ),
-      ...(state.report ? { report: state.report } : {}),
+      reports: state.reports,
     });
   }
 }

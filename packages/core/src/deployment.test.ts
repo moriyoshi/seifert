@@ -215,8 +215,8 @@ describe("Seifert ports and roles", () => {
     ]);
     expect(of("steps")).toEqual([
       "blob:read",
-      "executor-ecs:run",
-      "executor-lambda:run",
+      "executor-ecs:control",
+      "executor-lambda:control",
       "source-github:mint",
       "store:read",
       "store:write",
@@ -226,6 +226,7 @@ describe("Seifert ports and roles", () => {
       "blob:read",
       "orchestrator:signal",
       "orchestrator:start",
+      "orchestrator:stop",
       "source-github:resolve",
       "store:read",
       "store:write",
@@ -235,6 +236,7 @@ describe("Seifert ports and roles", () => {
       "blob:read",
       "orchestrator:signal",
       "orchestrator:start",
+      "orchestrator:stop",
       "store:read",
       "store:write",
       "vault:encrypt",

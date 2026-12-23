@@ -31,10 +31,55 @@ export interface Executor {
   start(job: ExecutorJob): Promise<ExecutorHandle>;
   status(handle: ExecutorHandle): Promise<ExecutorStatus>;
   cancel(handle: ExecutorHandle, reason?: string): Promise<void>;
+  /**
+   * The run started for a job, if the backend still knows it (ECS lists a stopped task for about
+   * an hour) for the job's phase, or null. The workflow's Finalize step uses it to make sure a run it did not start
+   * itself (Step Functions' `ecs:runTask.sync`) has stopped before the lease is released: the
+   * error a timed-out or aborted `.sync` state reports carries no task ARN.
+   */
+  find(run: ExecutorRun): Promise<ExecutorHandle | null>;
+}
+
+/**
+ * One executor run: a job's phase. An `auto` job runs the runner twice (plan, then apply), so
+ * idempotency (ECS `clientToken`) and `find` are per phase.
+ */
+export interface ExecutorRun {
+  jobId: string;
+  phase: JobPhase;
+}
+/** The run's idempotency token: `<jobId>.<phase>`. */
+export function executorRunId(run: ExecutorRun): string {
+  return `${run.jobId}.${run.phase}`;
 }
 
 /** The environment variable that carries the job ID to the runner. */
 export const RUNNER_JOB_ID_ENV = "SEIFERT_JOB_ID";
+/**
+ * The job's stack and plan, passed beside the job ID (ARCHITECTURE.md, "Runner writes", decided
+ * 2026-12-24): the runner tags its job-role session with them and refuses to run when its job
+ * record names another stack or plan. None of them is secret.
+ */
+export const RUNNER_STACK_ENV = "SEIFERT_STACK";
+export const RUNNER_PLAN_ID_ENV = "SEIFERT_PLAN_ID";
+/**
+ * The plan value of a job that has no plan (an `unlock` job). It is not a record ID, so the
+ * `plans/${seifert:plan}/` prefix it opens names no plan's artifacts.
+ */
+export const NO_PLAN_ID = "-";
+
+/** The runner's environment for a job, in this order: job ID, stack, plan ID. */
+export function runnerEnvironment(job: {
+  jobId: string;
+  stack: string;
+  planId?: string;
+}): { name: string; value: string }[] {
+  return [
+    { name: RUNNER_JOB_ID_ENV, value: job.jobId },
+    { name: RUNNER_STACK_ENV, value: job.stack },
+    { name: RUNNER_PLAN_ID_ENV, value: job.planId ?? NO_PLAN_ID },
+  ];
+}
 
 export interface ExecutorJob {
   jobId: string;
@@ -54,6 +99,8 @@ export interface ExecutorHandle {
   /** The run's identifier at the backend (an ECS task ARN, a container ID). */
   id: string;
   jobId: string;
+  /** The phase the run is for. */
+  phase?: JobPhase;
   startedAt: number;
   /** Adapter-specific coordinates (the ECS cluster). */
   details?: Readonly<Record<string, string>>;

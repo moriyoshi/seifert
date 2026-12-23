@@ -59,7 +59,12 @@ describe("executor-ecs", () => {
   it("builds one RunTask request for the adapter and the state machine", () => {
     const request = runTaskRequest(
       { ...settings, containerName: "runner" },
-      { jobId: "job-1", stack: "prod-network", planId: "plan-1" },
+      {
+        jobId: "job-1",
+        stack: "prod-network",
+        planId: "plan-1",
+        phase: "plan",
+      },
     );
     expect(request).toEqual({
       cluster: CLUSTER,
@@ -68,7 +73,7 @@ describe("executor-ecs", () => {
       platformVersion: "LATEST",
       count: 1,
       startedBy: "seifert-runner",
-      clientToken: "job-1",
+      clientToken: "job-1.plan",
       enableExecuteCommand: false,
       networkConfiguration: {
         awsvpcConfiguration: {
@@ -81,7 +86,11 @@ describe("executor-ecs", () => {
         containerOverrides: [
           {
             name: "runner",
-            environment: [{ name: RUNNER_JOB_ID_ENV, value: "job-1" }],
+            environment: [
+              { name: RUNNER_JOB_ID_ENV, value: "job-1" },
+              { name: "SEIFERT_STACK", value: "prod-network" },
+              { name: "SEIFERT_PLAN_ID", value: "plan-1" },
+            ],
           },
         ],
       },
@@ -89,6 +98,7 @@ describe("executor-ecs", () => {
         { key: "seifert:job", value: "job-1" },
         { key: "seifert:stack", value: "prod-network" },
         { key: "seifert:plan", value: "plan-1" },
+        { key: "seifert:phase", value: "plan" },
       ],
     });
     const states = toStatesParameters(
@@ -97,13 +107,15 @@ describe("executor-ecs", () => {
         {
           jobId: "{% $states.input.jobId %}",
           stack: "{% $states.input.stack %}",
+          phase: "{% $states.input.phase %}",
+          runId: "{% $states.input.runId %}",
         },
       ),
     );
     expect(states).toMatchObject({
       Cluster: CLUSTER,
       LaunchType: "FARGATE",
-      ClientToken: "{% $states.input.jobId %}",
+      ClientToken: "{% $states.input.runId %}",
       NetworkConfiguration: {
         AwsvpcConfiguration: {
           AssignPublicIp: "DISABLED",
@@ -116,6 +128,8 @@ describe("executor-ecs", () => {
             Name: "runner",
             Environment: [
               { Name: "SEIFERT_JOB_ID", Value: "{% $states.input.jobId %}" },
+              { Name: "SEIFERT_STACK", Value: "{% $states.input.stack %}" },
+              { Name: "SEIFERT_PLAN_ID", Value: "-" },
             ],
           },
         ],
@@ -123,6 +137,8 @@ describe("executor-ecs", () => {
       Tags: [
         { Key: "seifert:job", Value: "{% $states.input.jobId %}" },
         { Key: "seifert:stack", Value: "{% $states.input.stack %}" },
+        { Key: "seifert:plan", Value: "-" },
+        { Key: "seifert:phase", Value: "{% $states.input.phase %}" },
       ],
     });
   });
@@ -141,7 +157,12 @@ describe("executor-ecs", () => {
     expect(ecs.calls[0]?.body).toEqual(
       runTaskRequest(
         { ...settings, containerName: "runner" },
-        { jobId: "job-1", stack: "prod-network", planId: "plan-1" },
+        {
+          jobId: "job-1",
+          stack: "prod-network",
+          planId: "plan-1",
+          phase: "apply",
+        },
       ),
     );
     expect(handle.details).toEqual({ cluster: CLUSTER });
@@ -180,7 +201,7 @@ describe("executor-ecs", () => {
       (g) => g.selection === "executor-ecs",
     );
     expect(grants.map((g) => `${g.functionId}:${g.capability}`)).toEqual([
-      "shared:run",
+      "shared:control",
     ]);
     expect(() =>
       ecsExecutor({ ...exampleConfig, cpu: 1024, memoryMiB: 1024 }),
@@ -198,7 +219,7 @@ describe("executor-ecs", () => {
     ).toBe(7200);
   });
 
-  it("hands the runner's derived policies to the task role", () => {
+  it("hands the runner's derived policies to the job role", () => {
     const deployment = exampleDeployment();
     const selection = ecsExecutor(exampleConfig);
     deployment.executors = { ecs: selection };
@@ -226,7 +247,7 @@ describe("executor-ecs", () => {
       memory: 2048,
       architecture: "X86_64",
       ephemeral_storage_gib: 21,
-      task_role_policies: [{ name: "p" }],
+      job_role_policies: [{ name: "p" }],
     });
   });
 });

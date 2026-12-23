@@ -10,10 +10,17 @@ import {
   ExecutorError,
   type ExecutorHandle,
   type ExecutorJob,
+  type ExecutorRun,
   type ExecutorStatus,
+  executorRunId,
   type Logger,
+  RECORD_ID,
 } from "@moriyoshi/seifert-core";
-import { type EcsRunnerSettings, runTaskRequest } from "./run-task.js";
+import {
+  type EcsRunnerSettings,
+  RUNNER_STARTED_BY,
+  runTaskRequest,
+} from "./run-task.js";
 
 export interface EcsExecutorOptions extends EcsRunnerSettings {
   region: string;
@@ -61,7 +68,7 @@ export class EcsExecutor implements Executor {
   constructor(private readonly options: EcsExecutorOptions) {}
 
   private async call(
-    action: "RunTask" | "DescribeTasks" | "StopTask",
+    action: "RunTask" | "DescribeTasks" | "StopTask" | "ListTasks",
     body: unknown,
   ): Promise<Record<string, unknown>> {
     let response: Response;
@@ -113,16 +120,17 @@ export class EcsExecutor implements Executor {
 
   async start(job: ExecutorJob): Promise<ExecutorHandle> {
     checkExecutorJob(job, this.options.maxTimeoutSec);
-    if (job.jobId.length > 64)
+    if (executorRunId(job).length > 64)
       throw new ExecutorError(
         "invalid",
-        "jobId is longer than ECS's 64-character clientToken",
+        "<jobId>.<phase> is longer than ECS's 64-character clientToken",
       );
     const result = await this.call(
       "RunTask",
       runTaskRequest(this.options, {
         jobId: job.jobId,
         stack: job.stack,
+        phase: job.phase,
         ...(job.planId === undefined ? {} : { planId: job.planId }),
       }),
     );
@@ -140,6 +148,7 @@ export class EcsExecutor implements Executor {
       executor: EXECUTOR_ID,
       id: task.taskArn,
       jobId: job.jobId,
+      phase: job.phase,
       startedAt: this.options.clock.now(),
       details: { cluster: this.options.cluster },
     };
@@ -159,8 +168,10 @@ export class EcsExecutor implements Executor {
     );
     if (!task) return null;
     // A task that is not this job's (a handle edited in the store) is not one to report or stop.
-    const tag = task.tags?.find((t) => t.key === "seifert:job")?.value;
-    if (tag !== handle.jobId) return null;
+    const tag = (key: string) => task.tags?.find((t) => t.key === key)?.value;
+    if (tag("seifert:job") !== handle.jobId) return null;
+    if (handle.phase !== undefined && tag("seifert:phase") !== handle.phase)
+      return null;
     return task;
   }
 
@@ -183,6 +194,58 @@ export class EcsExecutor implements Executor {
     if (STARTING.has(last)) return { state: "starting" };
     if (last === "RUNNING") return { state: "running" };
     return { state: "starting" };
+  }
+
+  /**
+   * The job's task: `ListTasks` of the runner tasks (`startedBy`, running and recently stopped,
+   * at most 10 pages of 100), then `DescribeTasks` for the one tagged with the job.
+   */
+  async find(run: ExecutorRun): Promise<ExecutorHandle | null> {
+    const { jobId, phase } = run;
+    if (!RECORD_ID.test(jobId))
+      throw new ExecutorError("invalid", "jobId is not a record id");
+    for (const desiredStatus of ["RUNNING", "STOPPED"] as const) {
+      let nextToken: string | undefined;
+      for (let page = 0; page < 10; page++) {
+        const listed = await this.call("ListTasks", {
+          cluster: this.options.cluster,
+          startedBy: RUNNER_STARTED_BY,
+          desiredStatus,
+          maxResults: 100,
+          ...(nextToken ? { nextToken } : {}),
+        });
+        const arns = ((listed.taskArns ?? []) as unknown[]).filter(
+          (arn): arn is string => typeof arn === "string",
+        );
+        for (let i = 0; i < arns.length; i += 100) {
+          const described = await this.call("DescribeTasks", {
+            cluster: this.options.cluster,
+            tasks: arns.slice(i, i + 100),
+            include: ["TAGS"],
+          });
+          const tagged = (t: EcsTask, key: string) =>
+            t.tags?.find((tag) => tag.key === key)?.value;
+          const task = ((described.tasks ?? []) as EcsTask[]).find(
+            (t) =>
+              tagged(t, "seifert:job") === jobId &&
+              tagged(t, "seifert:phase") === phase,
+          );
+          if (task?.taskArn)
+            return {
+              executor: EXECUTOR_ID,
+              id: task.taskArn,
+              jobId,
+              phase,
+              startedAt: this.options.clock.now(),
+              details: { cluster: this.options.cluster },
+            };
+        }
+        nextToken =
+          typeof listed.nextToken === "string" ? listed.nextToken : undefined;
+        if (!nextToken) break;
+      }
+    }
+    return null;
   }
 
   async cancel(

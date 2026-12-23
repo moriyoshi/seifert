@@ -115,7 +115,7 @@ const baseManifest: AdapterManifest<SelectionConfig> = {
 };
 export const manifest = baseManifest;
 
-/** The runner role's derived policies: the ECS task role holds them (TODO(S6b), see `infra`). */
+/** The runner role's derived policies: the job role holds them (see `infra`). */
 function runnerPolicies(view: DeploymentView): InfraValue[] {
   return view.functions
     .filter((fn) => fn.roles.includes("runner"))
@@ -129,16 +129,20 @@ function runnerPolicies(view: DeploymentView): InfraValue[] {
 /**
  * HCL module contract (`infra/modules/aws/ecs-runner`): a cluster, the runner's task definition
  * (Fargate, read-only root filesystem, a writable `/tmp` volume on ephemeral storage, an init
- * process, `stopTimeout` 120 s, logs to its own log group), a task role holding the runner's
- * derived policies and an execution role that can only pull the image and write the logs, and a
- * security group with HTTPS egress only. The `run` policy (the `steps` role: start, status,
- * cancel) is `ecs:RunTask` on the task definition family in this cluster, `ecs:DescribeTasks` and
- * `ecs:StopTask` on the cluster's tasks, `ecs:TagResource` at task creation, and `iam:PassRole`
- * of the two roles to ECS only.
+ * process, `stopTimeout` 120 s, logs to its own log group), and a security group with HTTPS egress
+ * only. Three roles: the execution role (pull the image, write the logs), the task role (the
+ * runner's base identity, which may only `sts:AssumeRole` and `sts:TagSession` on the job role),
+ * and the job role, which holds the runner role's derived policies (scoped by the session tags)
+ * and trusts only the task role with exactly the tags `seifert:job`, `seifert:stack` and
+ * `seifert:plan`, none transitive (ARCHITECTURE.md, "Runner writes"). Its ARN reaches the runner
+ * as `SEIFERT_JOB_ROLE_ARN` in the task definition.
  *
- * TODO(S6b): the runner's job-scoped session. The runner's policies are conditioned on the
- * `seifert:job` / `seifert:plan` session tags, and an ECS task role session carries no tags of its
- * own; how the runner gets a tagged session is open (ARCHITECTURE.md, "Runner writes").
+ * Policies by capability: `run` (the workflow engine, the state machine's role: TODO(S6c) the
+ * `step-functions` module takes it) is `ecs:RunTask` on the task definition family in this
+ * cluster, `ecs:DescribeTasks` and `ecs:StopTask` on the cluster's tasks, `ecs:TagResource` at task
+ * creation, and `iam:PassRole` of the task and execution roles to ECS only; `control` (the `steps`
+ * role: `find`, `status`, `cancel`) is `ecs:ListTasks` in the cluster and `ecs:DescribeTasks`,
+ * `ecs:StopTask` on its tasks.
  */
 export const infra: InfraDescriptor<SelectionConfig> = {
   module: {
@@ -152,6 +156,7 @@ export const infra: InfraDescriptor<SelectionConfig> = {
       security_group_id: "string",
       subnet_ids: "string[]",
       task_role_arn: "string",
+      job_role_arn: "string",
       execution_role_arn: "string",
       log_group_name: "string",
       run_task_settings: "string",
@@ -172,11 +177,14 @@ export const infra: InfraDescriptor<SelectionConfig> = {
       architecture: parsed.architecture === "arm64" ? "ARM64" : "X86_64",
       ephemeral_storage_gib: parsed.ephemeralDiskGiB,
       log_retention_days: parsed.logRetentionDays,
-      task_role_policies: runnerPolicies(deployment),
+      job_role_policies: runnerPolicies(deployment),
     };
   },
   resources: { primary: out("cluster_arn") },
-  capabilities: { run: { primary: out("policies", "run", "primary") } },
+  capabilities: {
+    run: { primary: out("policies", "run", "primary") },
+    control: { primary: out("policies", "control", "primary") },
+  },
   bindings: [
     {
       name: ECS_RUNNER_BINDING,

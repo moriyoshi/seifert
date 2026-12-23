@@ -85,19 +85,19 @@ variable "log_retention_days" {
   description = "Days the runner's (redacted) logs are kept."
   default     = 30
 }
-variable "task_role_policies" {
+variable "job_role_policies" {
   type        = list(string)
-  description = "The runner role's derived policy documents (JSON)."
+  description = "The runner role's derived policy documents (JSON), held by the job role."
   default     = []
   nullable    = false
 }
 variable "environment" {
   type        = map(string)
-  description = "Static runner settings (SEIFERT_* names); the job ID is never one of them, RunTask sets it per job."
+  description = "Static runner settings (SEIFERT_* names); the job values are never among them (RunTask sets them per job) and SEIFERT_JOB_ROLE_ARN is the module's."
   default     = {}
   nullable    = false
   validation {
-    condition     = alltrue([for key in keys(var.environment) : can(regex("^SEIFERT_[A-Z0-9_]+$", key)) && key != "SEIFERT_JOB_ID"])
-    error_message = "environment keys must be SEIFERT_* names other than SEIFERT_JOB_ID."
+    condition     = alltrue([for key in keys(var.environment) : can(regex("^SEIFERT_[A-Z0-9_]+$", key)) && !contains(["SEIFERT_JOB_ID", "SEIFERT_STACK", "SEIFERT_PLAN_ID", "SEIFERT_JOB_ROLE_ARN"], key)])
+    error_message = "environment keys must be SEIFERT_* names other than SEIFERT_JOB_ID, SEIFERT_STACK, SEIFERT_PLAN_ID and SEIFERT_JOB_ROLE_ARN."
   }
 }

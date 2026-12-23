@@ -1,0 +1,317 @@
+import {
+  RUN_FAILED_ERROR,
+  RUN_TIMED_OUT_ERROR,
+  RUNNER_STOPPED_ERROR,
+  type WorkflowStep,
+} from "@moriyoshi/seifert-core";
+
+/**
+ * The job values the state machine's executor tasks read, as JSONata expressions over the
+ * workflow state (`run`, written by the BeforeRun step). Pass them to `executor-ecs`'s
+ * `runTaskRequest` and `toStatesParameters` to build an ECS executor's `runTask`:
+ * `toStatesParameters(runTaskRequest(settings, STATE_MACHINE_RUN))`.
+ */
+export const STATE_MACHINE_RUN = {
+  jobId: "{% $states.input.run.jobId %}",
+  stack: "{% $states.input.run.stack %}",
+  planId: "{% $states.input.run.planId %}",
+  phase: "{% $states.input.run.phase %}",
+  runId: "{% $states.input.run.runId %}",
+} as const;
+
+/** An executor the state machine can run: its manifest id and its integration's arguments. */
+export interface StateMachineExecutor {
+  /** The selection's manifest id (`executor-ecs`). */
+  id: string;
+  /** For `executor-ecs`: the `ecs:runTask.sync` arguments (`toStatesParameters`). */
+  runTask?: Record<string, unknown>;
+}
+
+export interface StateMachineOptions {
+  /** The `steps` function's ARN (the step handlers). */
+  stepsFunctionArn: string;
+  /** The deployment's executors by key. */
+  executors: Readonly<Record<string, StateMachineExecutor>>;
+  /** Between WaitForLease attempts. Default 15 s. */
+  leasePollSeconds?: number;
+  /** Between Finalize's checks of a stopping executor. Default 15 s. */
+  stopWaitSeconds?: number;
+  /** Between checks for a cancellation request while the executor runs. Default 30 s. */
+  watchSeconds?: number;
+}
+
+export interface StateMachineIssue {
+  path: string;
+  message: string;
+}
+
+/**
+ * The executors the state machine cannot run yet, by setting path: only `executor-ecs` has an
+ * integration (`ecs:runTask.sync`); Lambda (`lambda:invoke`) and CodeBuild
+ * (`codebuild:startBuild.sync`) tasks are S9.
+ */
+export function stateMachineIssues(
+  executors: Readonly<Record<string, StateMachineExecutor>>,
+): StateMachineIssue[] {
+  const issues: StateMachineIssue[] = [];
+  if (Object.keys(executors).length === 0)
+    issues.push({ path: "executors", message: "at least one executor" });
+  for (const [key, executor] of Object.entries(executors)) {
+    if (!/^[a-z][a-z0-9]*$/.test(key))
+      issues.push({ path: `executors.${key}`, message: "not an executor key" });
+    if (executor.id !== "executor-ecs")
+      issues.push({
+        path: `executors.${key}`,
+        message: `orchestrator-sfn runs only executor-ecs so far; ${executor.id} tasks come with S9`,
+      });
+    else if (!executor.runTask)
+      issues.push({
+        path: `executors.${key}`,
+        message: "an ECS executor needs its runTask arguments",
+      });
+  }
+  return issues;
+}
+
+const LAMBDA_TRANSIENT = [
+  "Lambda.ServiceException",
+  "Lambda.AWSLambdaException",
+  "Lambda.SdkClientException",
+  "Lambda.TooManyRequestsException",
+  "Lambda.ClientExecutionTimeoutException",
+];
+
+/** A Catch's output: the state's input with the error, routed to Finalize. */
+const TO_FINALIZE =
+  "{% $merge([$states.input, {'next': 'finalize', 'failure': {'error': $states.errorOutput.Error, 'cause': $states.errorOutput.Cause}}]) %}";
+
+function stepTask(
+  stepsFunctionArn: string,
+  step: WorkflowStep,
+  next: string,
+  options: {
+    catchTo?: string;
+    keepInput?: boolean;
+    retry?: Record<string, unknown>[];
+  } = {},
+): Record<string, unknown> {
+  return {
+    Type: "Task",
+    Resource: "arn:aws:states:::lambda:invoke",
+    Arguments: {
+      FunctionName: stepsFunctionArn,
+      Payload: { step, state: "{% $states.input %}" },
+    },
+    Output: options.keepInput
+      ? "{% $states.input %}"
+      : "{% $states.result.Payload %}",
+    Retry: options.retry ?? [
+      {
+        ErrorEquals: LAMBDA_TRANSIENT,
+        IntervalSeconds: 2,
+        MaxAttempts: 6,
+        BackoffRate: 2,
+        JitterStrategy: "FULL",
+      },
+      // Every step is idempotent, so a failed step (a throttled store, say) is retried too.
+      {
+        ErrorEquals: ["States.ALL"],
+        IntervalSeconds: 2,
+        MaxAttempts: 3,
+        BackoffRate: 2,
+        JitterStrategy: "FULL",
+      },
+    ],
+    Catch: [
+      options.catchTo === undefined || options.catchTo === "Finalize"
+        ? { ErrorEquals: ["States.ALL"], Next: "Finalize", Output: TO_FINALIZE }
+        : {
+            ErrorEquals: ["States.ALL"],
+            Next: options.catchTo,
+            Output: "{% $states.input %}",
+          },
+    ],
+    Next: next,
+  };
+}
+
+function runState(
+  key: string,
+  runTask: Record<string, unknown>,
+  watchSeconds: number,
+) {
+  return {
+    Type: "Parallel",
+    Comment:
+      "The runner, and beside it a watch for cancellation requests. The executor branch always ends in a Fail state, which aborts the watch branch.",
+    Branches: [
+      {
+        StartAt: `RunTask_${key}`,
+        States: {
+          [`RunTask_${key}`]: {
+            Type: "Task",
+            Resource: "arn:aws:states:::ecs:runTask.sync",
+            Arguments: runTask,
+            // The time to the job's hard deadline plus the runner's exit grace (BeforeRun). Step
+            // Functions does not promise to stop the task when this passes; Finalize does.
+            TimeoutSeconds: "{% $states.input.run.timeoutSeconds %}",
+            Catch: [
+              { ErrorEquals: ["States.Timeout"], Next: `RunTimedOut_${key}` },
+              {
+                ErrorEquals: ["States.ALL"],
+                Next: `RunFailed_${key}`,
+                Output: "{% $states.errorOutput %}",
+              },
+            ],
+            Next: `RunnerStopped_${key}`,
+          },
+          [`RunnerStopped_${key}`]: {
+            Type: "Fail",
+            Error: RUNNER_STOPPED_ERROR,
+          },
+          [`RunTimedOut_${key}`]: { Type: "Fail", Error: RUN_TIMED_OUT_ERROR },
+          [`RunFailed_${key}`]: {
+            Type: "Fail",
+            Error: RUN_FAILED_ERROR,
+            Cause:
+              "{% $exists($states.input.Error) ? $string($states.input.Error) : 'unknown' %}",
+          },
+        },
+      },
+      {
+        StartAt: `WatchWait_${key}`,
+        States: {
+          [`WatchWait_${key}`]: {
+            Type: "Wait",
+            Seconds: watchSeconds,
+            Next: `Watch_${key}`,
+          },
+        },
+      },
+    ],
+    Catch: [
+      { ErrorEquals: ["States.ALL"], Next: "Finalize", Output: TO_FINALIZE },
+    ],
+    Next: "Finalize",
+  };
+}
+
+/**
+ * The job workflow as an Amazon States Language definition (JSONata), driving the step handlers
+ * of `core/workflow.ts` through the `steps` function:
+ *
+ * ```
+ * Prepare -> Route -> WaitForLease -> Route -(leaseWait)-> LeaseWait -> WaitForLease ...
+ *                  -> BeforeRun -> Route -> RunOn -> Run_<key> (Parallel: ecs:runTask.sync | Watch loop)
+ *                  -> Finalize -> Route -(stopWait)-> StopWait -> Finalize ...
+ *                  -> Gate (TODO(S7)) -> Route -> Done
+ * ```
+ *
+ * Each step's result names the next state (`next`), which `Route` follows. `queueTimeout` is
+ * enforced by WaitForLease itself (`Scheduler.acquire` ends a job that waited too long); the Wait
+ * state only spaces the attempts. Every step and the executor run catch every error and go to
+ * Finalize, which releases the lease once the executor has stopped (it cancels a task that may
+ * still run, since Step Functions stops a `.sync` task on a best-effort basis only).
+ */
+export function stateMachineDefinition(
+  options: StateMachineOptions,
+): Record<string, unknown> {
+  const issues = stateMachineIssues(options.executors);
+  if (issues.length)
+    throw new Error(
+      issues.map((issue) => `${issue.path}: ${issue.message}`).join("; "),
+    );
+  const arn = options.stepsFunctionArn;
+  const keys = Object.keys(options.executors).sort();
+  const runStates: Record<string, unknown> = {};
+  for (const key of keys) {
+    const run = runState(
+      key,
+      options.executors[key]?.runTask as Record<string, unknown>,
+      options.watchSeconds ?? 30,
+    );
+    const watch = run.Branches[1] as { States: Record<string, unknown> };
+    watch.States[`Watch_${key}`] = stepTask(arn, "watch", `WatchWait_${key}`, {
+      catchTo: `WatchWait_${key}`,
+      keepInput: true,
+    });
+    runStates[`Run_${key}`] = run;
+  }
+  const route = (next: string, state: string) => ({
+    Condition: `{% $states.input.next = '${next}' %}`,
+    Next: state,
+  });
+  return {
+    Comment:
+      "Seifert job workflow (generated by orchestrator-sfn's stateMachineDefinition; do not edit)",
+    QueryLanguage: "JSONata",
+    StartAt: "Init",
+    States: {
+      Init: {
+        Type: "Pass",
+        Output: "{% {'jobId': $states.input.jobId} %}",
+        Next: "Prepare",
+      },
+      Prepare: stepTask(arn, "prepare", "Route"),
+      Route: {
+        Type: "Choice",
+        Choices: [
+          route("lease", "WaitForLease"),
+          route("leaseWait", "LeaseWait"),
+          route("beforeRun", "BeforeRun"),
+          route("run", "RunOn"),
+          route("finalize", "Finalize"),
+          route("stopWait", "StopWait"),
+          route("gate", "Gate"),
+          route("done", "Done"),
+        ],
+        // A state without a known `next` (S7's gateWait) is settled by Finalize, which routes on.
+        Default: "Finalize",
+      },
+      WaitForLease: stepTask(arn, "waitForLease", "Route"),
+      LeaseWait: {
+        Type: "Wait",
+        Seconds: options.leasePollSeconds ?? 15,
+        Next: "WaitForLease",
+      },
+      BeforeRun: stepTask(arn, "beforeRun", "Route"),
+      RunOn: {
+        Type: "Choice",
+        Choices: keys.map((key) => ({
+          Condition: `{% $states.input.run.executor = '${key}' %}`,
+          Next: `Run_${key}`,
+        })),
+        Default: "Finalize",
+      },
+      ...runStates,
+      Finalize: stepTask(arn, "finalize", "Route", {
+        catchTo: "FinalizeFailed",
+        retry: [
+          {
+            ErrorEquals: ["States.ALL"],
+            IntervalSeconds: 5,
+            MaxAttempts: 10,
+            BackoffRate: 2,
+            MaxDelaySeconds: 300,
+            JitterStrategy: "FULL",
+          },
+        ],
+      }),
+      StopWait: {
+        Type: "Wait",
+        Seconds: options.stopWaitSeconds ?? 15,
+        Next: "Finalize",
+      },
+      // TODO(S7): the approval stages as `lambda:invoke.waitForTaskToken` states, resumed by
+      // `Orchestrator.resume`. Until then the gate arms a plan of a stack without a policy.
+      Gate: stepTask(arn, "gate", "Route"),
+      // Finalize kept failing: the lease expires on its own and its next holder marks the stack.
+      FinalizeFailed: {
+        Type: "Fail",
+        Error: "Seifert.FinalizeFailed",
+        Cause: "Finalize failed repeatedly; the lease expires at its backstop",
+      },
+      Done: { Type: "Succeed" },
+    },
+  };
+}

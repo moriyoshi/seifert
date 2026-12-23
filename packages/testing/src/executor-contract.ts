@@ -4,6 +4,8 @@ import {
   type ExecutorJob,
   type ExecutorStatus,
   RUNNER_JOB_ID_ENV,
+  RUNNER_PLAN_ID_ENV,
+  RUNNER_STACK_ENV,
 } from "@moriyoshi/seifert-core";
 import { describe, expect, it } from "vitest";
 
@@ -45,7 +47,7 @@ export class FakeRunner {
 
 /**
  * The `Executor` port contract (ARCHITECTURE.md, "Ports"; `core/executor.ts`): start passes the
- * job ID and is idempotent per job, cancel reaches the runner as SIGTERM (its graceful-stop path)
+ * job ID, stack and plan and is idempotent per job, `find` locates a job's run, cancel reaches the runner as SIGTERM (its graceful-stop path)
  * and nothing harder first, status follows the run to its exit, and malformed or over-long jobs
  * are refused before the backend is asked.
  */
@@ -126,6 +128,8 @@ export function runExecutorContract(
         expect(JSON.parse(JSON.stringify(handle))).toEqual(handle);
         const runner = f.runner("job-1");
         expect(runner?.environment[RUNNER_JOB_ID_ENV]).toBe("job-1");
+        expect(runner?.environment[RUNNER_STACK_ENV]).toBe("prod-network");
+        expect(runner?.environment[RUNNER_PLAN_ID_ENV]).toBe("plan-job-1");
         const status = await until(
           () => f.executor.status(handle),
           (s) => s.state === "running",
@@ -135,7 +139,7 @@ export function runExecutorContract(
     );
 
     it(
-      "starts each job once: a second start returns the same run",
+      "starts each job phase once: a second start returns the same run, another phase a new one",
       withFixture(async (f) => {
         const first = await f.executor.start(job("job-2"));
         const second = await f.executor.start(job("job-2"));
@@ -144,6 +148,11 @@ export function runExecutorContract(
         const other = await f.executor.start(job("job-3"));
         expect(other.id).not.toBe(first.id);
         expect(f.starts()).toBe(2);
+        const applied = await f.executor.start(
+          job("job-2", { kind: "auto", phase: "apply" }),
+        );
+        expect(applied.id).not.toBe(first.id);
+        expect(f.starts()).toBe(3);
       }),
     );
 
@@ -196,6 +205,37 @@ export function runExecutorContract(
         expect((await f.executor.status(unknown)).state).toBe("gone");
         await f.executor.cancel(unknown);
         expect(f.runner("job-6")?.signals).toEqual([]);
+      }),
+    );
+
+    it(
+      "finds the run it started for a job, also once it stopped, and nothing for another job",
+      withFixture(async (f) => {
+        const handle = await f.executor.start(job("job-8"));
+        expect(
+          (await f.executor.find({ jobId: "job-8", phase: "plan" }))?.id,
+        ).toBe(handle.id);
+        expect(
+          await f.executor.find({ jobId: "job-unknown", phase: "plan" }),
+        ).toBeNull();
+        expect(
+          await f.executor.find({ jobId: "job-8", phase: "apply" }),
+        ).toBeNull();
+        f.runner("job-8")?.exit(0);
+        await until(
+          () => f.executor.status(handle),
+          (s) => s.state === "stopped",
+        );
+        const found = await f.executor.find({ jobId: "job-8", phase: "plan" });
+        expect(found?.id).toBe(handle.id);
+        expect((await f.executor.status(found as never)).state).toBe("stopped");
+        expect(
+          (
+            await executorError(
+              f.executor.find({ jobId: "../x", phase: "plan" }),
+            )
+          ).code,
+        ).toBe("invalid");
       }),
     );
 

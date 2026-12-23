@@ -28,7 +28,7 @@ import {
   type TransactResult,
 } from "@moriyoshi/seifert-core";
 
-const SCHEMA_VERSION = "1";
+const SCHEMA_VERSION = "2";
 
 /**
  * Tables mirror the DynamoDB items. Records are JSON in `data`; the columns beside it are the ones
@@ -74,7 +74,8 @@ CREATE TABLE IF NOT EXISTS runner_entries (
 CREATE INDEX IF NOT EXISTS runner_entries_by_job ON runner_entries (job_id, kind, seq);
 CREATE TABLE IF NOT EXISTS runner_artifacts (
   job_id TEXT NOT NULL, name TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (job_id, name));
-CREATE TABLE IF NOT EXISTS runner_reports (job_id TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS runner_reports (
+  job_id TEXT NOT NULL, phase TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (job_id, phase));
 `;
 
 export interface SqliteStoreOptions {
@@ -493,12 +494,11 @@ export class SqliteStore implements Store {
       );
     const once = (table: string, key: string, value: unknown, what: string) =>
       this.writing(() => {
-        const params: SQLInputValue[] =
-          table === "runner_artifacts" ? [jobId, key] : [jobId];
+        const params: SQLInputValue[] = [jobId, key];
         const where =
           table === "runner_artifacts"
             ? "job_id = ? AND name = ?"
-            : "job_id = ?";
+            : "job_id = ? AND phase = ?";
         const existing = this.get(
           `SELECT data FROM ${table} WHERE ${where}`,
           ...params,
@@ -519,8 +519,9 @@ export class SqliteStore implements Store {
           );
         else
           this.run(
-            "INSERT INTO runner_reports (job_id, data) VALUES (?, ?)",
+            "INSERT INTO runner_reports (job_id, phase, data) VALUES (?, ?, ?)",
             jobId,
+            key,
             json(value),
           );
       });
@@ -543,7 +544,12 @@ export class SqliteStore implements Store {
         );
       },
       report: async (report: RunnerReportRecord) =>
-        once("runner_reports", "", report, "the job's report"),
+        once(
+          "runner_reports",
+          report.phase === "apply" ? "apply" : "plan",
+          report,
+          `the job's ${report.phase} report`,
+        ),
     };
   }
 
@@ -552,9 +558,13 @@ export class SqliteStore implements Store {
       "SELECT kind, data FROM runner_entries WHERE job_id = ? ORDER BY seq",
       jobId,
     );
-    const report = parse<RunnerReportRecord>(
-      this.get("SELECT data FROM runner_reports WHERE job_id = ?", jobId),
-    );
+    const reports: RunnerRecords["reports"] = {};
+    for (const row of this.all(
+      "SELECT phase, data FROM runner_reports WHERE job_id = ?",
+      jobId,
+    ))
+      reports[row.phase === "apply" ? "apply" : "plan"] =
+        parse<RunnerReportRecord>(row) as RunnerReportRecord;
     return {
       progress: entries
         .filter((e) => e.kind === "progress")
@@ -573,7 +583,7 @@ export class SqliteStore implements Store {
       ).map(
         (row) => parse<ArtifactPointerRecord>(row) as ArtifactPointerRecord,
       ),
-      ...(report ? { report } : {}),
+      reports,
     };
   }
 

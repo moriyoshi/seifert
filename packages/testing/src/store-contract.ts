@@ -616,7 +616,7 @@ export function storeContract(
           ).rejects.toThrow(StoreUsageError);
         }));
 
-      it("records the runner's progress, warnings, artifacts and report for its job only", () =>
+      it("records the runner's progress, warnings, artifacts and one report per phase for its job only", () =>
         using(async (store) => {
           const jobId = fresh("job");
           const journal = store.runnerJournal(jobId);
@@ -640,6 +640,7 @@ export function storeContract(
           ).rejects.toThrow(StoreUsageError);
           const report = {
             at: 50,
+            phase: "plan" as const,
             status: "TIMED_OUT",
             lock: { mayBeHeld: true, id: "lock" },
             report: { issues: [] },
@@ -649,17 +650,24 @@ export function storeContract(
           await expect(
             journal.report({ ...report, status: "FAILED" }),
           ).rejects.toThrow(RunnerJournalConflictError);
+          const applied = {
+            ...report,
+            phase: "apply" as const,
+            status: "SUCCEEDED",
+          };
+          await journal.report(applied);
           const records = await store.readRunnerRecords(jobId);
           expect(records.progress.map((p) => p.step)).toEqual(["init", "plan"]);
           expect(records.warnings).toEqual([
             { kind: "source-scan", issues: [] },
           ]);
           expect(records.artifacts).toEqual([pointer]);
-          expect(records.report).toEqual(report);
+          expect(records.reports).toEqual({ plan: report, apply: applied });
           expect(await store.readRunnerRecords(fresh("other"))).toEqual({
             progress: [],
             warnings: [],
             artifacts: [],
+            reports: {},
           });
           expect(() => store.runnerJournal("../x")).toThrow(StoreUsageError);
         }));

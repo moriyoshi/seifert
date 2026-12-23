@@ -8,7 +8,7 @@
  * Every step reads, computes the next records with `job-state.ts`, and writes them with one
  * `Store.transact`. A conflicting concurrent write makes the transaction fail; the step then reads
  * again, up to `maxAttempts` times, and reports `contended` rather than waiting. Waiting (the
- * `WaitForLease` loop, retries after contention) belongs to the orchestrator (TODO(S6)).
+ * `WaitForLease` loop, retries after contention) belongs to the job workflow (`workflow.ts`).
  */
 import {
   FENCED_EVENTS,
@@ -46,6 +46,7 @@ import {
   type PlanRecord,
   type PrincipalSnapshot,
   queueKey,
+  RECORD_ID,
   type StackState,
   type Store,
   type StoreOp,
@@ -106,6 +107,21 @@ export interface SubmitRequest {
   /** For an apply: the plan to apply. */
   planId?: string;
   variables?: Record<string, JsonValue>;
+  /**
+   * The job's ID, when the caller derives it (from an idempotency key); a job of that ID that
+   * already exists is returned as `exists` and nothing is written.
+   */
+  jobId?: string;
+  /** Recorded on the job, so a replay with the same key can be told from a different request. */
+  idempotency?: { key: string; request: string };
+  /**
+   * A last check of the pinned source before anything is written (the API's
+   * `requireSourceShaClaim`): a message refuses the submission as `not-allowed`.
+   */
+  acceptSource?: (pinned: {
+    sha?: string;
+    source?: PinnedSource;
+  }) => string | undefined;
 }
 
 export type Refusal<R extends string> = {
@@ -117,7 +133,9 @@ export type Refusal<R extends string> = {
 
 export type SubmitOutcome =
   | { ok: true; job: JobRecord; replaced: string[] }
+  | { ok: false; reason: "exists"; message: string; job: JobRecord }
   | Refusal<
+      | "not-allowed"
       | "invalid"
       | "needs-attention"
       | "plan-not-current"
@@ -454,9 +472,25 @@ export class Scheduler {
       if (!resolved.ok) return resolved;
       pinned = resolved.pinned;
     }
+    if (request.jobId !== undefined && !RECORD_ID.test(request.jobId))
+      return {
+        ok: false,
+        reason: "invalid",
+        message: "jobId is not a record id",
+      };
     for (let attempt = 0; attempt < this.attempts; attempt++) {
       const now = this.clock.now();
-      const id = this.ids.next();
+      const id = request.jobId ?? this.ids.next();
+      if (request.jobId !== undefined) {
+        const existing = await this.store.getJob(request.jobId);
+        if (existing)
+          return {
+            ok: false,
+            reason: "exists",
+            message: `job ${existing.id} exists`,
+            job: existing,
+          };
+      }
       const state = await this.store.getStackState(stack.name);
       const ops: StoreOp[] = [];
       let sha = pinned ? pinnedVersion(pinned) : request.sha;
@@ -509,6 +543,12 @@ export class Scheduler {
         }
         ops.push({ op: "checkPlan", planId: plan.id, version: plan.version });
       }
+      const refused = request.acceptSource?.({
+        ...(sha === undefined ? {} : { sha }),
+        ...(source === undefined ? {} : { source }),
+      });
+      if (refused !== undefined)
+        return { ok: false, reason: "not-allowed", message: refused };
       const job: JobRecord = {
         ...newJob(id, kind),
         stack: stack.name,
@@ -524,6 +564,7 @@ export class Scheduler {
         ...(source === undefined ? {} : { source }),
         planId: kind === "apply" ? (request.planId as string) : this.ids.next(),
         ...(request.variables ? { variables: request.variables } : {}),
+        ...(request.idempotency ? { idempotency: request.idempotency } : {}),
       };
       const replaced: string[] = [];
       let position = now;
@@ -845,15 +886,27 @@ export class Scheduler {
     return (await this.store.transact(ops)).ok ? ended.next : undefined;
   }
 
-  /** `executor.started`, accepted only while the job holds the lease it was given. */
-  async start(jobId: string, fencingToken: number): Promise<StepOutcome> {
+  /**
+   * `executor.started`, accepted only while the job holds the lease it was given. `patch` is what
+   * the workflow copies onto the job for the runner (`run`, an auto job's apply-phase `source`
+   * with its plan's digest, an unlock job's source, the executor key).
+   */
+  async start(
+    jobId: string,
+    fencingToken: number,
+    patch: Partial<Pick<JobRecord, "run" | "source" | "executor">> = {},
+  ): Promise<StepOutcome> {
     for (let attempt = 0; attempt < this.attempts; attempt++) {
       const job = await this.store.getJob(jobId);
       if (!job) return { ok: false, reason: "missing", message: jobId };
-      const started = this.step(job, {
-        type: "executor.started",
-        fencingToken,
-      });
+      const started = this.step(
+        job,
+        {
+          type: "executor.started",
+          fencingToken,
+        },
+        patch,
+      );
       if (!started.ok) return started;
       const ops: StoreOp[] = [started.op];
       if (takesLease(job))
@@ -1130,6 +1183,7 @@ export class Scheduler {
     jobId: string,
     event: AdvanceEvent,
     principal: PrincipalSnapshot = SYSTEM_PRINCIPAL,
+    extras: { outcome?: { reason: string; message?: string } } = {},
   ): Promise<StepOutcome> {
     for (let attempt = 0; attempt < this.attempts; attempt++) {
       const job = await this.store.getJob(jobId);
@@ -1141,7 +1195,9 @@ export class Scheduler {
           message: `job ${jobId} holds the lease; stop its executor and finish it`,
         };
       const now = this.clock.now();
-      const patch: Partial<JobRecord> = {};
+      const patch: Partial<JobRecord> = extras.outcome
+        ? { outcome: extras.outcome }
+        : {};
       if (WAITING.has(job.status)) patch.queueKey = undefined;
       if (event.type === "apply.queued") {
         patch.queuedAt = now;
@@ -1170,6 +1226,49 @@ export class Scheduler {
       );
       if ((await this.store.transact(ops)).ok)
         return { ok: true, job: stepped.next };
+    }
+    return { ok: false, reason: "contended", message: jobId };
+  }
+
+  /**
+   * Record a cancellation of a job that holds the lease (`job:cancel`, checked by the caller).
+   * Its status does not change: the workflow sees the request, stops the executor through the
+   * runner's graceful stop, and records the runner's outcome with `finish`. Idempotent.
+   */
+  async requestCancel(
+    jobId: string,
+    principal: PrincipalSnapshot,
+    reason?: string,
+  ): Promise<StepOutcome> {
+    for (let attempt = 0; attempt < this.attempts; attempt++) {
+      const job = await this.store.getJob(jobId);
+      if (!job) return { ok: false, reason: "missing", message: jobId };
+      if (TERMINAL_STATUSES.has(job.status))
+        return {
+          ok: false,
+          reason: "terminal",
+          message: `job ${jobId} is already ${job.status}`,
+        };
+      if (job.cancelRequested) return { ok: true, job };
+      const next: JobRecord = {
+        ...job,
+        version: job.version + 1,
+        updatedAt: this.clock.now(),
+        cancelRequested: {
+          at: this.clock.now(),
+          by: principal.canonicalId,
+          ...(reason ? { reason } : {}),
+        },
+      };
+      const result = await this.store.transact([
+        {
+          op: "updateJob",
+          job: next,
+          expected: { status: job.status, version: job.version },
+        },
+        this.audit(job.stack, "job.cancelRequested", { jobId, principal }),
+      ]);
+      if (result.ok) return { ok: true, job: next };
     }
     return { ok: false, reason: "contended", message: jobId };
   }

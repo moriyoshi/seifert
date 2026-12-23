@@ -8,10 +8,15 @@
  * completion) lives once, in the scheduler (`scheduler.ts`); adapters only map operations onto
  * conditional writes, and the contract suite in `packages/testing` checks every condition.
  */
-import type { Job, JobStatus } from "./job-state.js";
+import type { Job, JobPhase, JobStatus } from "./job-state.js";
 import type { Actor, PrincipalKind } from "./principal.js";
 import type { GeneratorRecord, PinnedSource } from "./sources.js";
-import { type PlansMode, SLOT_ID, STACK_NAME_RULE } from "./stack-registry.js";
+import {
+  type PlansMode,
+  SLOT_ID,
+  STACK_NAME_RULE,
+  type StackEntryView,
+} from "./stack-registry.js";
 
 export type JsonValue =
   | null
@@ -82,7 +87,51 @@ export interface JobRecord extends Job {
   replacedBy?: string;
   /** Why the job ended, for terminal statuses. */
   outcome?: { reason: string; message?: string };
-  /** TODO(S6b): artifact pointers copied from the runner's records, the `ExecutorHandle`. */
+  /**
+   * What the runner needs beyond the job itself, copied by the orchestrator when the phase starts
+   * (`Scheduler.start`): the runner's job session reads only `JOB#<jobId>` and `RUN#<jobId>`.
+   */
+  run?: JobRunInputs;
+  /**
+   * A cancellation asked for while the job held the lease: the workflow stops the executor
+   * (the runner's graceful stop) and records the runner's outcome. A job that does not hold the
+   * lease is cancelled at once instead.
+   */
+  cancelRequested?: { at: number; by: string; reason?: string };
+  /** The client's idempotency key (its digest, with the requester's ID) and the request's digest. */
+  idempotency?: { key: string; request: string };
+  /** The executor run of the current phase, once the workflow knows it. */
+  executor?: { key: string; handle?: ExecutorHandleRecord };
+}
+
+/** `ExecutorHandle` (`executor.ts`) as the store keeps it. */
+export interface ExecutorHandleRecord {
+  executor: string;
+  id: string;
+  jobId: string;
+  startedAt: number;
+  details?: Readonly<Record<string, string>>;
+}
+
+/** The stack's registry entry as the runner reads it (approval policy aside, TODO(S7)). */
+export type StackSnapshot = Omit<StackEntryView, "approval">;
+
+export interface JobRunInputs {
+  /** The stack's registry entry when the phase started. */
+  stack: StackSnapshot;
+  /**
+   * The source access token the workflow minted (`Source.mint`), encrypted by the vault under
+   * `sourceTokenContext(jobId)`; absent when the source needs none (S3).
+   */
+  sourceToken?: { ciphertext: string; expiresAt: number };
+  /** For an apply phase: the plan record's hashes and fingerprints, checked again by the runner. */
+  plan?: {
+    sha256: string;
+    jsonSha256: string;
+    fingerprint: string;
+    obligationFingerprints: Record<string, string>;
+    generator?: GeneratorRecord;
+  };
 }
 
 export interface QueueEntry {
@@ -212,6 +261,8 @@ export interface ArtifactPointerRecord {
 }
 export interface RunnerReportRecord {
   at: number;
+  /** The phase the run was for: an `auto` job runs the runner once per phase. */
+  phase: JobPhase;
   status: string;
   /** Whether Terraform may still hold the state lock, and its ID when known. */
   lock?: { mayBeHeld: boolean; id?: string };
@@ -221,7 +272,8 @@ export interface RunnerRecords {
   progress: RunnerProgressRecord[];
   warnings: JsonValue[];
   artifacts: ArtifactPointerRecord[];
-  report?: RunnerReportRecord;
+  /** One report per phase. */
+  reports: Partial<Record<JobPhase, RunnerReportRecord>>;
 }
 
 /**
@@ -235,7 +287,7 @@ export interface RunnerJournal {
   warning(warning: JsonValue): Promise<void>;
   /** Idempotent per name; a different pointer under a name already written is refused. */
   artifact(pointer: ArtifactPointerRecord): Promise<void>;
-  /** Written once; a second, different report is refused. */
+  /** Written once per phase; a second, different report for a phase is refused. */
   report(report: RunnerReportRecord): Promise<void>;
 }
 

@@ -26,3 +26,4 @@ export * from "./terraform-address.js";
 export * from "./terraform-version.js";
 export * from "./token-signer.js";
 export * from "./vault.js";
+export * from "./workflow.js";

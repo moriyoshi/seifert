@@ -46,7 +46,7 @@ import { DynamoStoreError, DynamoTransactionCanceledError } from "./errors.js";
  * | Item | PK | SK |
  * |---|---|---|
  * | Job | `JOB#<id>` | `JOB` |
- * | Runner records | `RUN#<jobId>` | `P#<at>#<seq>`, `W#<at>#<seq>`, `A#<name>`, `REPORT` |
+ * | Runner records | `RUN#<jobId>` | `P#<at>#<seq>`, `W#<at>#<seq>`, `A#<name>`, `REPORT#<phase>` |
  * | Queue entry | `STACK#<name>` | `Q#<position>#<jobId>` |
  * | Lease | `STACK#<name>` | `LEASE` |
  * | Stack state | `STACK#<name>` | `STATE` |
@@ -560,7 +560,11 @@ export class DynamoStore implements Store {
         await putOnce(`A#${pointer.name}`, pointer, `artifact ${pointer.name}`);
       },
       report: (report: RunnerReportRecord) =>
-        putOnce("REPORT", report, "the job's report"),
+        putOnce(
+          `REPORT#${report.phase === "apply" ? "apply" : "plan"}`,
+          report,
+          `the job's ${report.phase} report`,
+        ),
     };
   }
 
@@ -571,6 +575,7 @@ export class DynamoStore implements Store {
       progress: [],
       warnings: [],
       artifacts: [],
+      reports: {},
     };
     for (const item of items) {
       const sk = str(item, "SK") as string;
@@ -578,7 +583,10 @@ export class DynamoStore implements Store {
       else if (sk.startsWith("W#")) records.warnings.push(this.parseData(item));
       else if (sk.startsWith("A#"))
         records.artifacts.push(this.parseData(item));
-      else if (sk === "REPORT") records.report = this.parseData(item);
+      else if (sk === "REPORT#plan")
+        records.reports.plan = this.parseData(item);
+      else if (sk === "REPORT#apply")
+        records.reports.apply = this.parseData(item);
     }
     return records;
   }

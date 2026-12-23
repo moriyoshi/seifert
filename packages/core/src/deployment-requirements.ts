@@ -31,12 +31,16 @@ const row = (
  * optional `notifier`, `reviewer` or `signer`) grants nothing. A keyed slot (`executors`,
  * `sources`) grants the row on every selection of that kind.
  *
- * - `api` and `dashboard` read and write the store (jobs, plans, approvals), start and signal job
- *   workflows (start, approval-gate resume, stop), read artifacts, encrypt into the vault (approver
+ * - `api` and `dashboard` read and write the store (jobs, plans, approvals), start, signal
+ *   (approval-gate resume) and stop job workflows, read artifacts, encrypt into the vault (approver
  *   credentials) and publish events. Only `api` resolves source references, at submit time.
- * - `steps` (the step handlers) owns status transitions in the store, reads artifacts,
- *   mints source access for the runner and stores it in the vault, publishes events and invokes the
- *   managed reviewer.
+ * - `steps` (the step handlers) owns status transitions in the store, finds, watches and stops
+ *   the executor's runs (`control`), reads artifacts, mints source access for the runner and
+ *   stores it in the vault, publishes events and invokes the managed reviewer.
+ * - The workflow engine itself is not a function role. On AWS the state machine's execution role
+ *   starts runners (`ecs:runTask.sync`) and invokes `steps`; the `step-functions` module builds it
+ *   from the executors' `run` policies (TODO(S6c)). The in-process engine runs inside the
+ *   standalone process, which needs no IAM grants.
  * - `runner` writes only its own job's progress (`job-write`, scoped by session tag), reads and
  *   writes only its own plan's and job's artifacts (`job-read`, `job-write`, scoped by the
  *   `seifert:plan` and `seifert:job` session tags), fetches the pinned source, decrypts only its
@@ -56,13 +60,14 @@ export const PORT_REQUIREMENTS: readonly PortRequirement[] = [
 
   row("orchestrator", "api", "start"),
   row("orchestrator", "api", "signal"),
+  row("orchestrator", "api", "stop"),
   row("orchestrator", "dashboard", "start"),
   row("orchestrator", "dashboard", "signal"),
+  row("orchestrator", "dashboard", "stop"),
 
-  // The step handlers' start, status and cancel (`Executor`). TODO(S6b): the Step Functions state
-  // machine's own role starts and stops ECS tasks through `ecs:runTask.sync`, which requirement rows
-  // cannot express yet; `executor-ecs`'s `runTaskRequest` gives it the same request.
-  row("executor", "steps", "run"),
+  // Finalize and Watch: `Executor.find`, `status` and `cancel`. Starting a runner is the workflow
+  // engine's (`run`, not a row: see above).
+  row("executor", "steps", "control"),
 
   row("source", "api", "resolve"),
   row("source", "steps", "mint"),

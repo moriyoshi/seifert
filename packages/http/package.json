@@ -18,6 +18,8 @@
     "node": "^22.18.0 || >=23.6.0"
   },
   "dependencies": {
-    "@moriyoshi/seifert-core": "workspace:*"
+    "@moriyoshi/seifert-core": "workspace:*",
+    "hono": "4.13.24",
+    "zod": "4.6.7"
   }
 }

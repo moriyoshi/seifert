@@ -24,7 +24,11 @@ output "subnet_ids" {
 }
 output "task_role_arn" {
   value       = aws_iam_role.task.arn
-  description = "errtraq-type=string; errtraq-keys=; The task role (the runner's own identity)"
+  description = "errtraq-type=string; errtraq-keys=; The task role (the runner's base identity: it may only assume the job role)"
+}
+output "job_role_arn" {
+  value       = aws_iam_role.job.arn
+  description = "errtraq-type=string; errtraq-keys=; The job role, which holds the runner's tag-scoped policies (SEIFERT_JOB_ROLE_ARN)"
 }
 output "execution_role_arn" {
   value       = aws_iam_role.execution.arn
@@ -46,5 +50,5 @@ output "run_task_settings" {
 }
 output "policies" {
   value       = local.policies
-  description = "errtraq-type=map(map(json-document)); errtraq-keys=run.primary; JSON-encoded capability policies keyed by capability and resource purpose"
+  description = "errtraq-type=map(map(json-document)); errtraq-keys=run.primary,control.primary; JSON-encoded capability policies keyed by capability and resource purpose"
 }

@@ -28,8 +28,8 @@ variables {
 run "task_definition" {
   command = apply
   variables {
-    task_role_policies = ["{\"Version\":\"2012-10-17\",\"Statement\":[]}"]
-    environment        = { SEIFERT_LOG_LEVEL = "info" }
+    job_role_policies = ["{\"Version\":\"2012-10-17\",\"Statement\":[]}"]
+    environment       = { SEIFERT_LOG_LEVEL = "info" }
   }
   assert {
     condition     = aws_ecs_task_definition.this.family == "example-runner" && aws_ecs_task_definition.this.requires_compatibilities == toset(["FARGATE"]) && aws_ecs_task_definition.this.network_mode == "awsvpc" && aws_ecs_task_definition.this.cpu == "1024" && aws_ecs_task_definition.this.memory == "2048" && one(aws_ecs_task_definition.this.ephemeral_storage).size_in_gib == 21
@@ -40,12 +40,27 @@ run "task_definition" {
     error_message = "Read-only root, a writable /tmp volume, an init process, no capabilities and the longest stop timeout."
   }
   assert {
-    condition     = jsondecode(aws_ecs_task_definition.this.container_definitions)[0].environment == [{ name = "SEIFERT_LOG_LEVEL", value = "info" }] && jsondecode(aws_ecs_task_definition.this.container_definitions)[0].logConfiguration.options["awslogs-group"] == "/seifert/example/runner"
+    condition     = jsondecode(aws_ecs_task_definition.this.container_definitions)[0].environment == [{ name = "SEIFERT_JOB_ROLE_ARN", value = aws_iam_role.job.arn }, { name = "SEIFERT_LOG_LEVEL", value = "info" }] && jsondecode(aws_ecs_task_definition.this.container_definitions)[0].logConfiguration.options["awslogs-group"] == "/seifert/example/runner"
     error_message = "Static settings and logs to the module's log group."
   }
   assert {
-    condition     = aws_ecs_task_definition.this.task_role_arn == aws_iam_role.task.arn && aws_ecs_task_definition.this.execution_role_arn == aws_iam_role.execution.arn && length(aws_iam_role_policy.task) == 1 && aws_cloudwatch_log_group.this.skip_destroy
-    error_message = "Task and execution roles are distinct; the task role holds the derived policies; production keeps logs."
+    condition     = aws_ecs_task_definition.this.task_role_arn == aws_iam_role.task.arn && aws_ecs_task_definition.this.execution_role_arn == aws_iam_role.execution.arn && length(aws_iam_role_policy.job) == 1 && aws_cloudwatch_log_group.this.skip_destroy
+    error_message = "Task and execution roles are distinct; the job role holds the derived policies; production keeps logs."
+  }
+  assert {
+    condition     = jsondecode(aws_iam_role_policy.task.policy).Statement == [{ Sid = "AssumeJobRole", Effect = "Allow", Action = ["sts:AssumeRole", "sts:TagSession"], Resource = aws_iam_role.job.arn }]
+    error_message = "The task role may only assume the job role."
+  }
+  assert {
+    condition = jsonencode(jsondecode(aws_iam_role.job.assume_role_policy).Statement) == jsonencode([{
+      Sid = "RunnerTaskWithJobTags", Effect = "Allow", Principal = { AWS = aws_iam_role.task.arn }, Action = ["sts:AssumeRole", "sts:TagSession"],
+      Condition = {
+        "ForAllValues:StringEquals" = { "aws:TagKeys" = ["seifert:job", "seifert:stack", "seifert:plan"] }
+        Null                        = { "sts:TransitiveTagKeys" = "true" }
+        StringLike                  = { "aws:RequestTag/seifert:job" = "?*", "aws:RequestTag/seifert:plan" = "?*", "aws:RequestTag/seifert:stack" = "?*" }
+      }
+    }]) && aws_iam_role.job.max_session_duration == 3600
+    error_message = "The job role trusts only the task role, with exactly the three session tags, none transitive."
   }
   assert {
     condition     = [for s in jsondecode(aws_iam_role_policy.execution.policy).Statement : s.Sid] == ["WriteLogs", "EcrToken", "PullImage"] && one([for s in jsondecode(aws_iam_role_policy.execution.policy).Statement : s.Resource if s.Sid == "PullImage"]) == "arn:aws:ecr:ap-northeast-1:111111111111:repository/seifert-runner"
@@ -69,7 +84,7 @@ run "task_definition" {
     error_message = "run: this family in this cluster only, and the two roles passed to ECS only."
   }
   assert {
-    condition     = jsondecode(output.run_task_settings) == { cluster = aws_ecs_cluster.this.arn, taskDefinition = "example-runner", containerName = "runner", subnets = ["subnet-0123456789abcdef0"], securityGroups = [aws_security_group.this.id] } && toset(keys(output.policies)) == toset(["run"])
+    condition     = jsondecode(output.run_task_settings) == { cluster = aws_ecs_cluster.this.arn, taskDefinition = "example-runner", containerName = "runner", subnets = ["subnet-0123456789abcdef0"], securityGroups = [aws_security_group.this.id] } && toset(keys(output.policies)) == toset(["run", "control"])
     error_message = "The adapter's settings and the output shapes match the descriptor."
   }
 }
@@ -91,10 +106,10 @@ run "reject_unpinned_image" {
   }
   expect_failures = [var.image]
 }
-run "reject_job_id_in_static_environment" {
+run "reject_job_values_in_static_environment" {
   command = plan
   variables {
-    environment = { SEIFERT_JOB_ID = "fixed" }
+    environment = { SEIFERT_STACK = "fixed" }
   }
   expect_failures = [var.environment]
 }

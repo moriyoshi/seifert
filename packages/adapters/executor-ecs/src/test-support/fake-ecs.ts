@@ -1,7 +1,7 @@
 import { FakeRunner } from "@moriyoshi/seifert-testing";
 
 /**
- * An offline fake of the ECS JSON 1.1 API (`RunTask`, `DescribeTasks`, `StopTask`) behind a
+ * An offline fake of the ECS JSON 1.1 API (`RunTask`, `DescribeTasks`, `StopTask`, `ListTasks` by `startedBy` and `desiredStatus`) behind a
  * `fetch` function, following the documented shapes. Each task runs a {@link FakeRunner} with the
  * environment of the runner container's override. A task is `PROVISIONING` when created and
  * `RUNNING` once described; `StopTask` sets `desiredStatus` to `STOPPED`, sends the runner SIGTERM
@@ -124,6 +124,17 @@ export function fakeEcs(options: { cluster: string; stopTimeoutMs?: number }) {
         found.push(view(task));
       }
       return reply({ tasks: found, failures });
+    }
+    if (action === "ListTasks") {
+      const arns = [...tasks.values()]
+        .filter(
+          (task) =>
+            String(task.request.startedBy) === body.startedBy &&
+            (body.desiredStatus === "STOPPED") ===
+              (task.desiredStatus === "STOPPED"),
+        )
+        .map((task) => task.taskArn);
+      return reply({ taskArns: arns });
     }
     if (action === "StopTask") {
       const task = tasks.get(String(body.task));

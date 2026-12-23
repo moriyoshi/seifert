@@ -1,6 +1,7 @@
 # The runner on ECS Fargate for the `executor-ecs` adapter (ARCHITECTURE.md, "Runner" and
 # "Timeouts"). One cluster and one task definition; each job is one task started by RunTask with
-# the job ID as `SEIFERT_JOB_ID` (the adapter's `runTaskRequest`, shared with the state machine).
+# the job ID, stack and plan as `SEIFERT_JOB_ID`, `SEIFERT_STACK`, `SEIFERT_PLAN_ID` (the adapter's
+# `runTaskRequest`, shared with the state machine).
 #
 # - The container's root filesystem is read-only; `/tmp` is a writable volume on the task's
 #   ephemeral storage (the runner's `workRoot`). An init process reaps orphans and forwards signals.
@@ -9,8 +10,12 @@
 #   and only after 120 s does ECS send SIGKILL.
 # - No public IP and no ingress; the security group allows HTTPS egress only (AWS endpoints and the
 #   source hosts; TODO(S6c): the per-job egress allow-list in front of it).
-# - The execution role can only pull the image and write this log group; the task role holds the
-#   runner's derived policies. TODO(S6b): the tagged, job-scoped session those policies expect.
+# - The execution role can only pull the image and write this log group. The task role is the
+#   runner's base identity and may do one thing: assume the job role with the session tags
+#   `seifert:job`, `seifert:stack`, `seifert:plan` (ARCHITECTURE.md, "Runner writes", decided
+#   2026-12-24). The job role holds the runner's derived policies, which are scoped by those tags;
+#   its trust policy accepts only the task role, requires exactly those three tag keys with
+#   non-empty values and refuses transitive tags.
 data "aws_caller_identity" "current" {}
 data "aws_partition" "current" {}
 data "aws_region" "current" {}
@@ -64,10 +69,34 @@ resource "aws_iam_role" "task" {
   tags               = var.tags
 }
 resource "aws_iam_role_policy" "task" {
-  count  = length(var.task_role_policies)
-  role   = aws_iam_role.task.id
+  role = aws_iam_role.task.id
+  name = "assume-job-role"
+  policy = jsonencode({ Version = "2012-10-17", Statement = [{
+    Sid = "AssumeJobRole", Effect = "Allow", Action = ["sts:AssumeRole", "sts:TagSession"], Resource = aws_iam_role.job.arn
+  }] })
+}
+locals {
+  session_tags = ["seifert:job", "seifert:stack", "seifert:plan"]
+}
+resource "aws_iam_role" "job" {
+  name_prefix          = "${substr(var.name, 0, 24)}-runner-job-"
+  max_session_duration = 3600
+  assume_role_policy = jsonencode({ Version = "2012-10-17", Statement = [{
+    Sid    = "RunnerTaskWithJobTags", Effect = "Allow", Principal = { AWS = aws_iam_role.task.arn },
+    Action = ["sts:AssumeRole", "sts:TagSession"],
+    Condition = {
+      StringLike                  = { for key in local.session_tags : "aws:RequestTag/${key}" => "?*" }
+      "ForAllValues:StringEquals" = { "aws:TagKeys" = local.session_tags }
+      Null                        = { "sts:TransitiveTagKeys" = "true" }
+    }
+  }] })
+  tags = var.tags
+}
+resource "aws_iam_role_policy" "job" {
+  count  = length(var.job_role_policies)
+  role   = aws_iam_role.job.id
   name   = "derived-${count.index}"
-  policy = var.task_role_policies[count.index]
+  policy = var.job_role_policies[count.index]
 }
 resource "aws_security_group" "this" {
   name_prefix = "${substr(var.name, 0, 24)}-runner-"
@@ -112,7 +141,7 @@ resource "aws_ecs_task_definition" "this" {
       capabilities       = { drop = ["ALL"] }
     }
     mountPoints = [{ sourceVolume = "tmp", containerPath = "/tmp", readOnly = false }]
-    environment = [for key in sort(keys(var.environment)) : { name = key, value = var.environment[key] }]
+    environment = [for key, value in merge(var.environment, { SEIFERT_JOB_ROLE_ARN = aws_iam_role.job.arn }) : { name = key, value = value }]
     logConfiguration = {
       logDriver = "awslogs"
       options = {
@@ -147,6 +176,21 @@ locals {
           Sid       = "PassRunnerRoles", Effect = "Allow", Action = ["iam:PassRole"],
           Resource  = [aws_iam_role.task.arn, aws_iam_role.execution.arn],
           Condition = { StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" } }
+        },
+      ] })
+    }
+    # The `steps` role (Finalize and Watch): find a job's task, watch it and stop it. Starting tasks
+    # is the workflow engine's (`run`, held by the state machine's role).
+    control = {
+      primary = jsonencode({ Version = "2012-10-17", Statement = [
+        {
+          Sid       = "FindRunnerTasks", Effect = "Allow", Action = ["ecs:ListTasks"], Resource = "*",
+          Condition = { ArnEquals = { "ecs:cluster" = aws_ecs_cluster.this.arn } }
+        },
+        {
+          Sid       = "WatchAndStopRunnerTasks", Effect = "Allow", Action = ["ecs:DescribeTasks", "ecs:StopTask"],
+          Resource  = "${local.task_prefix}/*",
+          Condition = { ArnEquals = { "ecs:cluster" = aws_ecs_cluster.this.arn } }
         },
       ] })
     }

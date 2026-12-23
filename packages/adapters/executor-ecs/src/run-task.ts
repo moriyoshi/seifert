@@ -1,4 +1,9 @@
-import { RUNNER_JOB_ID_ENV } from "@moriyoshi/seifert-core";
+import {
+  executorRunId,
+  type JobPhase,
+  NO_PLAN_ID,
+  runnerEnvironment,
+} from "@moriyoshi/seifert-core";
 
 /**
  * Where and how runner tasks run: the `ecs-runner` module's outputs (cluster, task definition,
@@ -21,6 +26,9 @@ export interface EcsRunTaskJob {
   jobId: string;
   stack: string;
   planId?: string;
+  phase: JobPhase | (string & {});
+  /** The idempotency token; `executorRunId` (`<jobId>.<phase>`) by default. */
+  runId?: string;
 }
 
 /** `RunTask` as the ECS JSON API spells it (camelCase). */
@@ -58,11 +66,15 @@ export const RUNNER_STARTED_BY = "seifert-runner";
  * runner identically:
  *
  * - Fargate in the private subnets with no public IP, one task;
- * - the job ID as `SEIFERT_JOB_ID` in the runner container's environment and nothing else (the
- *   runner loads its job from the store; overrides are visible to `ecs:DescribeTasks`);
- * - `clientToken` = the job ID, so a retried start (12 hours, ECS's idempotency window) returns the
- *   same task instead of a second one;
- * - task tags `seifert:job`, `seifert:stack` and (when the job has a plan) `seifert:plan`, so
+ * - the job ID, stack and plan as `SEIFERT_JOB_ID`, `SEIFERT_STACK` and `SEIFERT_PLAN_ID` in the
+ *   runner container's environment and nothing else (`runnerEnvironment`; the runner tags its job
+ *   role session with them and loads its job from the store; overrides are visible to
+ *   `ecs:DescribeTasks`);
+ * - `clientToken` = `<jobId>.<phase>` (`executorRunId`), so a retried start (12 hours, ECS's
+ *   idempotency window) returns the same task instead of a second one, and an `auto` job's apply
+ *   phase gets a task of its own;
+ * - task tags `seifert:job`, `seifert:stack`, `seifert:plan` (`-` for a job without a plan) and
+ *   `seifert:phase`, so
  *   `status` can check a task belongs to the job it is asked about, and operators can find it.
  *   They are task resource tags, not IAM session tags (see ARCHITECTURE.md, "Runner writes").
  *
@@ -80,7 +92,9 @@ export function runTaskRequest(
     platformVersion: settings.platformVersion ?? "LATEST",
     count: 1,
     startedBy: RUNNER_STARTED_BY,
-    clientToken: job.jobId,
+    clientToken:
+      job.runId ??
+      executorRunId({ jobId: job.jobId, phase: job.phase as JobPhase }),
     enableExecuteCommand: false,
     networkConfiguration: {
       awsvpcConfiguration: {
@@ -93,16 +107,15 @@ export function runTaskRequest(
       containerOverrides: [
         {
           name: settings.containerName,
-          environment: [{ name: RUNNER_JOB_ID_ENV, value: job.jobId }],
+          environment: runnerEnvironment(job),
         },
       ],
     },
     tags: [
       { key: "seifert:job", value: job.jobId },
       { key: "seifert:stack", value: job.stack },
-      ...(job.planId === undefined
-        ? []
-        : [{ key: "seifert:plan", value: job.planId }]),
+      { key: "seifert:plan", value: job.planId ?? NO_PLAN_ID },
+      { key: "seifert:phase", value: job.phase },
     ],
   };
 }
