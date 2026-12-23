@@ -116,6 +116,26 @@ describe("stack registry", () => {
     ]);
   });
 
+  it("takes an optional backstop margin of at least a minute", () => {
+    const result = parseStackRegistry(
+      { net: entry({ backstopMargin: "20m" }) },
+      options,
+    );
+    expect(result.ok && result.registry.get("net")?.backstopMarginMs).toBe(
+      20 * 60_000,
+    );
+    const plain = parseStackRegistry({ net: entry() }, options);
+    expect(plain.ok && plain.registry.get("net")).not.toHaveProperty(
+      "backstopMarginMs",
+    );
+    expect(paths({ net: entry({ backstopMargin: "30s" }) })).toEqual([
+      "stacks.net.backstopMargin",
+    ]);
+    expect(paths({ net: entry({ backstopMargin: "soon" }) })).toEqual([
+      "stacks.net.backstopMargin",
+    ]);
+  });
+
   it("refuses bad variable declarations", () => {
     expect(
       paths({

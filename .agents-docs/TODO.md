@@ -67,3 +67,6 @@
 - Later: recover locals in the source scan, so `config-graph` need not treat each module's locals as one opaque node.
 - Later: follow provider configurations in `config-graph` (plan JSON `configuration.provider_config` and each
   resource's `provider_config_key`); today the exclusion verification round catches a dependency missed that way.
+- S6: expose the S3 module's per-prefix `noncurrent_version_retention_days` and the deployment-wide default
+  backstop margin (`SchedulerOptions.backstopMarginMs`) in the deployment config; run the `s3` module's
+  `terraform test` (it needs the AWS provider, not cached here).

@@ -124,6 +124,11 @@ export const stackEntrySchema = z.strictObject({
   executor: z.string().min(1),
   maxTimeout: duration,
   queueTimeout: duration.default("1h"),
+  /**
+   * Added to a phase's hard deadline for the lease's `expiresAt`: the time the backstop needs to
+   * stop the executor. At least 1m; the scheduler's default (10m) when absent.
+   */
+  backstopMargin: duration.optional(),
   target: z.strictObject({
     accountId: z.string().regex(ACCOUNT_ID),
     region: z.string().regex(REGION),
@@ -156,6 +161,7 @@ export interface StackEntryView extends StackEntry {
   name: string;
   maxTimeoutMs: number;
   queueTimeoutMs: number;
+  backstopMarginMs?: number;
 }
 export type StackRegistry = ReadonlyMap<string, StackEntryView>;
 
@@ -253,6 +259,16 @@ export function parseStackRegistry(
       });
     const maxTimeoutMs = parseDuration(entry.maxTimeout) as number;
     const queueTimeoutMs = parseDuration(entry.queueTimeout) as number;
+    const backstopMarginMs =
+      entry.backstopMargin === undefined
+        ? undefined
+        : (parseDuration(entry.backstopMargin) as number);
+    if (backstopMarginMs !== undefined && backstopMarginMs < 60_000)
+      issues.push({
+        path: `${at}.backstopMargin`,
+        message:
+          "must be at least 1m, the time the backstop needs to stop the executor",
+      });
     if (options.executors) {
       const executor = Object.hasOwn(options.executors, entry.executor)
         ? options.executors[entry.executor]
@@ -269,7 +285,13 @@ export function parseStackRegistry(
         });
     }
     if (issues.length === before)
-      registry.set(name, { ...entry, name, maxTimeoutMs, queueTimeoutMs });
+      registry.set(name, {
+        ...entry,
+        name,
+        maxTimeoutMs,
+        queueTimeoutMs,
+        ...(backstopMarginMs === undefined ? {} : { backstopMarginMs }),
+      });
   }
   return issues.length ? { ok: false, issues } : { ok: true, registry };
 }

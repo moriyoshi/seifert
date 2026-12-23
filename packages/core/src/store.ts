@@ -58,6 +58,8 @@ export interface JobRecord extends Job {
   timeoutMs: number;
   /** The stack's `queueTimeout` in milliseconds. */
   queueTimeoutMs: number;
+  /** The stack's `backstopMargin` in milliseconds, when it sets one; else the scheduler's default. */
+  backstopMarginMs?: number;
   /** The queue entry's key while the job waits for the lease. */
   queueKey?: string;
   /** When the current phase was queued; `queueTimeoutMs` runs from here. */

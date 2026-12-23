@@ -411,3 +411,18 @@ Found wrong or underspecified in ARCHITECTURE.md:
   force-unlock job gets past the block were open.
 - Decision records are "append-only" yet "gain a link to the new plan" on carry-over (S7): links must be new records.
 - The milestone row asks for "applies never overlap"; serialized plans take the same lease and are covered too.
+
+## 2026-12-23 — S4 follow-up: decisions confirmed
+
+The user confirmed: an apply needs its plan job `ARMED` until S7; taking over an expired lease marks the stack
+`NEEDS_ATTENTION`, and plans keep running while it is set. Changes:
+
+- While the stack needs attention, a plan may go past the apply-phase jobs ahead of it (never another plan or the
+  `unlock` job), so a blocked apply no longer holds up plans; the acquisition carries a `checkState` on the state it
+  read, so a plan cannot slip past an apply whose attention has just cleared. At most 100 queue entries are looked at.
+- The backstop margin is configurable per stack (`backstopMargin`, at least `1m`), recorded on the job at submission;
+  the scheduler's default (10 minutes) remains the fallback and moves to the deployment config in S6.
+- The S3 module's noncurrent version expiry is per prefix, `{ plans = 1, jobs = 30 }` days by default: plan files
+  hold sensitive values. Not checked with `terraform test` here: the AWS provider is not cached and was not
+  downloaded.
+- Verified: the gate, and the Store contract against the local DynamoDB emulator (`winterbaume-server`): 27 of 27.

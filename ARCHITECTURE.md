@@ -131,7 +131,7 @@ deployments/       example deployment configs
 | `Orchestrator` | Start a job workflow, resume a waiting gate, stop a job. | `orchestrator-sfn`, `orchestrator-inprocess` (standalone) |
 | `Executor` | `start(job)`, `status(handle)`, `cancel(handle)`, and a manifest stating `maxTimeout`, disk and network capabilities. | `executor-lambda`, `executor-ecs`, `executor-codebuild`, `executor-local-docker` |
 | `Source` | `resolve(ref) -> pinned version` at submit time; `fetch(pinned) -> tarball` in the runner. | `source-github-app`, `source-s3` |
-| `Blob` | Plan files, plan JSON, results, redacted logs. | `blob-s3`, `blob-fs` |
+| `Blob` | Plan files, plan JSON, results, redacted logs. The S3 bucket is versioned; old versions expire per prefix, configurable, by default after 1 day for `plans/` (plan files hold sensitive values) and 30 days for `jobs/`. | `blob-s3`, `blob-fs` |
 | `Vault` | Encrypt and decrypt short-lived secrets (approver credentials, GitHub installation tokens) bound to an encryption context; MAC plan digests with the deployment's fingerprint key (a KMS `HMAC_256` key, `GenerateMac`), which never leaves the vault. | `vault-kms`, `vault-local` |
 | `Notifier` | Deliver approval and job events. At least once. | `notifier-eventbridge`, `notifier-github-pr`, `notifier-slack` |
 | `Reviewer` | Managed AI reviewer: given a redacted review bundle, return a schema-checked verdict. | `reviewer-lambda`, `reviewer-http` |
@@ -333,7 +333,9 @@ Facts of the layout (S4, `packages/adapters/store-dynamodb`, `core/store.ts`):
 
 - **Serialization.** Only the head of a stack's queue may take the lease, by conditional write
   (`attribute_not_exists OR expiresAt < now`). `expiresAt` is set to the job's hard deadline plus the backstop margin at
-  acquisition, so no heartbeat is needed: the deadline is known in advance. The lease item is never deleted:
+  acquisition, so no heartbeat is needed: the deadline is known in advance. The margin is the stack's
+  `backstopMargin` (at least `1m`), else the deployment's default of 10 minutes; the job records the margin it was
+  submitted with. The lease item is never deleted:
   release removes the holder and keeps the token, and the write also requires the token it read
   (`fencingToken = :seen`), so tokens grow by one per grant. The acquisition is one transaction with the job's
   `lease.acquired` transition and the queue entry's removal. The head check is a consistent query before the
@@ -363,6 +365,9 @@ Facts of the layout (S4, `packages/adapters/store-dynamodb`, `core/store.ts`):
 - **Lost locks.** If a runner may have died while holding the Terraform state lock (hard timeout), the stack becomes
   `NEEDS_ATTENTION`. New applies are blocked until someone with `stack:unlock` clears it; clearing runs a force-unlock job
   with the lock ID the runner recorded. Applies are refused at submission and wait at acquisition; plans still run.
+  So that a blocked apply does not hold up the plans behind it, a plan may then go past the apply-phase jobs ahead of
+  it in the queue, but never past another plan or the `unlock` job; the acquisition is conditioned on the stack state
+  it read, so once the attention clears the queue is strict FIFO again.
   The force-unlock job is the job kind `unlock` (apply phase); it is queued at position 0, is the only apply-phase
   job that may take the lease while the stack needs attention, and clears it when it succeeds.
 - **Runner writes.** The runner writes progress, warnings, artifact pointers and its report (outcome and lock state)

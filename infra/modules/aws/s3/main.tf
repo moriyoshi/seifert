@@ -36,7 +36,8 @@ resource "aws_s3_bucket_policy" "tls" {
 # Seifert's prefixes (ARCHITECTURE.md, "Ports": Blob): `plans/<planId>/` holds `plan.bin` and the plan
 # JSON a plan job wrote and its apply reads; `jobs/<jobId>/` holds redacted logs and results.
 # Versioning keeps an overwritten or deleted plan file recoverable (the apply also checks the hash
-# against the plan record); noncurrent versions expire after a retention.
+# against the plan record); noncurrent versions expire after a per-prefix retention, short for
+# `plans/` by default because plan files hold sensitive values.
 # TODO(S6): runner policies scoped by the `seifert:job` and `seifert:plan` session tags; the
 # audit export bucket with Object Lock.
 resource "aws_s3_bucket_versioning" "this" {
@@ -52,11 +53,14 @@ resource "aws_s3_bucket_lifecycle_configuration" "this" {
     filter {}
     abort_incomplete_multipart_upload { days_after_initiation = 7 }
   }
-  rule {
-    id     = "expire-noncurrent-versions"
-    status = "Enabled"
-    filter {}
-    noncurrent_version_expiration { noncurrent_days = var.noncurrent_version_retention_days }
+  dynamic "rule" {
+    for_each = var.noncurrent_version_retention_days
+    content {
+      id     = "expire-noncurrent-${rule.key}"
+      status = "Enabled"
+      filter { prefix = "${rule.key}/" }
+      noncurrent_version_expiration { noncurrent_days = rule.value }
+    }
   }
 }
 locals {

@@ -17,12 +17,16 @@ variable "tags" {
   }
 }
 variable "noncurrent_version_retention_days" {
-  type        = number
-  description = "Days an overwritten or deleted object's previous version is kept."
-  default     = 30
+  type = object({
+    plans = optional(number, 1)
+    jobs  = optional(number, 30)
+  })
+  description = "Days an overwritten or deleted object's previous version is kept, per prefix. Plan files hold sensitive values, so their old versions go quickly by default."
+  default     = {}
+  nullable    = false
   validation {
-    condition     = var.noncurrent_version_retention_days >= 1 && floor(var.noncurrent_version_retention_days) == var.noncurrent_version_retention_days
-    error_message = "noncurrent_version_retention_days must be a positive integer."
+    condition     = alltrue([for days in values(var.noncurrent_version_retention_days) : days >= 1 && floor(days) == days])
+    error_message = "Every noncurrent_version_retention_days entry must be a positive integer."
   }
 }
 

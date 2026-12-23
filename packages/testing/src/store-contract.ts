@@ -1321,6 +1321,90 @@ export function storeContract(
       );
 
       it(
+        "lets plans go past applies blocked by attention, never past another plan or an unlock job",
+        { timeout },
+        () =>
+          using(async (store) => {
+            const { clock, scheduler } = setup(store);
+            const stack = testStack(fresh("pass"));
+            const p = await submitted(scheduler, plan(stack));
+            await runPlan(scheduler, p);
+            clock.advance(1);
+            const apply = await submitted(scheduler, {
+              stack,
+              kind: "apply",
+              requester: ALICE,
+              timeoutMs: 60_000,
+              planId: p.planId,
+            });
+            await scheduler.markNeedsAttention(stack.name, {
+              jobId: p.id,
+              lockId: "lock-1",
+            });
+            clock.advance(1);
+            const first = await submitted(scheduler, plan(stack, "sha-2"));
+            clock.advance(1);
+            const second = await submitted(scheduler, plan(stack, "sha-3"));
+            expect(await scheduler.acquire(apply.id)).toMatchObject({
+              outcome: "waiting",
+              reason: "needs-attention",
+            });
+            // Another plan ahead is never gone past.
+            expect(await scheduler.acquire(second.id)).toMatchObject({
+              outcome: "waiting",
+              reason: "not-head",
+            });
+            await runPlan(scheduler, first, false);
+            await runPlan(scheduler, second, false);
+            expect(
+              (await store.listQueue(stack.name)).map((e) => e.jobId),
+            ).toEqual([apply.id]);
+            // An unlock job goes to the front and is never gone past.
+            const unlock = (await scheduler.requestUnlock(
+              stack,
+              ALICE,
+              60_000,
+            )) as { ok: true; job: JobRecord };
+            clock.advance(1);
+            const third = await submitted(scheduler, plan(stack, "sha-4"));
+            expect(await scheduler.acquire(third.id)).toMatchObject({
+              outcome: "waiting",
+              reason: "not-head",
+            });
+            expect(await runApply(scheduler, unlock.job)).toMatchObject({
+              ok: true,
+              job: { status: "SUCCEEDED" },
+            });
+            // With the attention cleared, strict FIFO again: the plan waits behind the apply.
+            expect(await scheduler.acquire(third.id)).toMatchObject({
+              outcome: "waiting",
+              reason: "not-head",
+            });
+          }),
+      );
+
+      it("uses a stack's backstop margin for the lease", { timeout }, () =>
+        using(async (store) => {
+          const { clock, scheduler } = setup(store);
+          const stack = testStack(fresh("margin"), "serialize", {
+            backstopMarginMs: 120_000,
+          });
+          const job = await submitted(scheduler, plan(stack));
+          const acquired = await scheduler.acquire(job.id);
+          expect(acquired.outcome).toBe("acquired");
+          expect((await store.getLease(stack.name))?.holder?.expiresAt).toBe(
+            clock.now() + 60_000 + 120_000,
+          );
+          const plain = testStack(fresh("margin"));
+          const other = await submitted(scheduler, plan(plain));
+          await scheduler.acquire(other.id);
+          expect((await store.getLease(plain.name))?.holder?.expiresAt).toBe(
+            clock.now() + 60_000 + 1_000,
+          );
+        }),
+      );
+
+      it(
         "marks a stack when an apply finds an expired lease, and the unlock job takes it over",
         { timeout },
         () =>

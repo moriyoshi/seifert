@@ -29,8 +29,8 @@ run "policies_and_lifecycle" {
     error_message = "Public access, encryption, ownership and TLS must remain secure."
   }
   assert {
-    condition     = aws_s3_bucket_versioning.this.versioning_configuration[0].status == "Enabled" && one([for rule in aws_s3_bucket_lifecycle_configuration.this.rule : rule.abort_incomplete_multipart_upload[0].days_after_initiation if rule.id == "abort-incomplete-uploads"]) == 7 && one([for rule in aws_s3_bucket_lifecycle_configuration.this.rule : rule.noncurrent_version_expiration[0].noncurrent_days if rule.id == "expire-noncurrent-versions"]) == 30 && length(aws_s3_bucket_lifecycle_configuration.this.rule) == 2
-    error_message = "Versioning is on; incomplete uploads abort after 7 days and old versions expire after 30; nothing current expires."
+    condition     = aws_s3_bucket_versioning.this.versioning_configuration[0].status == "Enabled" && one([for rule in aws_s3_bucket_lifecycle_configuration.this.rule : rule.abort_incomplete_multipart_upload[0].days_after_initiation if rule.id == "abort-incomplete-uploads"]) == 7 && { for rule in aws_s3_bucket_lifecycle_configuration.this.rule : rule.filter[0].prefix => rule.noncurrent_version_expiration[0].noncurrent_days if startswith(rule.id, "expire-noncurrent-") } == { "plans/" = 1, "jobs/" = 30 } && length(aws_s3_bucket_lifecycle_configuration.this.rule) == 3
+    error_message = "Versioning is on; incomplete uploads abort after 7 days; old plan versions expire after 1 day and old job versions after 30; nothing current expires."
   }
 }
 run "custom_noncurrent_retention" {
@@ -38,12 +38,33 @@ run "custom_noncurrent_retention" {
   variables {
     name                              = "example"
     tags                              = {}
-    noncurrent_version_retention_days = 90
+    noncurrent_version_retention_days = { plans = 3, jobs = 90 }
   }
   assert {
-    condition     = one([for rule in aws_s3_bucket_lifecycle_configuration.this.rule : rule.noncurrent_version_expiration[0].noncurrent_days if rule.id == "expire-noncurrent-versions"]) == 90
-    error_message = "The configured retention must reach the lifecycle rule."
+    condition     = { for rule in aws_s3_bucket_lifecycle_configuration.this.rule : rule.filter[0].prefix => rule.noncurrent_version_expiration[0].noncurrent_days if startswith(rule.id, "expire-noncurrent-") } == { "plans/" = 3, "jobs/" = 90 }
+    error_message = "The configured retentions must reach their prefixes' lifecycle rules."
   }
+}
+run "partial_noncurrent_retention" {
+  command = apply
+  variables {
+    name                              = "example"
+    tags                              = {}
+    noncurrent_version_retention_days = { jobs = 7 }
+  }
+  assert {
+    condition     = { for rule in aws_s3_bucket_lifecycle_configuration.this.rule : rule.filter[0].prefix => rule.noncurrent_version_expiration[0].noncurrent_days if startswith(rule.id, "expire-noncurrent-") } == { "plans/" = 1, "jobs/" = 7 }
+    error_message = "An unset prefix keeps its default."
+  }
+}
+run "invalid_noncurrent_retention" {
+  command = plan
+  variables {
+    name                              = "example"
+    tags                              = {}
+    noncurrent_version_retention_days = { plans = 0 }
+  }
+  expect_failures = [var.noncurrent_version_retention_days]
 }
 run "disposable_bucket" {
   command = apply

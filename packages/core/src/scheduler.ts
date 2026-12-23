@@ -47,6 +47,8 @@ export interface SchedulerStack {
   plans: PlansMode;
   maxTimeoutMs: number;
   queueTimeoutMs: number;
+  /** Overrides the scheduler's `backstopMarginMs` for this stack. */
+  backstopMarginMs?: number;
   variables: Readonly<Record<string, VariableDeclaration>>;
 }
 
@@ -57,7 +59,8 @@ export interface SchedulerOptions {
   /**
    * Added to a phase's hard deadline to give the lease's `expiresAt`: the time the backstop
    * (Step Functions `TimeoutSeconds`, the executor's own limit) needs to stop the executor.
-   * Default 10 minutes.
+   * Default 10 minutes; a stack's `backstopMarginMs` overrides it. TODO(S6): set from the
+   * deployment config.
    */
   backstopMarginMs?: number;
   /** Reads and writes per step before it reports `contended`. Default 16. */
@@ -181,6 +184,16 @@ const GATED: ReadonlySet<JobStatus> = new Set([
 /** Real fencing tokens start at 1; a `parallel` plan takes no lease and carries 0. */
 export const UNLEASED_FENCING_TOKEN = 0;
 const DEFAULT_BACKSTOP_MARGIN_MS = 10 * 60_000;
+/** Queue entries a plan looks at when going past applies blocked by attention. */
+const QUEUE_SCAN_LIMIT = 100;
+
+function backstopMargin(
+  stack: Pick<SchedulerStack, "backstopMarginMs">,
+): Pick<JobRecord, "backstopMarginMs"> {
+  return stack.backstopMarginMs === undefined
+    ? {}
+    : { backstopMarginMs: stack.backstopMarginMs };
+}
 
 /** Whether the job's current phase takes the stack lease. */
 export function takesLease(job: Pick<JobRecord, "phase" | "plans">): boolean {
@@ -348,6 +361,7 @@ export class Scheduler {
         plans: stack.plans,
         timeoutMs: request.timeoutMs,
         queueTimeoutMs: stack.queueTimeoutMs,
+        ...backstopMargin(stack),
         ...(sha === undefined ? {} : { sha }),
         planId: kind === "apply" ? (request.planId as string) : this.ids.next(),
         ...(request.variables ? { variables: request.variables } : {}),
@@ -460,8 +474,8 @@ export class Scheduler {
           return { outcome: "acquired", job: started.next };
         continue;
       }
-      const [head] = await this.store.listQueue(job.stack, 1);
-      if (!job.queueKey || head?.jobId !== job.id)
+      const skipped = await this.skippedAhead(job, state);
+      if (skipped === undefined)
         return { outcome: "waiting", reason: "not-head", job };
       const lease = await this.store.getLease(job.stack);
       const holder = lease?.holder;
@@ -539,6 +553,14 @@ export class Scheduler {
           },
         );
       }
+      // A plan that went past applies blocked by attention is valid only while that attention
+      // stands: the transaction fails if the stack state changed since it was read.
+      if (skipped > 0 && state)
+        ops.push({
+          op: "checkState",
+          stack: job.stack,
+          version: state.version,
+        });
       if (expired && lease && job.phase === "plan" && !state?.attention)
         ops.push(
           this.attention(job.stack, state, {
@@ -567,17 +589,17 @@ export class Scheduler {
           jobId: job.id,
           fencingToken,
           acquiredAt: now,
-          expiresAt: deadline + this.margin,
+          expiresAt: deadline + this.marginOf(job),
         },
         acquired.op,
-        { op: "dequeue", stack: job.stack, key: job.queueKey },
+        { op: "dequeue", stack: job.stack, key: job.queueKey as string },
       );
       ops.push(
         this.audit(job.stack, "lease.acquired", {
           jobId: job.id,
           data: {
             fencingToken,
-            expiresAt: deadline + this.margin,
+            expiresAt: deadline + this.marginOf(job),
             ...(expired ? { tookOverFrom: holder?.jobId ?? null } : {}),
           },
         }),
@@ -588,6 +610,37 @@ export class Scheduler {
     return last
       ? { outcome: "waiting", reason: "contended", job: last }
       : { outcome: "missing" };
+  }
+
+  private marginOf(job: JobRecord): number {
+    return job.backstopMarginMs ?? this.margin;
+  }
+
+  /**
+   * How many queue entries a leased job may go past to take the lease, or undefined when it must
+   * wait. Normally only the head may take it. While the stack needs attention, a plan-phase job
+   * may go past the apply-phase jobs ahead of it, which cannot run until the stack is unlocked
+   * (an `unlock` job is never gone past). Entries beyond the first {@link QUEUE_SCAN_LIMIT} are
+   * not looked at, so a job further back waits.
+   */
+  private async skippedAhead(
+    job: JobRecord,
+    state: StackState | null,
+  ): Promise<number | undefined> {
+    if (!job.queueKey) return undefined;
+    const mayGoPast = job.phase === "plan" && state?.attention !== undefined;
+    const entries = await this.store.listQueue(
+      job.stack,
+      mayGoPast ? QUEUE_SCAN_LIMIT : 1,
+    );
+    let skipped = 0;
+    for (const entry of entries) {
+      if (entry.jobId === job.id) return skipped;
+      if (!mayGoPast || entry.phase !== "apply" || entry.kind === "unlock")
+        return undefined;
+      skipped++;
+    }
+    return undefined;
   }
 
   private attention(
@@ -1000,7 +1053,10 @@ export class Scheduler {
    * recorded.
    */
   async requestUnlock(
-    stack: Pick<SchedulerStack, "name" | "plans" | "queueTimeoutMs">,
+    stack: Pick<
+      SchedulerStack,
+      "name" | "plans" | "queueTimeoutMs" | "backstopMarginMs"
+    >,
     requester: PrincipalSnapshot,
     timeoutMs: number,
   ): Promise<UnlockOutcome> {
@@ -1034,6 +1090,7 @@ export class Scheduler {
         plans: stack.plans,
         timeoutMs,
         queueTimeoutMs: stack.queueTimeoutMs,
+        ...backstopMargin(stack),
         queueKey: queueKey(0, id),
         unlock: {
           attentionId: attention.id,
