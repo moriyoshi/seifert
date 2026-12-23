@@ -24,6 +24,12 @@
     },
     {
       "path": "./packages/adapters/signer-aws-kms"
+    },
+    {
+      "path": "./packages/adapters/store-sqlite"
+    },
+    {
+      "path": "./packages/adapters/store-dynamodb"
     }
   ]
 }

@@ -27,6 +27,18 @@
       "@moriyoshi/seifert-signer-aws-kms/deployment": [
         "packages/adapters/signer-aws-kms/src/deployment.ts"
       ],
+      "@moriyoshi/seifert-store-sqlite": [
+        "packages/adapters/store-sqlite/src/index.ts"
+      ],
+      "@moriyoshi/seifert-store-sqlite/deployment": [
+        "packages/adapters/store-sqlite/src/deployment.ts"
+      ],
+      "@moriyoshi/seifert-store-dynamodb": [
+        "packages/adapters/store-dynamodb/src/index.ts"
+      ],
+      "@moriyoshi/seifert-store-dynamodb/deployment": [
+        "packages/adapters/store-dynamodb/src/deployment.ts"
+      ],
       "@moriyoshi/seifert-runner": ["packages/runner/src/index.ts"]
     }
   },

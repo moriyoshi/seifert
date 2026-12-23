@@ -20,8 +20,6 @@ resource "aws_s3_bucket_server_side_encryption_configuration" "this" {
     }
   }
 }
-# Disabled rather than suspended/enabled: deletion for PII erasure removes the object,
-# rather than retaining old versions. Recovery relies on application-level replication.
 resource "aws_s3_bucket_ownership_controls" "this" {
   bucket = aws_s3_bucket.this.id
   rule { object_ownership = "BucketOwnerEnforced" }
@@ -35,12 +33,19 @@ resource "aws_s3_bucket_policy" "tls" {
   }] })
   depends_on = [aws_s3_bucket_public_access_block.this]
 }
+# Seifert's prefixes (ARCHITECTURE.md, "Ports": Blob): `plans/<planId>/` holds `plan.bin` and the plan
+# JSON a plan job wrote and its apply reads; `jobs/<jobId>/` holds redacted logs and results.
+# Versioning keeps an overwritten or deleted plan file recoverable (the apply also checks the hash
+# against the plan record); noncurrent versions expire after a retention.
+# TODO(S6): runner policies scoped by the `seifert:job` and `seifert:plan` session tags; the
+# audit export bucket with Object Lock.
 resource "aws_s3_bucket_versioning" "this" {
   bucket = aws_s3_bucket.this.id
-  versioning_configuration { status = "Disabled" }
+  versioning_configuration { status = "Enabled" }
 }
 resource "aws_s3_bucket_lifecycle_configuration" "this" {
-  bucket = aws_s3_bucket.this.id
+  bucket     = aws_s3_bucket.this.id
+  depends_on = [aws_s3_bucket_versioning.this]
   rule {
     id     = "abort-incomplete-uploads"
     status = "Enabled"
@@ -48,61 +53,15 @@ resource "aws_s3_bucket_lifecycle_configuration" "this" {
     abort_incomplete_multipart_upload { days_after_initiation = 7 }
   }
   rule {
-    id     = "abandoned-envelopes"
+    id     = "expire-noncurrent-versions"
     status = "Enabled"
-    filter { prefix = "envelopes/" }
-    expiration { days = var.raw_retention_days }
-  }
-  # Versioning is disabled on this bucket (erasure must remove data, not retain old versions),
-  # so expiration deletes the only copy and no noncurrent-version rule is needed.
-  # Grouped-record claim checks. Keys are unique per publication and never reused, so age is a
-  # safe expiry. The age must exceed SQS's 14-day maximum message retention; a message redriven
-  # after expiry fails as poison and lands in the DLQ.
-  rule {
-    id     = "expired-record-claims"
-    status = "Enabled"
-    filter { prefix = "payloads/records/" }
-    expiration { days = var.record_claim_retention_days }
-  }
-  # Orphaned overflow event payloads (payloads/<projectId>/...). Retention deletes the event
-  # first and its blob second, so only a crash between the two leaves an orphan. The age is the
-  # longest project retention plus a margin, so a live event's blob is never expired. Project
-  # IDs are decimal digits, so one rule per leading digit covers every project while leaving
-  # payloads/records/ to the rule above (an S3 prefix filter cannot exclude a sub-prefix).
-  dynamic "rule" {
-    for_each = toset(["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"])
-    content {
-      id     = "orphaned-overflow-payloads-${rule.value}"
-      status = "Enabled"
-      filter { prefix = "payloads/${rule.value}" }
-      expiration { days = var.max_event_retention_days + var.overflow_orphan_margin_days }
-    }
-  }
-  # Uploaded sourcemap chunks (artifacts/chunks/<orgId>/<sha1>) are inputs to a synchronous
-  # assembly that deletes them on success; this only collects chunks of uploads never assembled.
-  rule {
-    id     = "abandoned-artifact-chunks"
-    status = "Enabled"
-    filter { prefix = "artifacts/chunks/" }
-    expiration { days = var.artifact_chunk_retention_days }
+    filter {}
+    noncurrent_version_expiration { noncurrent_days = var.noncurrent_version_retention_days }
   }
 }
 locals {
-  # `archive-overflow/` holds the archive worker's batch manifests (swept by archive housekeeping)
-  # under the `archive-overflow` purpose, so only the archive role (and the role hosting project
-  # deletion) can write it; it is not part of the primary purpose;
-  # the staging prefix was dropped with write-ahead staging (D5). `cron/` holds the cron jobs' state
-  # blobs (the `bundle-cleanup` cursor) under the `cron` purpose.
-  # `subject-index/` (the Parquet subject index) and `erasure/` (the erasure ledger's file lists)
-  # are a purpose of their own: erasure roles receive its policies, and the project purge host
-  # receives list and delete even when the subject index is disabled.
-  # The `cron` purpose is the `bundle-cleanup` cursor alone (`cron/`), so the cron role holds its blob
-  # write there and nowhere else; `cron/` is not part of the primary purpose.
   prefixes = {
-    primary            = ["envelopes/", "payloads/", "artifacts/"]
-    "subject-index"    = ["subject-index/", "erasure/"]
-    cron               = ["cron/"]
-    "archive-overflow" = ["archive-overflow/"]
+    primary = ["plans/", "jobs/"]
   }
   policies = {
     for capability, actions in {

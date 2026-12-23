@@ -6,34 +6,10 @@
   },
   "dynamodb": {
     "policies": {
-      "bundle-cleanup": {
-        "primary": "json-document"
-      },
-      "delete": {
-        "primary": "json-document"
-      },
-      "key-read": {
-        "primary": "json-document"
-      },
-      "kv-delete": {
-        "primary": "json-document"
-      },
-      "kv-write": {
-        "primary": "json-document"
-      },
-      "metadata-delete": {
-        "primary": "json-document"
-      },
-      "project-purge": {
-        "primary": "json-document"
-      },
-      "project-read": {
+      "job-write": {
         "primary": "json-document"
       },
       "read": {
-        "primary": "json-document"
-      },
-      "release-read": {
         "primary": "json-document"
       },
       "write": {
@@ -91,28 +67,16 @@
     "bucket_name": "string",
     "policies": {
       "delete": {
-        "archive-overflow": "json-document",
-        "cron": "json-document",
-        "primary": "json-document",
-        "subject-index": "json-document"
+        "primary": "json-document"
       },
       "list": {
-        "archive-overflow": "json-document",
-        "cron": "json-document",
-        "primary": "json-document",
-        "subject-index": "json-document"
+        "primary": "json-document"
       },
       "read": {
-        "archive-overflow": "json-document",
-        "cron": "json-document",
-        "primary": "json-document",
-        "subject-index": "json-document"
+        "primary": "json-document"
       },
       "write": {
-        "archive-overflow": "json-document",
-        "cron": "json-document",
-        "primary": "json-document",
-        "subject-index": "json-document"
+        "primary": "json-document"
       }
     }
   },
