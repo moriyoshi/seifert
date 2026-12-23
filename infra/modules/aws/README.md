@@ -13,6 +13,8 @@ when the matching slice wires them (TODO(S6)). No generated root references them
 | `kms-signing-key` | An `ECC_NIST_P256` signing key with `public_jwks` and a `sign` policy | The `signer-aws-kms` adapter's module, unchanged |
 | `alb-lambda-target` | An operator's ALB in front of Lambda functions, with OIDC or Cognito sign-in | Dashboard exposure behind an ALB (S10) |
 | `static-site` | The web UI on S3 and CloudFront | Possibly unused: the dashboard Lambda serves its own assets behind the ALB (S10) |
+| `github-app-secret` | (Seifert's own, S5) | The Secrets Manager secret for the GitHub App private key and the `resolve` and `mint` policies of `source-github-app`; no `terraform test` suite yet (the AWS provider is not cached here) |
+| `s3-source` | (Seifert's own, S5) | Policies only, over the operator's versioned buckets: `resolve` (`s3:GetBucketVersioning`, `s3:GetObject`, `s3:GetObjectVersion`) and `fetch` (`s3:GetObjectVersion`) of `source-s3` |
 | `private-network` | A VPC, subnets and endpoints for functions that need private access | Optional network for the runner and control plane |
 
 `output-shapes.json` records the output types of these modules; the generic contracts that still hold are:

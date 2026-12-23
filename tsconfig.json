@@ -30,6 +30,12 @@
     },
     {
       "path": "./packages/adapters/store-dynamodb"
+    },
+    {
+      "path": "./packages/adapters/source-github-app"
+    },
+    {
+      "path": "./packages/adapters/source-s3"
     }
   ]
 }

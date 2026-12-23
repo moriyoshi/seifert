@@ -19,6 +19,17 @@
     "table_arn": "string",
     "table_name": "string"
   },
+  "github-app-secret": {
+    "policies": {
+      "mint": {
+        "primary": "json-document"
+      },
+      "resolve": {
+        "primary": "json-document"
+      }
+    },
+    "secret_arn": "string"
+  },
   "kms-signing-key": {
     "key_arn": "string",
     "policies": {
@@ -76,6 +87,17 @@
         "primary": "json-document"
       },
       "write": {
+        "primary": "json-document"
+      }
+    }
+  },
+  "s3-source": {
+    "object_arns": "string[]",
+    "policies": {
+      "fetch": {
+        "primary": "json-document"
+      },
+      "resolve": {
         "primary": "json-document"
       }
     }

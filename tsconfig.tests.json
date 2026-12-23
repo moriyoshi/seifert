@@ -39,6 +39,18 @@
       "@moriyoshi/seifert-store-dynamodb/deployment": [
         "packages/adapters/store-dynamodb/src/deployment.ts"
       ],
+      "@moriyoshi/seifert-source-github-app": [
+        "packages/adapters/source-github-app/src/index.ts"
+      ],
+      "@moriyoshi/seifert-source-github-app/deployment": [
+        "packages/adapters/source-github-app/src/deployment.ts"
+      ],
+      "@moriyoshi/seifert-source-s3": [
+        "packages/adapters/source-s3/src/index.ts"
+      ],
+      "@moriyoshi/seifert-source-s3/deployment": [
+        "packages/adapters/source-s3/src/deployment.ts"
+      ],
       "@moriyoshi/seifert-runner": ["packages/runner/src/index.ts"]
     }
   },
