@@ -7,6 +7,10 @@
   `analyzeProvisioners` as `removedBlockScan`; until then every delete of an unconfigured resource is refused.
 - S3: optionally recover provisioner `when` and locals from the same scan to make exclusion less conservative.
 - S3: change windows in the preconditions schema and merge.
+- S3: the runner computes change-set and per-obligation fingerprints with the vault's fingerprint key
+  (`FingerprintKey` in `core/plan-analysis.ts`).
+- S4/S6: the `Vault` port's `fingerprintKey`, `vault-kms` over a KMS `HMAC_256` key (`GenerateMac`), `vault-local`
+  over a WebCrypto key, a requirement row `vault runner mac` and the key in the vault HCL module.
 - S2: the Seifert token claim set and the `seifert` issuer preset (`packages/core/src/seifert-jwt.ts`).
 - S4: replace `infra/modules/aws/dynamodb`'s errtraq schema (`indexes.json`, the `META|schema` item, the store
   and KV table names) and `s3`'s errtraq prefixes and lifecycle rules with Seifert's.

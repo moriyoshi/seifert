@@ -132,7 +132,7 @@ deployments/       example deployment configs
 | `Executor` | `start(job)`, `status(handle)`, `cancel(handle)`, and a manifest stating `maxTimeout`, disk and network capabilities. | `executor-lambda`, `executor-ecs`, `executor-codebuild`, `executor-local-docker` |
 | `Source` | `resolve(ref) -> pinned version` at submit time; `fetch(pinned) -> tarball` in the runner. | `source-github-app`, `source-s3` |
 | `Blob` | Plan files, plan JSON, results, redacted logs. | `blob-s3`, `blob-fs` |
-| `Vault` | Encrypt and decrypt short-lived secrets (approver credentials, GitHub installation tokens) bound to an encryption context. | `vault-kms`, `vault-local` |
+| `Vault` | Encrypt and decrypt short-lived secrets (approver credentials, GitHub installation tokens) bound to an encryption context; MAC plan digests with the deployment's fingerprint key (a KMS `HMAC_256` key, `GenerateMac`), which never leaves the vault. | `vault-kms`, `vault-local` |
 | `Notifier` | Deliver approval and job events. At least once. | `notifier-eventbridge`, `notifier-github-pr`, `notifier-slack` |
 | `Reviewer` | Managed AI reviewer: given a redacted review bundle, return a schema-checked verdict. | `reviewer-lambda`, `reviewer-http` |
 | `Signer` | ES256 signing for Seifert-issued tokens (later: machine clients). | `signer-aws-kms`, `signer-secret` |
@@ -292,6 +292,9 @@ DynamoDB, single table:
   acquisition, so no heartbeat is needed: the deadline is known in advance.
 - **Fencing.** Every status write carries the fencing token. A runner whose lease has expired cannot overwrite newer
   state.
+- **Events.** Besides the obvious ones, the state machine (`core/job-state.ts`) has `gate.opened` (`PLANNED` to
+  `AWAITING_APPROVAL`), `apply.queued` (an auto job's `ARMED` to `WAITING_LEASE` with phase `apply`) and `plan.applied`
+  (a plan job's `ARMED` to `SUCCEEDED` once the apply job that applied it succeeds).
 - **Plans** serialize by default. `parallel` runs plans with `-lock=false` outside the lease. `coalesce` replaces an older
   queued plan for the same SHA with the newer one.
 - **Staleness.** When an apply succeeds, every other `PLANNED` plan of the stack becomes `STALE` and its approvals stop
@@ -500,9 +503,13 @@ approval:
 
 Applying one change makes other pending plans stale. To avoid collecting every approval again:
 
-- The **change-set fingerprint** is a hash of the normalized `resource_changes` (address, actions, before and after with
-  sensitive values masked and unknowns normalized). The **per-obligation fingerprint** covers only that obligation's
-  scope.
+- The **change-set fingerprint** is `HMAC(fingerprint key, SHA-256(normalized resource_changes))`: address, actions,
+  provider, before and after with unknowns normalized. **Sensitive values are included**, so a plan that differs only
+  in a secret (or in what is marked sensitive) gets a new fingerprint and its approvals do not carry over. The key is
+  per deployment and held by the vault, so the fingerprint reveals nothing about secrets, even low-entropy ones. The
+  runner computes fingerprints right after `terraform show -json`. The **per-obligation fingerprint** covers only that
+  obligation's scope.
+- Rotating the fingerprint key changes every fingerprint, so pending approvals stop carrying over (fail-safe).
 - On re-plan, an obligation whose fingerprint is unchanged keeps its approvals; the decision records gain a link to the
   new plan. Changed obligations reset and notify again. Obligations with `carryOver: false` always reset.
 - `carryOverRequiresSameSha` makes carry-over strict. The default is lenient (same fingerprint, any SHA).

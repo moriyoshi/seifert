@@ -152,16 +152,17 @@ export function matchesScope(
 }
 
 /**
- * A canonical, type-tagged rendering of a value. Sensitive values become `S` and unknown values
- * `U`, so neither secrets nor values that only exist after apply affect the result. Object keys are
- * sorted by code unit, and only own properties are read.
+ * A canonical, type-tagged rendering of a value. Unknown values become `U`, so values that only
+ * exist after apply do not affect the result. Sensitive values are kept, prefixed with `S`, so a
+ * changed secret (or a value becoming sensitive) changes the result: it is only ever fed to a keyed
+ * MAC, never stored or shown. Object keys are sorted by code unit, and only own properties are read.
  */
 function canonical(
   value: unknown,
   sensitive: unknown,
   unknown: unknown,
 ): string {
-  if (sensitive === true) return "S";
+  if (sensitive === true) return `S${canonical(value, undefined, unknown)}`;
   if (unknown === true) return "U";
   if (value === undefined) {
     if (unknown !== null && typeof unknown === "object") {
@@ -212,8 +213,11 @@ function canonical(
   throw new Error(`unexpected value of type ${typeof value}`);
 }
 
-/** The canonical line for one change: address, deposed key, actions, provider, masked before and after. */
-export function canonicalChange(change: ResourceChange): string {
+/**
+ * The canonical line for one change: address, deposed key, actions, provider, before and after.
+ * It contains sensitive values in clear, so it stays private to this module.
+ */
+function canonicalChange(change: ResourceChange): string {
   const { before, after, before_sensitive, after_sensitive, after_unknown } =
     change.change;
   return [
@@ -226,37 +230,62 @@ export function canonicalChange(change: ResourceChange): string {
   ].join(" ");
 }
 
-async function sha256(text: string): Promise<string> {
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(text),
-  );
-  return `sha256:${[...new Uint8Array(digest)]
-    .map((byte) => byte.toString(16).padStart(2, "0"))
-    .join("")}`;
+/**
+ * The per-deployment key fingerprints are computed with. `mac` returns HMAC-SHA-256 over the
+ * given digest; the key never leaves its holder (a KMS HMAC key, or a local key in tests and
+ * `vault-local`).
+ */
+export interface FingerprintKey {
+  mac(digest: Uint8Array): Promise<Uint8Array>;
+}
+
+/** A {@link FingerprintKey} over a WebCrypto HMAC key (`{ name: "HMAC", hash: "SHA-256" }`). */
+export function webCryptoFingerprintKey(key: CryptoKey): FingerprintKey {
+  return {
+    async mac(digest) {
+      return new Uint8Array(
+        await crypto.subtle.sign("HMAC", key, digest as BufferSource),
+      );
+    },
+  };
+}
+
+function hex(bytes: Uint8Array): string {
+  return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 /**
  * The fingerprint of the changing instances a scope covers (`all` for the change-set
- * fingerprint). It ignores `no-op` and `read`, masks sensitive values and normalizes unknowns, so
- * two plans with the same effective changes in scope have the same fingerprint.
+ * fingerprint). It ignores `no-op` and `read` and normalizes unknowns, so two plans with the same
+ * effective changes in scope have the same fingerprint. Sensitive values are included, so a plan
+ * that differs only in a secret has a different fingerprint and approvals do not carry over to it.
+ * Because of that the result is a keyed MAC (`HMAC(key, SHA-256(lines))`), so it reveals nothing
+ * about the secrets, even low-entropy ones, to whoever sees it without the key.
  */
 export async function changesFingerprint(
   changes: readonly ResourceChange[],
+  key: FingerprintKey,
   scope: ChangeScope = "all",
 ): Promise<string> {
   const lines = changes
     .filter((change) => isChanging(change) && matchesScope(change, scope))
     .map(canonicalChange)
     .sort();
-  return sha256(lines.join("\n"));
+  const digest = new Uint8Array(
+    await crypto.subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode(lines.join("\n")),
+    ),
+  );
+  return `hmac-sha256:${hex(await key.mac(digest))}`;
 }
 
 export function planFingerprint(
   plan: Plan,
+  key: FingerprintKey,
   scope: ChangeScope = "all",
 ): Promise<string> {
-  return changesFingerprint(plan.resource_changes, scope);
+  return changesFingerprint(plan.resource_changes, key, scope);
 }
 
 const count = z.number().int().nonnegative();

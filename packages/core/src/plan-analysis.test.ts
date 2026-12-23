@@ -8,8 +8,23 @@ import {
   riskTier,
   summarizeChanges,
   tierPolicySchema,
+  webCryptoFingerprintKey,
 } from "./plan-analysis.js";
 import { parsedFixture, plan } from "./test-support/plans.js";
+
+async function hmacKey(seed: number) {
+  return webCryptoFingerprintKey(
+    await crypto.subtle.importKey(
+      "raw",
+      new Uint8Array(32).fill(seed),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    ),
+  );
+}
+
+const key = await hmacKey(1);
 
 describe("plan analysis", () => {
   it("summarizes the real exclusion fixture", () => {
@@ -79,7 +94,7 @@ describe("plan analysis", () => {
       }),
     ).toBe(true);
   });
-  it("fingerprints are stable, mask sensitive values and normalize unknowns", async () => {
+  it("fingerprints are stable and normalize unknowns", async () => {
     const base = {
       address: "aws_db_instance.main",
       actions: ["update"],
@@ -88,23 +103,25 @@ describe("plan analysis", () => {
       before_sensitive: { password: true },
       after_sensitive: { password: true },
     };
-    const a = await planFingerprint(plan([base]));
-    expect(a).toMatch(/^sha256:[0-9a-f]{64}$/);
-    // Key order and sensitive values do not matter.
+    const a = await planFingerprint(plan([base]), key);
+    expect(a).toMatch(/^hmac-sha256:[0-9a-f]{64}$/);
+    // Key order does not matter.
     const reordered = await planFingerprint(
       plan([
         {
           ...base,
-          before: { tags: { a: "1", b: "2" }, size: 1, password: "other" },
-          after: { size: 2, tags: { b: "2", a: "1" }, password: "secret" },
+          before: { tags: { a: "1", b: "2" }, size: 1, password: "old" },
+          after: { size: 2, tags: { b: "2", a: "1" }, password: "new" },
         },
       ]),
+      key,
     );
     expect(reordered).toBe(a);
     // A visible value does.
     expect(
       await planFingerprint(
         plan([{ ...base, after: { ...base.after, size: 3 } }]),
+        key,
       ),
     ).not.toBe(a);
     // An unknown value is the same whatever placeholder the after object omits or holds.
@@ -117,6 +134,7 @@ describe("plan analysis", () => {
           after_unknown: { id: true },
         },
       ]),
+      key,
     );
     const u2 = await planFingerprint(
       plan([
@@ -127,6 +145,7 @@ describe("plan analysis", () => {
           after_unknown: { id: true },
         },
       ]),
+      key,
     );
     expect(u1).toBe(u2);
     // No-op and read changes are ignored; so is change order.
@@ -141,15 +160,58 @@ describe("plan analysis", () => {
         base,
         { address: "data.aws_ami.x", actions: ["read"] },
       ]).resource_changes,
+      key,
     );
     expect(withNoise).toBe(a);
+  });
+  it("fingerprints change when only a sensitive value changes", async () => {
+    const change = (password: unknown, sensitive: boolean) => ({
+      address: "aws_db_instance.main",
+      actions: ["update"],
+      before: { password: "old", size: 1 },
+      after: { password, size: 2 },
+      before_sensitive: { password: true },
+      after_sensitive: sensitive ? { password: true } : {},
+    });
+    const a = await planFingerprint(plan([change("new", true)]), key);
+    // A different secret is a different change, so approvals must not carry over.
+    expect(await planFingerprint(plan([change("other", true)]), key)).not.toBe(
+      a,
+    );
+    // So is the same value no longer marked sensitive.
+    expect(await planFingerprint(plan([change("new", false)]), key)).not.toBe(
+      a,
+    );
+    // Nested sensitive marks work the same way.
+    const nested = (value: string) =>
+      plan([
+        {
+          address: "aws_secretsmanager_secret_version.v",
+          actions: ["update"],
+          before: { secret: { inner: "x" } },
+          after: { secret: { inner: value } },
+          before_sensitive: { secret: { inner: true } },
+          after_sensitive: { secret: { inner: true } },
+        },
+      ]);
+    expect(await planFingerprint(nested("y"), key)).not.toBe(
+      await planFingerprint(nested("z"), key),
+    );
+    // The fingerprint is keyed: another deployment's key gives another value, and the secret does
+    // not appear in it.
+    const other = await planFingerprint(
+      plan([change("new", true)]),
+      await hmacKey(2),
+    );
+    expect(other).not.toBe(a);
+    expect(a).not.toContain("new");
   });
   it("scopes fingerprints and keeps __proto__ keys inert", async () => {
     const p = plan([
       { address: "aws_iam_role.r", actions: ["create"], after: { name: "r" } },
       { address: "aws_s3_bucket.b", actions: ["create"], after: { name: "b" } },
     ]);
-    const iam = await planFingerprint(p, { types: ["aws_iam_role"] });
+    const iam = await planFingerprint(p, key, { types: ["aws_iam_role"] });
     const p2 = plan([
       { address: "aws_iam_role.r", actions: ["create"], after: { name: "r" } },
       {
@@ -158,8 +220,12 @@ describe("plan analysis", () => {
         after: { name: "changed" },
       },
     ]);
-    expect(await planFingerprint(p2, { types: ["aws_iam_role"] })).toBe(iam);
-    expect(await planFingerprint(p2)).not.toBe(await planFingerprint(p));
+    expect(await planFingerprint(p2, key, { types: ["aws_iam_role"] })).toBe(
+      iam,
+    );
+    expect(await planFingerprint(p2, key)).not.toBe(
+      await planFingerprint(p, key),
+    );
     const polluted = plan([
       {
         address: "aws_s3_bucket.b",
@@ -168,8 +234,8 @@ describe("plan analysis", () => {
         after_unknown: JSON.parse('{"__proto__":true}'),
       },
     ]);
-    const fp = await planFingerprint(polluted);
-    expect(fp).toMatch(/^sha256:/);
+    const fp = await planFingerprint(polluted, key);
+    expect(fp).toMatch(/^hmac-sha256:/);
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
   });
   it("assigns risk tiers first-wins", () => {

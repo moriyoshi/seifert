@@ -123,3 +123,17 @@ Decisions taken conservatively where ARCHITECTURE.md was underspecified:
 - Exclusion verification: a targeted plan that changes an instance absent from the analysed plan is refused at
   once; a slipped instance extends the exclusion through the graph, then widens to targets in the same or an
   enclosing module, for at most 3 rounds.
+
+## 2026-12-23 — S1 follow-up: keyed fingerprints, decisions confirmed
+
+The user confirmed the S1 open items:
+
+- Fingerprints no longer mask sensitive values. Masking meant a plan differing only in a secret kept its fingerprint,
+  so approvals would carry over to a change nobody reviewed. `changesFingerprint` / `planFingerprint` now take a
+  `FingerprintKey` and return `hmac-sha256:<hex>` = HMAC(key, SHA-256(canonical lines)); sensitive values are rendered
+  `S<value>`, so a changed secret or a changed sensitivity mark changes the fingerprint. The key is per deployment and
+  held by the vault (KMS `HMAC_256`, `GenerateMac`, TODO(S4)); only the digest goes to the vault. `canonicalChange` is
+  no longer exported since it contains secrets in clear.
+- The `removed`-block and provisioner-`when` source scan stays in S3 (already in the milestone table).
+- The job events `gate.opened`, `apply.queued`, `plan.applied` are accepted and now listed in ARCHITECTURE.md.
+- `maxDestroy` keeps counting deletes plus replaces.
