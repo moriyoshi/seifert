@@ -1,17 +1,24 @@
 import type {
   ChangeScope,
   FingerprintKey,
+  GeneratorRecord,
+  GeneratorSpec,
+  PinnedSource,
   Preconditions,
   ProviderAllowEntry,
   ProvisionerPolicy,
+  SourceArchive,
+  StackSource,
   VariableDeclaration,
 } from "@moriyoshi/seifert-core";
+import type { ExtractLimits } from "./archive.js";
 import type { CredentialProvider } from "./credentials-endpoint.js";
+import type { GeneratorInstalls } from "./generator.js";
 
 /**
  * What the runner needs from the rest of Seifert, as narrow local interfaces. The core ports they
  * stand for: the job record and progress writes (`Store`, `RunnerJournal`; wiring TODO(S6)),
- * the pinned source (`Source`, TODO(S5)), plan files and artifacts (`Blob`, TODO(S6)), the
+ * the pinned source (`Source.fetch`, S5; the token from the `Vault`, TODO(S6)), plan files and artifacts (`Blob`, TODO(S6)), the
  * fingerprint key and decrypted credentials (`Vault`, TODO(S6)/TODO(S8)).
  */
 
@@ -22,8 +29,13 @@ import type { CredentialProvider } from "./credentials-endpoint.js";
  */
 export interface RunnerStack {
   name: string;
-  /** The directory of the root module inside the source, `.` for the top. */
-  path: string;
+  /**
+   * The stack's registry source: `path` is the root module (or the generator's working directory),
+   * `scope` the part of the source that is extracted.
+   */
+  source: StackSource;
+  /** The pinned generator step, if any: the root to plan is what it generates. */
+  generator?: GeneratorSpec | null;
   /** The version constraint the Terraform binary must satisfy (`terraform.version`). */
   terraformVersion: string;
   region?: string;
@@ -39,6 +51,11 @@ interface JobBase {
   jobId: string;
   planId: string;
   stack: RunnerStack;
+  /**
+   * The job record's pinned source. An apply's carries the tree digest its plan job recorded,
+   * and the runner refuses a fetched tree that differs.
+   */
+  source: PinnedSource;
   /** The request's own preconditions and provisioner mode, merged strictest-wins. */
   request?: {
     preconditions?: Preconditions;
@@ -69,6 +86,8 @@ export interface ApplyJob extends JobBase {
     fingerprint: string;
     obligationFingerprints: Readonly<Record<string, string>>;
     obligations: readonly { id: string; scope: ChangeScope }[];
+    /** The generator step the plan recorded; the regenerated root must have the same digest. */
+    generator?: GeneratorRecord;
   };
 }
 
@@ -104,13 +123,17 @@ export interface RunnerContext {
   now: () => number;
   signal?: AbortSignal;
   killGraceMs?: number;
-  /** Fetch the job's pinned source into an empty directory and verify it (TODO(S5)). */
-  fetchSource(destination: string): Promise<void>;
+  /** The job's source access (`Source.fetch` with the vault-held token; wiring TODO(S6)). */
+  source: RunnerSourceAccess;
+  /** Bounds for extracting the source archive (defaults in `archive.ts`). */
+  extractLimits?: Partial<ExtractLimits>;
+  /** The generators the image ships, by tool (in the image: TODO(S6)). */
+  generators?: GeneratorInstalls;
   /** The plan's saved `plan.bin` for an apply (TODO(S6)). */
   fetchPlanFile(planId: string): Promise<Uint8Array>;
   /** The session Terraform gets through the credentials endpoint (TODO(S6), slots TODO(S8)). */
   credentials: CredentialProvider;
-  /** Secrets the runner holds besides served credentials (source tokens), never to be output. */
+  /** Secrets the runner holds besides served credentials and the source token, never to be output. */
   knownSecrets?: readonly { name: string; value: string }[];
   /** The deployment's fingerprint key, held by the vault (TODO(S6)). */
   fingerprintKey: FingerprintKey;
@@ -122,4 +145,11 @@ export interface RunnerContext {
    * deployment must never set it.
    */
   unsafeAllowLocalBackend?: boolean;
+}
+
+export interface RunnerSourceAccess {
+  /** The archive of the pinned source (`Source.fetch(pinned, access)`). */
+  fetch(pinned: PinnedSource): Promise<SourceArchive>;
+  /** The access token the fetch uses (a GitHub installation token): redacted as a known secret. */
+  token?: string;
 }

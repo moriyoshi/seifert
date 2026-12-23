@@ -142,3 +142,24 @@ export function assertScrubbed(env: Readonly<Record<string, string>>): void {
   }
   if (env.TF_LOG !== undefined) throw new Error("TF_LOG must stay unset");
 }
+
+/**
+ * A generator's environment (`generator.ts`): built from nothing. `PATH` is the generator's own
+ * directory, `HOME` and `TMPDIR` are scratch; no proxies (a generator needs no network), no AWS
+ * variables (the credentials endpoint is not running yet), no runner settings.
+ */
+export function generatorEnvironment(options: {
+  command: string;
+  home: string;
+  tmpDir: string;
+}): Record<string, string> {
+  const env: Record<string, string> = {
+    PATH: dirname(options.command),
+    HOME: options.home,
+    TMPDIR: options.tmpDir,
+    LANG: "C.UTF-8",
+    NO_COLOR: "1",
+  };
+  assertScrubbed(env);
+  return env;
+}

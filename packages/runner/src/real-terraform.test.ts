@@ -9,6 +9,7 @@ import {
   planJob,
   STACK,
   scratchDir,
+  sourceFrom,
 } from "./test-support/harness.js";
 
 /**
@@ -55,7 +56,7 @@ describe.skipIf(!enabled)("plan job against the real terraform", () => {
           workRoot: join(dir, "work"),
           inheritedEnv: process.env,
           now: Date.now,
-          fetchSource: async (dest) => {
+          source: sourceFrom(async (dest) => {
             await mkdir(join(dest, "child"));
             await writeFile(join(dest, ".terraform.lock.hcl"), LOCK_FILE);
             await writeFile(
@@ -108,7 +109,7 @@ describe.skipIf(!enabled)("plan job against the real terraform", () => {
                 "",
               ].join("\n"),
             );
-          },
+          }),
           fetchPlanFile: async () => {
             throw new Error("not an apply");
           },

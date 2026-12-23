@@ -66,6 +66,13 @@ FROM ${RUNTIME_IMAGE}
 COPY --from=terraform /out/bin/terraform /opt/seifert/bin/terraform
 COPY --from=terraform /out/providers /opt/seifert/providers
 COPY packages/runner/bundle/runner.mjs /opt/seifert/runner.mjs
+# TODO(S6): generator steps (ARCHITECTURE.md, "Sources"). Each supported tool is baked in at the
+# versions stacks may pin, never downloaded at job time: for `errtraq`, its CLI bundled into one
+# file at a pinned release (/opt/seifert/generators/errtraq/<version>/cli.mjs), run by
+# /nodejs/bin/node without a shell, and listed for the entry point (SEIFERT_GENERATORS, a JSON map
+# of tool to { version, command, args }) and for `parseStackRegistry` (`generators`). Open: errtraq
+# stack files import errtraq's packages and its generated roots reference `errtraq build` output,
+# which the bundle must provide (see the S5 journal entry).
 # TODO(S6): the entry point reads these when it wires the job (packages/runner/src/main.ts).
 ENV SEIFERT_TERRAFORM=/opt/seifert/bin/terraform \
     SEIFERT_PROVIDER_MIRROR=/opt/seifert/providers \

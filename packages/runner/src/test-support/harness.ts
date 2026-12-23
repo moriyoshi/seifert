@@ -1,17 +1,33 @@
-import { chmod, cp, mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  cp,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  readlink,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   type FingerprintKey,
+  type PinnedGithubSource,
+  parseStackSource,
   provisionerPolicySchema,
+  type StackSource,
   webCryptoFingerprintKey,
 } from "@moriyoshi/seifert-core";
 import type {
   ArtifactPointer,
   PlanJob,
   RunnerContext,
+  RunnerSourceAccess,
   RunnerStack,
 } from "../ports.js";
+import { streamOf, type TarEntry, tarGz } from "./tar.js";
 
 /** Test harness for the runner: scratch directories, a fake `terraform`, in-memory artifacts. */
 
@@ -32,6 +48,20 @@ export async function fakeTerraform(dir: string): Promise<string> {
   const bin = join(dir, "bin");
   await mkdir(bin, { recursive: true });
   const path = join(bin, "terraform");
+  await writeFile(
+    path,
+    `#!${process.execPath}\nimport(${JSON.stringify(pathToFileURL(fake).href)});\n`,
+  );
+  await chmod(path, 0o755);
+  return path;
+}
+
+/** An executable fake generator (no shell involved) that runs `fake-generator.mjs`. */
+export async function fakeGenerator(dir: string): Promise<string> {
+  const fake = fileURLToPath(new URL("./fake-generator.mjs", import.meta.url));
+  const bin = join(dir, "generator-bin");
+  await mkdir(bin, { recursive: true });
+  const path = join(bin, "errtraq");
   await writeFile(
     path,
     `#!${process.execPath}\nimport(${JSON.stringify(pathToFileURL(fake).href)});\n`,
@@ -84,7 +114,69 @@ export function memoryArtifacts(): {
   };
 }
 
-/** Copy a fixture stage (and extra files) into the fetched source directory. */
+/** Pack a directory as GitHub does: everything under one top-level directory. */
+export async function packDirectory(
+  root: string,
+  top = "org-infra-0123456",
+): Promise<Uint8Array> {
+  const entries: TarEntry[] = [{ name: `${top}/`, type: "5", mode: 0o755 }];
+  const walk = async (at: string) => {
+    for (const entry of await readdir(join(root, at), {
+      withFileTypes: true,
+    })) {
+      const path = at ? `${at}/${entry.name}` : entry.name;
+      const full = join(root, path);
+      if (entry.isDirectory()) {
+        entries.push({ name: `${top}/${path}/`, type: "5", mode: 0o755 });
+        await walk(path);
+      } else if (entry.isSymbolicLink())
+        entries.push({
+          name: `${top}/${path}`,
+          type: "2",
+          linkname: await readlink(full),
+        });
+      else
+        entries.push({
+          name: `${top}/${path}`,
+          body: await readFile(full),
+          mode: (await stat(full)).mode & 0o777,
+        });
+    }
+  };
+  await walk("");
+  return tarGz(entries);
+}
+
+/**
+ * A source whose archive is made from a directory `populate` fills, the way a `Source.fetch`
+ * would return it. `fetches()` counts the fetches.
+ */
+export function sourceFrom(
+  populate: (dir: string) => Promise<void>,
+  token?: string,
+): RunnerSourceAccess & { fetches(): number } {
+  let fetches = 0;
+  return {
+    ...(token ? { token } : {}),
+    fetches: () => fetches,
+    fetch: async () => {
+      fetches++;
+      const dir = await scratchDir("source");
+      try {
+        await populate(dir);
+        return {
+          format: "tar.gz",
+          stripTopLevel: true,
+          body: streamOf(await packDirectory(dir)),
+        };
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  };
+}
+
+/** Copy a fixture stage (and extra files) into the source directory. */
 export function fixtureSource(
   stage: string,
   extra: Record<string, string>,
@@ -96,12 +188,36 @@ export function fixtureSource(
   };
 }
 
+function stackSource(raw: Record<string, unknown>): StackSource {
+  const parsed = parseStackSource(raw, "source");
+  if (!parsed.ok) throw new Error(JSON.stringify(parsed.issues));
+  return parsed.source;
+}
+
+export const STACK_SOURCE = stackSource({
+  type: "github",
+  repoId: 42,
+  repo: "org/infra",
+  path: ".",
+});
+
 export const STACK: RunnerStack = {
   name: "fixture",
-  path: ".",
+  source: STACK_SOURCE,
   terraformVersion: "~> 1.15.0",
   region: "ap-northeast-1",
   provisioners: provisionerPolicySchema.parse({}),
+};
+
+export const PINNED: PinnedGithubSource = {
+  kind: "github",
+  type: "github",
+  repoId: 42,
+  repo: "org/infra",
+  ref: "refs/heads/main",
+  sha: "0123456789abcdef0123456789abcdef01234567",
+  path: ".",
+  scope: ".",
 };
 
 export function planJob(
@@ -113,6 +229,7 @@ export function planJob(
     jobId: "job1",
     planId: "plan1",
     stack: STACK,
+    source: PINNED,
     lock: true,
     lockTimeoutSec: 60,
     deadline: now + 10 * 60_000,

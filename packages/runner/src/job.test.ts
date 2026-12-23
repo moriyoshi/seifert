@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { extractArchive } from "./archive.js";
 import { runApplyJob, runPlanJob } from "./job.js";
 import type { ApplyJob, RunnerContext } from "./ports.js";
 import {
@@ -11,9 +12,11 @@ import {
   fixtureSource,
   LOCK_FILE,
   memoryArtifacts,
+  PINNED,
   planJob,
   STACK,
   scratchDir,
+  sourceFrom,
 } from "./test-support/harness.js";
 
 const CREDS = {
@@ -58,7 +61,10 @@ async function context(setup: Setup = {}) {
   };
   if (setup.lockFile !== null)
     files[".terraform.lock.hcl"] = setup.lockFile ?? LOCK_FILE;
-  let fetched = 0;
+  const source = sourceFrom(
+    fixtureSource(setup.stage ?? "stage3", files),
+    "ghs_0000000000000000000000000000000fixture",
+  );
   const ctx: RunnerContext = {
     terraform,
     providerMirror: join(dir, "mirror"),
@@ -73,10 +79,7 @@ async function context(setup: Setup = {}) {
     },
     now: Date.now,
     killGraceMs: 200,
-    fetchSource: async (dest) => {
-      fetched++;
-      await fixtureSource(setup.stage ?? "stage3", files)(dest);
-    },
+    source,
     fetchPlanFile: async () => {
       throw new Error("not an apply");
     },
@@ -85,7 +88,7 @@ async function context(setup: Setup = {}) {
     artifacts: artifacts.sink,
     ...setup.context,
   };
-  return { ctx, artifacts, fetched: () => fetched, workRoot };
+  return { ctx, artifacts, fetched: () => source.fetches(), workRoot };
 }
 
 const calls = async (log: string) =>
@@ -376,6 +379,31 @@ describe("plan job", () => {
   });
 });
 
+/** The tree digest of the source a context serves (for applies whose fake setup differs from the plan's). */
+async function servedDigest(ctx: RunnerContext): Promise<string> {
+  const destination = await scratchDir("digest");
+  try {
+    const archive = await ctx.source.fetch(PINNED);
+    return (
+      await extractArchive({
+        body: archive.body,
+        destination,
+        stripTopLevel: archive.stripTopLevel,
+        scope: ".",
+      })
+    ).digest;
+  } finally {
+    await rm(destination, { recursive: true, force: true });
+  }
+}
+const withSource = async (
+  job: ApplyJob,
+  ctx: RunnerContext,
+): Promise<ApplyJob> => ({
+  ...job,
+  source: { ...job.source, digest: await servedDigest(ctx) },
+});
+
 describe("apply job", () => {
   async function planned() {
     const setup = await context({
@@ -390,6 +418,7 @@ describe("apply job", () => {
       jobId: "job2",
       planId: "plan1",
       stack: STACK,
+      source: { ...PINNED, digest: report.plan?.sourceDigest ?? "" },
       lockTimeoutSec: 30,
       deadline: Date.now() + 10 * 60_000,
       graceMs: 60_000,
@@ -422,7 +451,9 @@ describe("apply job", () => {
     const { ctx } = await context({
       context: { fetchPlanFile: async () => tampered },
     });
-    expect((await runApplyJob(job, ctx)).issues[0]?.path).toBe("plan.sha256");
+    expect(
+      (await runApplyJob(await withSource(job, ctx), ctx)).issues[0]?.path,
+    ).toBe("plan.sha256");
     const other = await context({
       fake: { plan: join(FIXTURES, "plan-exclusion-targeted.json") },
       context: { fetchPlanFile: async () => bin },
@@ -447,7 +478,7 @@ describe("apply job", () => {
     });
     const hash = createHash("sha256").update(full).digest("hex");
     const report = await runApplyJob(
-      { ...job, plan: { ...job.plan, sha256: hash } },
+      await withSource({ ...job, plan: { ...job.plan, sha256: hash } }, ctx),
       ctx,
     );
     expect(report.status).toBe("PRECONDITION_FAILED");
@@ -471,7 +502,10 @@ describe("apply job", () => {
     });
     const started = Date.now();
     const report = await runApplyJob(
-      { ...job, deadline: Date.now() + 2500, graceMs: 1000 },
+      await withSource(
+        { ...job, deadline: Date.now() + 2500, graceMs: 1000 },
+        ctx,
+      ),
       ctx,
     );
     expect(Date.now() - started).toBeLessThan(10_000);

@@ -8,7 +8,9 @@ import type { ApplyJob, PlanJob, RunnerContext } from "./ports.js";
  *
  * TODO(S6): load the job record from the Store and write progress and the report through its
  * `RunnerJournal` (`core/store.ts`; the DynamoDB policy `job-write` confines it to the job).
- * TODO(S5): fetch the pinned source through the Source port.
+ * TODO(S6): construct the job's `Source` adapter (`source-github-app` or `source-s3`, by the stack's
+ * `source.type`) and give the job `Source.fetch` with the token decrypted from the vault (Prepare
+ * minted it) as `RunnerContext.source`; the image's generator installs as `context.generators`.
  * TODO(S6): the Blob, Vault and session wiring (plan and target roles), and the executor's way of
  * passing the job ID; TODO(S9): the Lambda runtime API loop for the Lambda executor.
  */

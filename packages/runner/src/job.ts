@@ -1,5 +1,13 @@
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  copyFile,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { join, relative, resolve, sep } from "node:path";
 import {
   analyzeProvisioners,
@@ -18,6 +26,7 @@ import {
   exclusionOptionsFromScan,
   extendExclusion,
   type FingerprintKey,
+  type GeneratorRecord,
   type LockedProvider,
   mergePreconditions,
   mergeProvisionerMode,
@@ -26,10 +35,13 @@ import {
   type ProvisionerPolicy,
   parseConstraints,
   parseLockFile,
+  parsePinnedSource,
   parsePlan,
   parseVersion,
+  pinnedSourceIssues,
   planFingerprint,
   providerObligations,
+  SourceError,
   type SourceScanIssue,
   satisfiesConstraints,
   scanCoverageIssues,
@@ -38,7 +50,9 @@ import {
   validateJobVariables,
   verifyTargetedPlan,
 } from "@moriyoshi/seifert-core";
+import { ArchiveError, extractArchive } from "./archive.js";
 import { startCredentialsEndpoint } from "./credentials-endpoint.js";
+import { runGenerator } from "./generator.js";
 import { loadModuleSources } from "./module-sources.js";
 import type {
   ApplyJob,
@@ -93,6 +107,10 @@ export interface PlanRecord {
   obligationFingerprints: Record<string, string>;
   summary: ChangeSummary;
   terraformVersion: string;
+  /** `treeDigest` of the fetched source (the scope), for the plan record and the apply's check. */
+  sourceDigest: string;
+  /** The generator step that produced the planned root. */
+  generator?: GeneratorRecord;
   /** Obligations the plan requires because of the providers or provisioner exceptions it uses. */
   requiredObligations: string[];
   exclusion?: { round: number; targets: string[]; excluded: ExcludedChange[] };
@@ -196,6 +214,8 @@ interface Prepared {
   locked: LockedProvider[];
   allow: ReturnType<typeof effectiveAllowList>;
   terraformVersion: string;
+  sourceDigest: string;
+  generator?: GeneratorRecord;
   /** Exclusion options from the source scan, or `undefined` when the scan cannot be used. */
   scanned:
     | { ok: true; scan: Parameters<typeof exclusionOptionsFromScan>[0] }
@@ -310,7 +330,7 @@ async function prepare(
         message: "the job's deadline has passed or its grace is negative",
       },
     ]);
-  // TODO(S6): caller identity, source SHA, NEEDS_ATTENTION and required job tags are
+  // TODO(S6): caller identity, the token's sha claim, NEEDS_ATTENTION and required job tags are
   // checked where the job record and sessions live.
   const windows = evaluateChangeWindows(merged.changeWindows, {
     phase: job.kind,
@@ -334,18 +354,160 @@ async function prepare(
   const scratch = join(base, "scratch");
   await mkdir(sourceRoot, { mode: 0o700 });
   await mkdir(scratch, { mode: 0o700 });
-  progress("source", "fetching the pinned source");
-  await context.fetchSource(sourceRoot);
-  // TODO(S5): run the stack's pinned generator here, and plan the root it generates.
-  const rootDir = resolve(sourceRoot, stack.path);
-  if (!inside(rootDir, sourceRoot))
-    throw refuse([
-      { path: "stack.path", message: "the stack's path leaves its source" },
-    ]);
-
   const scanner = new SecretScanner();
   for (const secret of context.knownSecrets ?? [])
     scanner.addKnownValue(secret.name, secret.value);
+  // The source token never reaches Terraform, but nothing may print it either.
+  if (context.source.token)
+    scanner.addKnownValue("source-token", context.source.token);
+
+  // The pinned source: it must be the stack's, and (for an apply) the tree its plan recorded.
+  const pinned = parsePinnedSource(job.source);
+  if (!pinned.ok) throw refuse(pinned.issues);
+  const mismatch = pinnedSourceIssues(stack.source, pinned.pinned);
+  if (mismatch.length) throw refuse(mismatch);
+  if (job.kind === "apply" && !pinned.pinned.digest)
+    throw refuse([
+      {
+        path: "source.digest",
+        message: "an apply needs the tree digest its plan job recorded",
+      },
+    ]);
+  progress("source", "fetching the pinned source");
+  let sourceDigest: string;
+  try {
+    const archive = await context.source.fetch(pinned.pinned);
+    const extracted = await extractArchive({
+      body: archive.body,
+      destination: sourceRoot,
+      stripTopLevel: archive.stripTopLevel,
+      scope: pinned.pinned.scope,
+      ...(context.extractLimits ? { limits: context.extractLimits } : {}),
+    });
+    sourceDigest = extracted.digest;
+  } catch (error) {
+    if (error instanceof ArchiveError)
+      throw refuse([{ path: "source.archive", message: error.message }]);
+    if (error instanceof SourceError)
+      throw new Stop("FAILED", [
+        { path: error.path, message: `${error.code}: ${error.message}` },
+      ]);
+    throw error;
+  }
+  if (pinned.pinned.digest && pinned.pinned.digest !== sourceDigest)
+    throw refuse([
+      {
+        path: "source.digest",
+        message:
+          "the fetched source differs from the tree the plan was made from",
+      },
+    ]);
+  const pathDir = resolve(sourceRoot, stack.source.path);
+  if (!inside(pathDir, sourceRoot))
+    throw refuse([
+      {
+        path: "stack.source.path",
+        message: "the stack's path leaves its source",
+      },
+    ]);
+
+  // The generator runs before the pre-init checks and before the credentials endpoint exists, so
+  // it never sees target credentials.
+  let rootDir = pathDir;
+  let moduleRoot = sourceRoot;
+  let generator: GeneratorRecord | undefined;
+  if (stack.generator) {
+    const spec = stack.generator;
+    progress("generate", `${spec.tool} ${spec.version}`);
+    const generated = join(base, "generated");
+    const outcome = await runGenerator({
+      spec,
+      installs: context.generators,
+      cwd: pathDir,
+      outDir: generated,
+      scratchDir: join(scratch, "generator"),
+      scanner,
+      deadlines: {
+        soft: Math.max(now, job.deadline - job.graceMs),
+        hard: job.deadline,
+      },
+      ...(context.signal ? { signal: context.signal } : {}),
+      now: context.now,
+      ...(context.killGraceMs === undefined
+        ? {}
+        : { killGraceMs: context.killGraceMs }),
+      log: (stream, text) =>
+        log.push(
+          stream === "stderr"
+            ? text.replace(/^/gm, "[generate stderr] ")
+            : text,
+        ),
+    });
+    if (!outcome.ok) {
+      const issue = [{ path: "generator", message: outcome.message }];
+      if (outcome.reason === "refused") throw refuse(issue);
+      if (outcome.reason === "timed-out")
+        throw new Stop("TIMED_OUT", issue, { mayBeHeld: false });
+      if (outcome.reason === "cancelled")
+        throw new Stop("CANCELLED", issue, { mayBeHeld: false });
+      throw new Stop("FAILED", issue);
+    }
+    if (job.kind === "apply") {
+      const expected = job.plan.generator;
+      if (
+        !expected ||
+        expected.tool !== outcome.record.tool ||
+        expected.version !== outcome.record.version ||
+        expected.digest !== outcome.record.digest
+      )
+        throw refuse([
+          {
+            path: "generator.digest",
+            message:
+              "the regenerated root differs from the one the plan was made from",
+          },
+        ]);
+    }
+    if (spec.lockFile) {
+      const lockSource = resolve(pathDir, spec.lockFile);
+      const lockTarget = join(generated, ".terraform.lock.hcl");
+      if (!inside(lockSource, sourceRoot))
+        throw refuse([
+          { path: "generator.lockFile", message: "leaves the source" },
+        ]);
+      const exists = await lstat(lockTarget).then(
+        () => true,
+        () => false,
+      );
+      if (exists)
+        throw refuse([
+          {
+            path: "generator.lockFile",
+            message:
+              "the generator wrote its own .terraform.lock.hcl; drop lockFile or the generated one",
+          },
+        ]);
+      const info = await lstat(lockSource).catch(() => undefined);
+      if (!info?.isFile())
+        throw refuse([
+          {
+            path: "generator.lockFile",
+            message: "is not a file in the source",
+          },
+        ]);
+      await copyFile(lockSource, lockTarget);
+    }
+    generator = outcome.record;
+    rootDir = generated;
+    moduleRoot = generated;
+  } else if (job.kind === "apply" && job.plan.generator)
+    throw refuse([
+      {
+        path: "generator",
+        message: "the plan was generated but the stack has no generator now",
+      },
+    ]);
+
   const endpoint = await startCredentialsEndpoint({
     provider: context.credentials,
     now: context.now,
@@ -445,7 +607,7 @@ async function prepare(
     // The source scan for removed blocks and provisioner timing (checked against the plan later).
     const sources = await loadModuleSources({
       rootDir,
-      sourceRoot,
+      sourceRoot: moduleRoot,
       dataDir: driver.dataDir,
     });
     const scanned = sources.ok ? scanModuleSources(sources.modules) : sources;
@@ -460,6 +622,8 @@ async function prepare(
         locked: lockFile.providers,
         allow,
         terraformVersion: after.version.terraformVersion,
+        sourceDigest,
+        ...(generator ? { generator } : {}),
         scanned,
         checks,
         warnings,
@@ -667,6 +831,8 @@ export function runPlanJob(
         ...prints,
         summary: summarizeChanges(final.plan.resource_changes),
         terraformVersion: prepared.terraformVersion,
+        sourceDigest: prepared.sourceDigest,
+        ...(prepared.generator ? { generator: prepared.generator } : {}),
         requiredObligations: [...required].sort(),
         ...(exclusion ? { exclusion } : {}),
       },
