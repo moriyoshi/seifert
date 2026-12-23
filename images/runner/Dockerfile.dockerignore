@@ -1,0 +1,4 @@
+# The build context is the repository root; send only what the Dockerfile copies.
+*
+!images/runner/providers/
+!packages/runner/bundle/runner.mjs
