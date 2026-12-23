@@ -11,7 +11,7 @@
     "typecheck": "tsc -p tsconfig.tests.json --noEmit && tsc -p tsconfig.node-tests.json --noEmit",
     "lint": "biome check . && node scripts/check-layering.mjs",
     "test": "vitest run",
-    "build": "tsc -b"
+    "build": "tsc -b && pnpm --filter @moriyoshi/seifert-runner bundle"
   },
   "devDependencies": {
     "@biomejs/biome": "2.5.15",

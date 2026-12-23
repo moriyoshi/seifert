@@ -1,0 +1,51 @@
+import { runApplyJob, runPlanJob } from "./job.js";
+import type { ApplyJob, PlanJob, RunnerContext } from "./ports.js";
+
+/**
+ * The runner container's entry point. SIGTERM (ECS stopping the task, `Executor.cancel`) and
+ * SIGINT start the graceful-stop path: Terraform gets one interrupt, then the hard stop after the
+ * cancel grace.
+ *
+ * TODO(S4): load the job record from the Store and write progress and the report back.
+ * TODO(S5): fetch the pinned source through the Source port.
+ * TODO(S6): the Blob, Vault and session wiring (plan and target roles), and the executor's way of
+ * passing the job ID; TODO(S9): the Lambda runtime API loop for the Lambda executor.
+ */
+
+interface Wiring {
+  job: PlanJob | ApplyJob;
+  context: RunnerContext;
+}
+
+async function wire(_controller: AbortController): Promise<Wiring> {
+  throw new Error(
+    "the runner's job loading and ports are wired in S4 to S6; nothing to run yet",
+  );
+}
+
+async function main(): Promise<number> {
+  const controller = new AbortController();
+  for (const signal of ["SIGTERM", "SIGINT"] as const)
+    process.once(signal, () => controller.abort());
+  const { job, context } = await wire(controller);
+  const report =
+    job.kind === "plan"
+      ? await runPlanJob(job, context)
+      : await runApplyJob(job, context);
+  process.stdout.write(
+    `${JSON.stringify({ status: report.status, issues: report.issues })}\n`,
+  );
+  return report.status === "FAILED" ? 1 : 0;
+}
+
+main().then(
+  (code) => {
+    process.exitCode = code;
+  },
+  (error: unknown) => {
+    process.stderr.write(
+      `seifert-runner: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+    process.exitCode = 2;
+  },
+);

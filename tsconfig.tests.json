@@ -26,7 +26,8 @@
       ],
       "@moriyoshi/seifert-signer-aws-kms/deployment": [
         "packages/adapters/signer-aws-kms/src/deployment.ts"
-      ]
+      ],
+      "@moriyoshi/seifert-runner": ["packages/runner/src/index.ts"]
     }
   },
   "include": ["packages/core/src/**/*.ts", "packages/http/src/**/*.ts"]

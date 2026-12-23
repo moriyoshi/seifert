@@ -14,3 +14,4 @@ infra/generated/
 
 .DS_Store
 Thumbs.db
+packages/runner/bundle/

@@ -11,6 +11,9 @@
       "path": "./packages/http"
     },
     {
+      "path": "./packages/runner"
+    },
+    {
       "path": "./packages/testing"
     },
     {

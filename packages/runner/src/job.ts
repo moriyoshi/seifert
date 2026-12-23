@@ -1,0 +1,731 @@
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { join, relative, resolve, sep } from "node:path";
+import {
+  analyzeProvisioners,
+  type ChangeScope,
+  type ChangeSummary,
+  checkLockedProviders,
+  checkPlanProviders,
+  checkSelectedProviders,
+  type ExcludedChange,
+  type ExclusionOptions,
+  type ExclusionOutcome,
+  type ExclusionWarning,
+  effectiveAllowList,
+  evaluateChangeWindows,
+  evaluatePlanPreconditions,
+  exclusionOptionsFromScan,
+  extendExclusion,
+  type FingerprintKey,
+  type LockedProvider,
+  mergePreconditions,
+  mergeProvisionerMode,
+  type Plan,
+  type Preconditions,
+  type ProvisionerPolicy,
+  parseConstraints,
+  parseLockFile,
+  parsePlan,
+  parseVersion,
+  planFingerprint,
+  providerObligations,
+  type SourceScanIssue,
+  satisfiesConstraints,
+  scanCoverageIssues,
+  scanModuleSources,
+  summarizeChanges,
+  verifyTargetedPlan,
+} from "@moriyoshi/seifert-core";
+import { startCredentialsEndpoint } from "./credentials-endpoint.js";
+import { loadModuleSources } from "./module-sources.js";
+import type {
+  ApplyJob,
+  ArtifactPointer,
+  PlanJob,
+  RunnerContext,
+  RunnerStack,
+} from "./ports.js";
+import { SecretScanner } from "./redaction.js";
+import { type CommandResult, TerraformDriver } from "./terraform.js";
+
+/**
+ * The job program (ARCHITECTURE.md, "Runner"): for a plan, pre-init checks, `init`, `plan`, the
+ * provider and provisioner checks with a targeted re-plan where needed, the plan-phase
+ * preconditions, fingerprints and artifacts; for an apply, the same pre-init checks, then the
+ * saved plan's hash, the plan-phase checks again, the fingerprints, and `apply`.
+ *
+ * The runner reports a status; status transitions on the job record belong to the orchestrator.
+ */
+
+export type RunnerStatus =
+  | "PLANNED"
+  | "NO_APPLICABLE_CHANGES"
+  | "SUCCEEDED"
+  | "PRECONDITION_FAILED"
+  | "FAILED"
+  | "TIMED_OUT"
+  | "CANCELLED";
+
+export interface RunnerIssue {
+  path: string;
+  message: string;
+}
+
+export interface RunnerCheck {
+  path: string;
+  passed: boolean;
+  message: string;
+}
+
+export type RunnerWarning =
+  | ExclusionWarning
+  /** The source scan could not be used, so exclusion stayed at its most conservative. */
+  | { kind: "source-scan"; issues: SourceScanIssue[] };
+
+export interface PlanRecord {
+  /** SHA-256 of `plan.bin`, hex. */
+  sha256: string;
+  /** SHA-256 of the plan JSON, hex. */
+  jsonSha256: string;
+  fingerprint: string;
+  obligationFingerprints: Record<string, string>;
+  summary: ChangeSummary;
+  terraformVersion: string;
+  /** Obligations the plan requires because of the providers or provisioner exceptions it uses. */
+  requiredObligations: string[];
+  exclusion?: { round: number; targets: string[]; excluded: ExcludedChange[] };
+}
+
+export interface RunnerReport {
+  status: RunnerStatus;
+  issues: RunnerIssue[];
+  checks: RunnerCheck[];
+  warnings: RunnerWarning[];
+  /** After a timeout or cancellation: whether Terraform may still hold the state lock. */
+  lock?: { mayBeHeld: boolean; id?: string };
+  artifacts: ArtifactPointer[];
+  plan?: PlanRecord;
+}
+
+class Stop extends Error {
+  constructor(
+    readonly status: RunnerStatus,
+    readonly issues: RunnerIssue[],
+    readonly lock?: { mayBeHeld: boolean; id?: string },
+  ) {
+    super(issues.map((i) => `${i.path}: ${i.message}`).join("; ") || status);
+  }
+}
+
+const refuse = (issues: RunnerIssue[]) =>
+  new Stop("PRECONDITION_FAILED", issues);
+const sha256 = (data: Uint8Array | string) =>
+  createHash("sha256").update(data).digest("hex");
+
+function inside(path: string, root: string): boolean {
+  const rel = relative(root, path);
+  return (
+    rel === "" ||
+    (!rel.startsWith(`..${sep}`) && rel !== ".." && !rel.startsWith(sep))
+  );
+}
+
+/** Turn a failed Terraform command into the job's outcome. */
+function commandStop(result: CommandResult): Stop {
+  const lock =
+    result.lockMayBeHeld || result.lockId
+      ? {
+          mayBeHeld: result.lockMayBeHeld,
+          ...(result.lockId ? { id: result.lockId } : {}),
+        }
+      : undefined;
+  if (result.redaction)
+    return new Stop(
+      "FAILED",
+      [
+        {
+          path: "output",
+          message: `terraform ${result.command} output matched the ${result.redaction.pattern} pattern at offset ${result.redaction.offset}; the rest of its output was withheld`,
+        },
+      ],
+      lock,
+    );
+  const { supervised } = result;
+  if (supervised.timedOut)
+    return new Stop(
+      "TIMED_OUT",
+      [
+        {
+          path: "deadline",
+          message: `terraform ${result.command} reached the ${supervised.abrupt ? "hard" : "soft"} deadline`,
+        },
+      ],
+      lock ?? { mayBeHeld: false },
+    );
+  if (supervised.cancelled)
+    return new Stop(
+      "CANCELLED",
+      [
+        {
+          path: "cancel",
+          message: `terraform ${result.command} was cancelled`,
+        },
+      ],
+      lock ?? { mayBeHeld: false },
+    );
+  return new Stop(
+    "FAILED",
+    [
+      {
+        path: `terraform.${result.command}`,
+        message: `terraform ${result.command} exited with ${supervised.exitCode ?? supervised.signal}`,
+      },
+    ],
+    lock,
+  );
+}
+
+interface Prepared {
+  driver: TerraformDriver;
+  scanner: SecretScanner;
+  scratch: string;
+  merged: Preconditions;
+  policy: ProvisionerPolicy;
+  locked: LockedProvider[];
+  allow: ReturnType<typeof effectiveAllowList>;
+  terraformVersion: string;
+  /** Exclusion options from the source scan, or `undefined` when the scan cannot be used. */
+  scanned:
+    | { ok: true; scan: Parameters<typeof exclusionOptionsFromScan>[0] }
+    | { ok: false; issues: SourceScanIssue[] };
+  checks: RunnerCheck[];
+  warnings: RunnerWarning[];
+  log: string[];
+}
+
+async function run<T extends PlanJob | ApplyJob>(
+  job: T,
+  context: RunnerContext,
+  body: (
+    prepared: Prepared,
+  ) => Promise<Omit<RunnerReport, "checks" | "warnings">>,
+): Promise<RunnerReport> {
+  const checks: RunnerCheck[] = [];
+  const warnings: RunnerWarning[] = [];
+  const log: string[] = [];
+  const artifacts: ArtifactPointer[] = [];
+  let report: Omit<RunnerReport, "checks" | "warnings">;
+  let base: string | undefined;
+  let endpoint:
+    | Awaited<ReturnType<typeof startCredentialsEndpoint>>
+    | undefined;
+  try {
+    const prepared = await prepare(
+      job,
+      context,
+      checks,
+      warnings,
+      log,
+      async (dir) => {
+        base = dir;
+      },
+    );
+    endpoint = prepared.endpoint;
+    report = await body(prepared.prepared);
+  } catch (error) {
+    if (!(error instanceof Stop)) throw error;
+    report = {
+      status: error.status,
+      issues: error.issues,
+      artifacts: [],
+      ...(error.lock ? { lock: error.lock } : {}),
+    };
+  } finally {
+    await endpoint?.close();
+    if (base) await rm(base, { recursive: true, force: true });
+  }
+  if (log.length)
+    artifacts.push(
+      await context.artifacts.put(
+        "terraform.log",
+        new TextEncoder().encode(log.join("")),
+        "text/plain; charset=utf-8",
+      ),
+    );
+  return {
+    ...report,
+    checks,
+    warnings,
+    artifacts: [...report.artifacts, ...artifacts],
+  };
+}
+
+async function prepare(
+  job: PlanJob | ApplyJob,
+  context: RunnerContext,
+  checks: RunnerCheck[],
+  warnings: RunnerWarning[],
+  log: string[],
+  created: (dir: string) => Promise<void>,
+): Promise<{
+  prepared: Prepared;
+  endpoint: Awaited<ReturnType<typeof startCredentialsEndpoint>>;
+}> {
+  const stack: RunnerStack = job.stack;
+  const progress = (step: string, message: string) =>
+    context.progress?.({ step, message });
+  // TODO(S8): several slots need per-alias credentials; the mechanism awaits a decision
+  // (ARCHITECTURE.md, "Runner"). Until then a stack has at most one slot.
+  if ((stack.credentials?.slots.length ?? 0) > 1)
+    throw refuse([
+      {
+        path: "stack.credentials.slots",
+        message:
+          "more than one credential slot is not supported until the multi-slot mechanism is decided",
+      },
+    ]);
+  const { merged, issues } = mergePreconditions(
+    stack.preconditions ?? {},
+    job.request?.preconditions,
+  );
+  const mode = mergeProvisionerMode(
+    stack.provisioners.mode,
+    job.request?.provisionerMode,
+  );
+  if (issues.length || mode.issues.length)
+    throw refuse([...issues, ...mode.issues]);
+  const now = context.now();
+  if (!(job.deadline > now) || !(job.graceMs >= 0))
+    throw new Stop("FAILED", [
+      {
+        path: "deadline",
+        message: "the job's deadline has passed or its grace is negative",
+      },
+    ]);
+  // TODO(S4)/TODO(S6): caller identity, source SHA, NEEDS_ATTENTION and required job tags are
+  // checked where the job record and sessions live.
+  const windows = evaluateChangeWindows(merged.changeWindows, {
+    phase: job.kind,
+    start: now,
+    deadline: job.deadline,
+  });
+  checks.push(...windows.results);
+  if (!windows.passed)
+    throw refuse(
+      windows.results
+        .filter((r) => !r.passed)
+        .map(({ path, message }) => ({ path, message })),
+    );
+
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(job.jobId))
+    throw new Stop("FAILED", [{ path: "jobId", message: "malformed job ID" }]);
+  await mkdir(context.workRoot, { recursive: true, mode: 0o700 });
+  const base = await mkdtemp(join(context.workRoot, `job-${job.jobId}-`));
+  await created(base);
+  const sourceRoot = join(base, "source");
+  const scratch = join(base, "scratch");
+  await mkdir(sourceRoot, { mode: 0o700 });
+  await mkdir(scratch, { mode: 0o700 });
+  progress("source", "fetching the pinned source");
+  await context.fetchSource(sourceRoot);
+  const rootDir = resolve(sourceRoot, stack.path);
+  if (!inside(rootDir, sourceRoot))
+    throw refuse([
+      { path: "stack.path", message: "the stack's path leaves its source" },
+    ]);
+
+  const scanner = new SecretScanner();
+  for (const secret of context.knownSecrets ?? [])
+    scanner.addKnownValue(secret.name, secret.value);
+  const endpoint = await startCredentialsEndpoint({
+    provider: context.credentials,
+    now: context.now,
+    onServe: (credentials) => {
+      scanner.addKnownValue(
+        "aws-secret-access-key",
+        credentials.secretAccessKey,
+      );
+      if (credentials.sessionToken)
+        scanner.addKnownValue("aws-session-token", credentials.sessionToken);
+      scanner.addKnownValue("aws-access-key-id", credentials.accessKeyId);
+    },
+  });
+  try {
+    scanner.addKnownValue("credentials-endpoint-token", endpoint.token);
+    const driver = await TerraformDriver.prepare({
+      terraform: context.terraform,
+      workDir: rootDir,
+      scratchDir: scratch,
+      providerMirror: context.providerMirror,
+      inheritedEnv: context.inheritedEnv,
+      credentials: endpoint,
+      ...(stack.region ? { region: stack.region } : {}),
+      scanner,
+      deadlines: {
+        soft: Math.max(now, job.deadline - job.graceMs),
+        hard: job.deadline,
+      },
+      ...(context.signal ? { signal: context.signal } : {}),
+      now: context.now,
+      ...(context.killGraceMs === undefined
+        ? {}
+        : { killGraceMs: context.killGraceMs }),
+      log: ({ command, stream, text }) => {
+        log.push(
+          stream === "stderr"
+            ? text.replace(/^/gm, `[${command} stderr] `)
+            : text,
+        );
+      },
+    });
+
+    // Pre-init: the lock file and its providers, the Terraform version.
+    let lockText: string;
+    try {
+      lockText = await readFile(join(rootDir, ".terraform.lock.hcl"), "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      throw refuse([
+        {
+          path: "lockFile",
+          message:
+            ".terraform.lock.hcl is missing from the stack's root module",
+        },
+      ]);
+    }
+    const lockFile = parseLockFile(lockText);
+    if (!lockFile.ok)
+      throw refuse([{ path: "lockFile", message: lockFile.error }]);
+    const allow = effectiveAllowList(stack.providers?.allow ?? []);
+    const lockedIssues = checkLockedProviders(lockFile.providers, allow);
+    if (lockedIssues.length) throw refuse(lockedIssues);
+    const before = await driver.version();
+    if (!before.version) throw commandStop(before.result);
+    const constraints = parseConstraints(stack.terraformVersion);
+    const binary = parseVersion(before.version.terraformVersion);
+    if ("error" in constraints)
+      throw refuse([
+        { path: "stack.terraformVersion", message: constraints.error },
+      ]);
+    if (!binary || !satisfiesConstraints(binary, constraints))
+      throw refuse([
+        {
+          path: "stack.terraformVersion",
+          message: `the runner's Terraform ${before.version.terraformVersion} does not satisfy ${stack.terraformVersion}`,
+        },
+      ]);
+
+    progress("init", "terraform init");
+    const init = await driver.init();
+    if (!init.ok) throw commandStop(init);
+    const after = await driver.version();
+    if (!after.version) throw commandStop(after.result);
+    const selectedIssues = checkSelectedProviders(
+      after.version.providerSelections,
+      allow,
+    );
+    if (selectedIssues.length) throw refuse(selectedIssues);
+    if (!(await driver.backendType()) && !context.unsafeAllowLocalBackend)
+      throw refuse([
+        {
+          path: "backend",
+          message: "the stack uses local state; a remote backend is required",
+        },
+      ]);
+
+    // The source scan for removed blocks and provisioner timing (checked against the plan later).
+    const sources = await loadModuleSources({
+      rootDir,
+      sourceRoot,
+      dataDir: driver.dataDir,
+    });
+    const scanned = sources.ok ? scanModuleSources(sources.modules) : sources;
+    return {
+      endpoint,
+      prepared: {
+        driver,
+        scanner,
+        scratch,
+        merged,
+        policy: { ...stack.provisioners, mode: mode.mode },
+        locked: lockFile.providers,
+        allow,
+        terraformVersion: after.version.terraformVersion,
+        scanned,
+        checks,
+        warnings,
+        log,
+      },
+    };
+  } catch (error) {
+    await endpoint.close();
+    throw error;
+  }
+}
+
+/** `show -json` a plan file and parse it. */
+async function readPlan(
+  prepared: Prepared,
+  planFile: string,
+): Promise<{ plan: Plan; json: string }> {
+  const shown = await prepared.driver.show(planFile);
+  if (!shown.ok || shown.stdout === undefined) throw commandStop(shown);
+  let json: unknown;
+  try {
+    json = JSON.parse(shown.stdout);
+  } catch {
+    throw new Stop("FAILED", [
+      { path: "plan", message: "terraform show -json did not print JSON" },
+    ]);
+  }
+  const parsed = parsePlan(json);
+  if (!parsed.ok)
+    throw refuse(
+      parsed.issues.map((i) => ({
+        path: `plan.${i.path}`,
+        message: i.message,
+      })),
+    );
+  const providerIssues = checkPlanProviders(parsed.plan, prepared.allow);
+  if (providerIssues.length) throw refuse(providerIssues);
+  return { plan: parsed.plan, json: shown.stdout };
+}
+
+/** Exclusion options from the scan when it covers the plan; otherwise a warning and none. */
+function scanOptions(prepared: Prepared, plan: Plan): ExclusionOptions {
+  const issues = prepared.scanned.ok
+    ? scanCoverageIssues(prepared.scanned.scan, plan)
+    : prepared.scanned.issues;
+  if (prepared.scanned.ok && !issues.length)
+    return exclusionOptionsFromScan(prepared.scanned.scan);
+  if (!prepared.warnings.some((w) => w.kind === "source-scan"))
+    prepared.warnings.push({ kind: "source-scan", issues });
+  return {};
+}
+
+function exclusionIssues(
+  outcome: Extract<ExclusionOutcome, { outcome: "rejected" }>,
+): RunnerIssue[] {
+  return outcome.issues.map((i) => ({
+    path: `provisioners[${JSON.stringify(i.address)}]`,
+    message: i.message,
+  }));
+}
+
+function preconditionChecks(prepared: Prepared, plan: Plan): void {
+  const evaluated = evaluatePlanPreconditions(plan, prepared.merged.plan);
+  prepared.checks.push(
+    ...evaluated.results.map(({ path, passed, message }) => ({
+      path,
+      passed,
+      message,
+    })),
+  );
+  if (!evaluated.passed)
+    throw refuse(
+      evaluated.results
+        .filter((r) => !r.passed)
+        .map(({ path, message }) => ({ path, message })),
+    );
+}
+
+async function fingerprints(
+  plan: Plan,
+  key: FingerprintKey,
+  obligations: readonly { id: string; scope: ChangeScope }[],
+): Promise<{
+  fingerprint: string;
+  obligationFingerprints: Record<string, string>;
+}> {
+  const obligationFingerprints: Record<string, string> = {};
+  for (const obligation of obligations)
+    obligationFingerprints[obligation.id] = await planFingerprint(
+      plan,
+      key,
+      obligation.scope,
+    );
+  return {
+    fingerprint: await planFingerprint(plan, key, "all"),
+    obligationFingerprints,
+  };
+}
+
+/** Refuse an artifact that contains a credential pattern or a known secret. */
+function scanArtifact(prepared: Prepared, name: string, text: string): void {
+  const finding = prepared.scanner.scan(text);
+  if (finding)
+    throw new Stop("FAILED", [
+      {
+        path: `artifacts.${name}`,
+        message: `matched the ${finding.pattern} pattern at offset ${finding.offset}; not stored`,
+      },
+    ]);
+}
+
+export function runPlanJob(
+  job: PlanJob,
+  context: RunnerContext,
+): Promise<RunnerReport> {
+  return run(job, context, async (prepared) => {
+    const { driver, scratch } = prepared;
+    let varFile: string | undefined;
+    if (job.variables) {
+      varFile = join(scratch, "variables.tfvars.json");
+      await writeFile(varFile, JSON.stringify(job.variables), { mode: 0o600 });
+    }
+    const planOnce = async (out: string, targets?: readonly string[]) => {
+      const result = await driver.plan({
+        out,
+        lock: job.lock,
+        lockTimeoutSec: job.lockTimeoutSec,
+        ...(targets ? { targets } : {}),
+        ...(varFile ? { varFile } : {}),
+      });
+      if (!result.ok) throw commandStop(result);
+      return readPlan(prepared, out);
+    };
+    context.progress?.({ step: "plan", message: "terraform plan" });
+    const analysisFile = join(scratch, "analysis.tfplan");
+    const full = await planOnce(analysisFile);
+    const options = scanOptions(prepared, full.plan);
+    let outcome = analyzeProvisioners(full.plan, prepared.policy, options);
+    let final = full;
+    let planFile = analysisFile;
+    let exclusion: PlanRecord["exclusion"];
+    for (;;) {
+      if (outcome.outcome === "rejected")
+        throw refuse(exclusionIssues(outcome));
+      if (outcome.outcome === "no-applicable-changes") {
+        prepared.warnings.push(...outcome.warnings);
+        return { status: "NO_APPLICABLE_CHANGES", issues: [], artifacts: [] };
+      }
+      if (outcome.outcome === "clean") break;
+      context.progress?.({
+        step: "plan",
+        message: `targeted re-plan, round ${outcome.round}`,
+      });
+      planFile = join(scratch, "plan.tfplan");
+      const targeted = await planOnce(planFile, outcome.targets);
+      const verification = verifyTargetedPlan(
+        outcome,
+        targeted.plan,
+        prepared.policy,
+        options,
+      );
+      if (verification.ok) {
+        prepared.warnings.push(...outcome.warnings);
+        exclusion = {
+          round: outcome.round,
+          targets: outcome.targets,
+          excluded: outcome.excluded,
+        };
+        final = targeted;
+        break;
+      }
+      outcome = extendExclusion(full.plan, outcome, verification, options);
+    }
+    preconditionChecks(prepared, final.plan);
+    const prints = await fingerprints(
+      final.plan,
+      context.fingerprintKey,
+      job.obligations,
+    );
+    scanArtifact(prepared, "plan.json", final.json);
+    const planBytes = new Uint8Array(await readFile(planFile));
+    const required = new Set(
+      providerObligations(prepared.locked, prepared.allow),
+    );
+    for (const id of outcome.requiredObligations) required.add(id);
+    const artifacts = [
+      await context.artifacts.put(
+        "plan.bin",
+        planBytes,
+        "application/octet-stream",
+      ),
+      await context.artifacts.put(
+        "plan.json",
+        new TextEncoder().encode(final.json),
+        "application/json",
+      ),
+    ];
+    return {
+      status: "PLANNED",
+      issues: [],
+      artifacts,
+      plan: {
+        sha256: sha256(planBytes),
+        jsonSha256: sha256(final.json),
+        ...prints,
+        summary: summarizeChanges(final.plan.resource_changes),
+        terraformVersion: prepared.terraformVersion,
+        requiredObligations: [...required].sort(),
+        ...(exclusion ? { exclusion } : {}),
+      },
+    };
+  });
+}
+
+export function runApplyJob(
+  job: ApplyJob,
+  context: RunnerContext,
+): Promise<RunnerReport> {
+  return run(job, context, async (prepared) => {
+    const planBytes = await context.fetchPlanFile(job.planId);
+    if (sha256(planBytes) !== job.plan.sha256)
+      throw refuse([
+        {
+          path: "plan.sha256",
+          message: "the saved plan does not match the plan record's hash",
+        },
+      ]);
+    const planFile = join(prepared.scratch, "plan.tfplan");
+    await writeFile(planFile, planBytes, { mode: 0o600 });
+    const { plan } = await readPlan(prepared, planFile);
+    // The plan-phase checks again, so a tightened policy still applies.
+    const outcome = analyzeProvisioners(
+      plan,
+      prepared.policy,
+      scanOptions(prepared, plan),
+    );
+    if (outcome.outcome === "rejected") throw refuse(exclusionIssues(outcome));
+    if (outcome.outcome !== "clean")
+      throw refuse([
+        {
+          path: "provisioners",
+          message:
+            "the saved plan has changes that would run prohibited provisioners",
+        },
+      ]);
+    preconditionChecks(prepared, plan);
+    const prints = await fingerprints(
+      plan,
+      context.fingerprintKey,
+      job.plan.obligations,
+    );
+    if (prints.fingerprint !== job.plan.fingerprint)
+      throw refuse([
+        {
+          path: "plan.fingerprint",
+          message: "the saved plan's changes differ from the approved ones",
+        },
+      ]);
+    for (const [id, fingerprint] of Object.entries(
+      job.plan.obligationFingerprints,
+    ))
+      if (prints.obligationFingerprints[id] !== fingerprint)
+        throw refuse([
+          {
+            path: `plan.obligationFingerprints.${id}`,
+            message: "the obligation's changes differ from the approved ones",
+          },
+        ]);
+    context.progress?.({ step: "apply", message: "terraform apply" });
+    const applied = await prepared.driver.apply({
+      planFile,
+      lockTimeoutSec: job.lockTimeoutSec,
+    });
+    if (!applied.ok) throw commandStop(applied);
+    return { status: "SUCCEEDED", issues: [], artifacts: [] };
+  });
+}
