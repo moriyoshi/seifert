@@ -19,6 +19,12 @@ Forked so far:
 - `packages/infra-gen` (from `packages/infra-gen`)
 - `packages/testing/src/token-signer-contract.ts`, `fake-kms.ts` (from `packages/testing/src`, AWS parts only)
 - `packages/adapters/signer-aws-kms`, `packages/adapters/signer-secret` (from `packages/adapters`)
+- `packages/core/src/auth-settings.ts` and `claims.ts` (from `packages/core/src/auth-settings.ts`), with
+  `grants.test.ts` (from `packages/core/src/grants.test.ts`)
+- `packages/http/src/jwt.ts`, `identity-proxy.ts`, `auth.ts` (from `packages/http/src`), with `jwt.test.ts`
+  (from `packages/testing/src/auth-jwt.test.ts`), `auth.test.ts` (adapted from
+  `packages/testing/src/auth-api.test.ts` and `auth-issuers.test.ts`) and `test-support/jwt-fixtures.ts` (from
+  `packages/testing/src/jwt-fixtures.ts`)
 - `infra/modules/aws/{lambda-app,dynamodb,s3,kms-signing-key,alb-lambda-target,static-site,private-network}` and
   `infra/modules/aws/output-shapes.json` (from `infra/modules/aws`, unchanged apart from provenance headers; the
   shapes file is trimmed to these modules)

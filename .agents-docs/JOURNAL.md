@@ -137,3 +137,81 @@ The user confirmed the S1 open items:
 - The `removed`-block and provisioner-`when` source scan stays in S3 (already in the milestone table).
 - The job events `gate.opened`, `apply.queued`, `plan.applied` are accepted and now listed in ARCHITECTURE.md.
 - `maxDestroy` keeps counting deletes plus replaces.
+
+## 2026-12-23 — S2: auth
+
+Built:
+
+- `packages/core`: `auth-settings.ts` (forked: issuers, presets, grants, proxy settings, parsing with dotted
+  setting paths in `AuthSettingsError`, `authSettingsIssues` for the deployment config), `claims.ts` (forked:
+  claim paths and the type-strict matcher), `authorization.ts` (scopes, implications, `accessFor`, `authorize`,
+  `stacksAllowing`, `sourceShaAllowed`), `principal.ts` (`Principal`, `canonicalIdOf`, `actorOf`), and the
+  verification side of the `seifert` preset in `seifert-jwt.ts` (`seifertIssuer`, `seifertTokenClaimsSchema`).
+- `packages/http` (`@moriyoshi/seifert-http`, Web-standard, depends on core only): `jwt.ts` (forked verifier and
+  key sources, plus ES384), `identity-proxy.ts` (forked presets, plus `aws-verified-access`), `auth.ts` (forked
+  authenticator with an `api` and a `dashboard` entry point, CSRF). No Hono yet: nothing in S2 routes requests.
+- The deployment config takes top-level `issuers` and `proxyAuth`; `validateDeployment` reports their problems
+  with the setting's path. A config reference must be a declared variable or a runtime environment value; the
+  only module output allowed is `signerPublicJwks()` as a seifert issuer's `jwks`, and only with a signer.
+
+Decisions where ARCHITECTURE.md was silent (conservative):
+
+- **Grants, actors and canonical ID rules are per source**, as in errtraq: `issuers[i].grants`, `.actors`,
+  `.canonicalId` and the same three on `proxyAuth`. ARCHITECTURE.md shows a bare `grants:` list and calls
+  `actors` deployment config; a deployment-wide list would let one issuer's claims (a GitLab namespace anyone can
+  create, say) satisfy rules written for another's.
+- **Actor rules: the first matching rule in list order wins; no match is `unknown`.** Order-independent
+  alternatives (conflict means `unknown`, or "most restrictive wins") cannot express the common "agents first,
+  everyone else in the IdP is human" with exact matches and no negation. A rule may assign `unknown` to carve a
+  principal out ahead of a broader rule. The `github-actions` and `gitlab` presets default to one rule,
+  `{ claim: iss, value: <issuer>, actor: workload }`; explicit `actors` replace it. No other source has a default.
+- **`canonicalId` rules** are `{ type: "email", claim?, verified? }` giving `email:<NFC, lowercased address>`
+  only for a verified address (`verified` claim `true`, or a proxy with `assumeEmailVerified`), or
+  `{ type: "claim", claim, prefix }` giving `<prefix><value>` for a non-empty string or safe integer. The prefix is
+  a lowercase namespace and a colon (`gha:repo/`) and may not be `email:`, so no claim rule can forge an email ID.
+  Defaults: `github-actions` `gha:repo/<repository_id>`, `gitlab` `gitlab:project/<project_id>`, `seifert` the `sub`
+  as is (it must already be a canonical ID), `google-iap` / `cloudflare-access` / `pomerium` the email rule. Every
+  other source must configure one. A missing or unusable claim is a 401; nothing falls back to `sub`.
+- **No matching grant is a 403 at authentication**, as in errtraq. Matching grants become `StackAccess` entries;
+  `authorize` unions scopes only among grants that name the stack (or `*all`), so a grant's scopes never spill
+  onto another grant's stacks. Implications are transitive (`plan:approve` reaches `stack:read`).
+- `stacks` entries are exact names matching `STACK_NAME` (errtraq's slug shape, pending the registry in S4) or
+  `*all` alone. Claim path segments `__proto__`, `constructor` and `prototype` are refused in configuration.
+- **Entry points.** The API refuses any request carrying a proxy assertion header (every preset's and the
+  configured one) before looking at the Bearer token. The dashboard reads the configured assertion first; a failed
+  assertion is final; any `Authorization` header is then refused, even beside a valid assertion; with
+  `proxyTrusted: false` it answers 401 without reading the assertion. Each entry point refuses to start without
+  the settings it needs.
+- **The seifert preset**: issuer `seifert:<deployment name>` and nothing else, inline `jwks` required (in a
+  deployment: `signerPublicJwks()`), ES256 only, audience `seifert` by default, lifetime capped at 24 h (default
+  1 h), grants from the issuer like any other (errtraq took them from the token). The claim set is strict:
+  `iss`, `sub` (a canonical ID), `aud` (a string), `iat`, optional `nbf`, `exp`, `jti`; anything else is refused.
+- Unsigned identity headers, the `supabase` preset and the deprecated `oidc` setting are not forked.
+- `aws-alb` with an `audience` is refused: errtraq accepted it and silently did not check it.
+
+`aws-verified-access`, designed without consulting the documentation (to be verified, see TODO S6/S10):
+
+- Header `x-amzn-ava-user-context`, ES384 (P-384), keys as PEM from
+  `https://public-keys.prod.verified-access.<region>.amazonaws.com/<kid>`, encoded and checked like the ALB token
+  (lenient base64, `exp` from the header when the payload has none, lifetime cap 600 s).
+- `signer` is required and compared exactly with the header's `signer` field. Unsure whether AWS puts the instance
+  ARN or the instance ID there, so whatever is configured must match. The key URL's region comes from `region`,
+  else from a signer of the form `arn:aws:ec2:<region>:<account>:verified-access-instance/vai-...`, else
+  validation refuses it; `keyUrl` overrides the URL entirely.
+- `issuer` and `audience` are checked only when configured. No canonical ID default: the payload layout depends
+  on the trust provider (an OIDC provider's claims, or Identity Center's nested `user` object), so the rule is
+  explicit; the email rule takes nested `claim` / `verified` paths for that reason.
+- Signatures must be raw `r||s` (JOSE); a DER signature would fail closed.
+
+Found underspecified in ARCHITECTURE.md:
+
+- Where `grants` and `actors` live (deployment-wide or per issuer) and the actor rules' precedence.
+- Whether a principal without any matching grant is a 401, a 403, or authenticated with no access.
+- The canonical ID's format, the "normalized" email, and what a proxy principal's `issuer` and `subject` are
+  (Seifert uses `proxy:<preset>` and `sub`, else the canonical ID).
+- Whether workload principals (CI tokens) count as actors that can approve; S7 should decide with the quorum rules.
+- The repository layout calls `http` "Hono apps"; S2 needed no Hono, it arrives with the first app (S6).
+
+Verified: `pnpm typecheck`, `pnpm lint` (biome and the layering check, which also covers `packages/http`; a
+probe importing `node:fs/promises` and `Buffer` there was reported), `pnpm test` (28 files, 366 tests, 121 of them
+new), `pnpm build` all exit 0.
