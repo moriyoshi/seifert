@@ -10,6 +10,7 @@
  */
 import type { Job, JobStatus } from "./job-state.js";
 import type { Actor, PrincipalKind } from "./principal.js";
+import type { GeneratorRecord, PinnedSource } from "./sources.js";
 import { type PlansMode, SLOT_ID, STACK_NAME_RULE } from "./stack-registry.js";
 
 export type JsonValue =
@@ -50,8 +51,13 @@ export interface JobRecord extends Job {
   requester: PrincipalSnapshot;
   /** The stack's `plans` mode when the job was submitted. */
   plans: PlansMode;
-  /** The pinned source version (commit SHA or S3 `versionId`). TODO(S5): the full pinned source. */
+  /** The pinned version (commit SHA or S3 `versionId`; `pinnedVersion(source)` when pinned). */
   sha?: string;
+  /**
+   * The pinned source, resolved at submission (`Source.resolve`). An apply carries its plan's,
+   * with the tree digest the plan job recorded, which the runner checks.
+   */
+  source?: PinnedSource;
   /** For a plan or auto job, the plan it produced; for an apply job, the plan it applies. */
   planId?: string;
   /** `effectiveTimeout` in milliseconds, computed at submission (ARCHITECTURE.md, "Timeouts"). */
@@ -136,6 +142,10 @@ export interface PlanRecord {
   generation: number;
   createdAt: number;
   sha?: string;
+  /** The plan job's pinned source with the tree digest its runner recorded (`digest`). */
+  source?: PinnedSource;
+  /** The generator step that produced the planned root, when the stack has one. */
+  generator?: GeneratorRecord;
   /** SHA-256 of `plan.bin`, hex. */
   sha256: string;
   /** SHA-256 of the plan JSON, hex. */

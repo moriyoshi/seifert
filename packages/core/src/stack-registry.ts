@@ -2,14 +2,21 @@
  * The stack registry (ARCHITECTURE.md, "Stack registry"): the server-side document that defines
  * every stack Seifert manages. S4 defines the parts the scheduler and the runner read (name rule,
  * limits, `plans` mode, `terraform.version`, declared `variables`, credential slots) and validates
- * them with path-named issues. Parts owned by later slices are kept opaque and marked:
- * `source` and `generator` (TODO(S5)), `approval` (TODO(S7)), the slot fields beyond `id`
+ * them with path-named issues; S5 adds `source` and `generator` (`sources.ts`). Parts owned by
+ * later slices are kept opaque and marked: `approval` (TODO(S7)), the slot fields beyond `id`
  * (TODO(S8)).
  */
 import { z } from "zod";
 import { preconditionsSchema } from "./preconditions.js";
 import { providerAllowEntrySchema } from "./provider-allowlist.js";
 import { provisionerPolicySchema } from "./provisioner-exclusion.js";
+import {
+  type GeneratorSpec,
+  parseGenerator,
+  parseStackSource,
+  type RegistrySourceOptions,
+  type StackSource,
+} from "./sources.js";
 import {
   parseConstraints,
   parseVersion,
@@ -112,13 +119,13 @@ export const PLANS_MODES = ["serialize", "parallel", "coalesce"] as const;
 export type PlansMode = (typeof PLANS_MODES)[number];
 
 export const stackEntrySchema = z.strictObject({
-  /** TODO(S5): the source types and their resolution. `type` names a `sources` key. */
+  /**
+   * `type` names a key of the deployment's `sources`; the rest depends on that selection's kind
+   * and is parsed by `parseStackSource` (`sources.ts`).
+   */
   source: z.looseObject({ type: z.string().min(1) }),
-  /** TODO(S5): generator steps. */
-  generator: z
-    .looseObject({ tool: z.string().min(1) })
-    .nullable()
-    .optional(),
+  /** A pinned generator step, parsed by `parseGenerator`; `null` or absent for none. */
+  generator: z.unknown().optional(),
   terraform: z.strictObject({ version: z.string().min(1) }),
   /** A key of the deployment's `executors`. */
   executor: z.string().min(1),
@@ -157,8 +164,11 @@ export const stackEntrySchema = z.strictObject({
 export type StackEntry = z.output<typeof stackEntrySchema>;
 export type StackEntryInput = z.input<typeof stackEntrySchema>;
 
-export interface StackEntryView extends StackEntry {
+export interface StackEntryView
+  extends Omit<StackEntry, "source" | "generator"> {
   name: string;
+  source: StackSource;
+  generator: GeneratorSpec | null;
   maxTimeoutMs: number;
   queueTimeoutMs: number;
   backstopMarginMs?: number;
@@ -175,6 +185,13 @@ export interface RegistryOptions {
   executors?: Readonly<Record<string, { maxTimeoutSec: number }>>;
   /** The Terraform version the runner image ships; every stack's constraint must allow it. */
   terraformVersion?: string;
+  /**
+   * The deployment's `sources` by key, with each selection's kind (`registrySourceOptions`). Without
+   * it, a stack's `source.type` must itself be a kind (`github`, `s3`).
+   */
+  sources?: Readonly<Record<string, RegistrySourceOptions>>;
+  /** The generator versions the runner image ships, by tool; each stack's pin must be one of them. */
+  generators?: Readonly<Record<string, readonly string[]>>;
 }
 
 function zodIssues(error: z.ZodError, at: string): RegistryIssue[] {
@@ -227,6 +244,37 @@ export function parseStackRegistry(
     }
     const entry = parsed.data;
     const before = issues.length;
+    const source = parseStackSource(
+      entry.source,
+      `${at}.source`,
+      options.sources,
+    );
+    if (!source.ok) issues.push(...source.issues);
+    const generator = parseGenerator(
+      entry.generator,
+      `${at}.generator`,
+      options.generators,
+    );
+    if (!generator.ok) issues.push(...generator.issues);
+    if (
+      source.ok &&
+      source.source.kind !== "github" &&
+      entry.preconditions?.allowedRefs
+    )
+      issues.push({
+        path: `${at}.preconditions.allowedRefs`,
+        message: "allowedRefs apply to GitHub sources only",
+      });
+    if (
+      source.ok &&
+      source.source.kind !== "github" &&
+      entry.requireSourceShaClaim
+    )
+      issues.push({
+        path: `${at}.requireSourceShaClaim`,
+        message:
+          "applies to GitHub sources only (an S3 source has no commit SHA)",
+      });
     for (const variable of Object.keys(entry.variables))
       if (!VARIABLE_NAME.test(variable) || FORBIDDEN_KEYS.has(variable))
         issues.push({
@@ -284,9 +332,11 @@ export function parseStackRegistry(
           message: `${entry.maxTimeout} exceeds executor ${entry.executor}'s limit of ${executor.maxTimeoutSec}s`,
         });
     }
-    if (issues.length === before)
+    if (issues.length === before && source.ok && generator.ok)
       registry.set(name, {
         ...entry,
+        source: source.source,
+        generator: generator.generator,
         name,
         maxTimeoutMs,
         queueTimeoutMs,

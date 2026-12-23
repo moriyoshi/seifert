@@ -16,6 +16,7 @@ export * from "./provisioner-exclusion.js";
 export * from "./scheduler.js";
 export * from "./seifert-jwt.js";
 export * from "./source-scan.js";
+export * from "./sources.js";
 export * from "./stack-registry.js";
 export * from "./store.js";
 export * from "./terraform-address.js";

@@ -1750,6 +1750,7 @@ function inspect(input: unknown): {
         ownValue(sel.infra.capabilities, row.capability),
         row.purpose,
       ) === null &&
+      !sel.manifest.accessFreeCapabilities?.includes(row.capability) &&
       // A capability delivered only as a secret read has no policy output; it must name itself on
       // that secret binding.
       !sel.infra.bindings.some(

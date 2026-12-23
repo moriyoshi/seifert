@@ -1,6 +1,6 @@
 // Forked from errtraq (https://github.com/moriyoshi/errtraq) packages/core/src/ports.ts (Logger, SecretSource only)
 // at 49f7ff726f9be0533f1f8999ad5fd6e897b5d3a1. See THIRD_PARTY_NOTICES.md.
-// The `Store` port is in `store.ts` (S4). TODO(S5): `Source`; TODO(S6): `Orchestrator`, `Executor`,
+// The `Store` port is in `store.ts` (S4), the `Source` port in `sources.ts` (S5). TODO(S6): `Orchestrator`, `Executor`,
 // `Blob`, `Vault`; TODO(S7): `Notifier`; TODO(S11): `Reviewer`.
 
 export interface Logger {

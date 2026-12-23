@@ -54,6 +54,7 @@ const manifestSchema = z.strictObject({
   requires: z.array(z.enum(ENVIRONMENT_FEATURES)),
   adapterAuthorization: z.literal("secret-binding").optional(),
   childKinds: z.record(name, portKind).optional(),
+  accessFreeCapabilities: z.array(z.string().min(1)).optional(),
 });
 export const platformSchema = manifestSchema.extend({
   kind: z.literal("platform"),

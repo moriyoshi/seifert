@@ -20,6 +20,17 @@ import {
   transition,
 } from "./job-state.js";
 import type { Clock, IdGenerator } from "./ports.js";
+import {
+  GENERATOR_TOOLS,
+  type GeneratorRecord,
+  type PinnedSource,
+  pinnedVersion,
+  type Source,
+  SourceError,
+  type SourceRequest,
+  type StackSource,
+  TREE_DIGEST,
+} from "./sources.js";
 import type {
   PlansMode,
   RegistryIssue,
@@ -50,6 +61,12 @@ export interface SchedulerStack {
   /** Overrides the scheduler's `backstopMarginMs` for this stack. */
   backstopMarginMs?: number;
   variables: Readonly<Record<string, VariableDeclaration>>;
+  /**
+   * The stack's source. With one, plan and auto jobs are pinned through the `Source` port at
+   * submission; without one (scheduler tests only), the request's `sha` is taken as given.
+   */
+  source?: StackSource;
+  preconditions?: { allowedRefs?: readonly string[] };
 }
 
 export interface SchedulerOptions {
@@ -65,6 +82,8 @@ export interface SchedulerOptions {
   backstopMarginMs?: number;
   /** Reads and writes per step before it reports `contended`. Default 16. */
   maxAttempts?: number;
+  /** The deployment's `Source` ports by `sources` key, for `submit` to pin sources. */
+  sources?: Readonly<Record<string, Source>>;
 }
 
 export interface SubmitRequest {
@@ -73,8 +92,17 @@ export interface SubmitRequest {
   requester: PrincipalSnapshot;
   /** `effectiveTimeout` in milliseconds, at most the stack's `maxTimeout`. */
   timeoutMs: number;
-  /** The pinned source version (TODO(S5): resolved by the Source port). */
+  /**
+   * For a stack with a source: the commit (GitHub, with `ref`) to pin. For a stack without one
+   * (scheduler tests only): the version as given.
+   */
   sha?: string;
+  /** For a GitHub source: the ref to resolve (`refs/heads/<branch>`, `refs/tags/<tag>`). */
+  ref?: string;
+  /** For an S3 source: the archive's version, else its current one. */
+  versionId?: string;
+  /** The request's own `allowedRefs`, which may only narrow the stack's (TODO(S6): the API merges). */
+  allowedRefs?: readonly string[];
   /** For an apply: the plan to apply. */
   planId?: string;
   variables?: Record<string, JsonValue>;
@@ -94,6 +122,7 @@ export type SubmitOutcome =
       | "needs-attention"
       | "plan-not-current"
       | "plan-not-armed"
+      | "source"
       | "contended"
     >;
 
@@ -129,6 +158,10 @@ export interface PlanResult {
   fingerprint: string;
   obligationFingerprints: Record<string, string>;
   summary?: JsonValue;
+  /** The tree digest of the fetched source (`treeDigest`); required when the job has a source. */
+  sourceDigest?: string;
+  /** The generator step, when the stack has one. */
+  generator?: GeneratorRecord;
 }
 
 export interface FinishExtras {
@@ -216,15 +249,51 @@ function positionOf(key: string): number {
   return Number(key.slice(0, 15));
 }
 
+/** The plan record's source fields from a finished plan phase, checked. */
+function recordedSource(
+  job: JobRecord,
+  sourceDigest: string | undefined,
+  generator: GeneratorRecord | undefined,
+):
+  | { ok: true; fields: Pick<PlanRecord, "source" | "generator"> }
+  | Refusal<"invalid"> {
+  const invalid = (message: string) => ({
+    ok: false as const,
+    reason: "invalid" as const,
+    message,
+  });
+  const fields: Pick<PlanRecord, "source" | "generator"> = {};
+  if (job.source) {
+    if (sourceDigest === undefined || !TREE_DIGEST.test(sourceDigest))
+      return invalid("plan.completed records the source's tree digest");
+    if (job.source.digest !== undefined && job.source.digest !== sourceDigest)
+      return invalid("the plan's source digest differs from the job's");
+    fields.source = { ...job.source, digest: sourceDigest };
+  } else if (sourceDigest !== undefined)
+    return invalid("the job has no pinned source to record a digest for");
+  if (generator) {
+    if (
+      !(GENERATOR_TOOLS as readonly string[]).includes(generator.tool) ||
+      !TREE_DIGEST.test(generator.digest) ||
+      !generator.version
+    )
+      return invalid("plan.completed records a malformed generator step");
+    fields.generator = generator;
+  }
+  return { ok: true, fields };
+}
+
 export class Scheduler {
   private readonly store: Store;
   private readonly clock: Clock;
   private readonly ids: IdGenerator;
   private readonly margin: number;
   private readonly attempts: number;
+  private readonly sources: Readonly<Record<string, Source>>;
 
   constructor(options: SchedulerOptions) {
     this.store = options.store;
+    this.sources = options.sources ?? {};
     this.clock = options.clock;
     this.ids = options.ids;
     this.margin = options.backstopMarginMs ?? DEFAULT_BACKSTOP_MARGIN_MS;
@@ -283,6 +352,71 @@ export class Scheduler {
     };
   }
 
+  /**
+   * Pin a plan or auto job's source through the stack's `Source` port (ARCHITECTURE.md,
+   * "Sources"). The stack's `allowedRefs` and the request's (which may only narrow them) both apply.
+   */
+  private async resolveSource(
+    stack: SchedulerStack,
+    source: StackSource,
+    request: SubmitRequest,
+  ): Promise<
+    { ok: true; pinned: PinnedSource } | Refusal<"invalid" | "source">
+  > {
+    const port = Object.hasOwn(this.sources, source.type)
+      ? this.sources[source.type]
+      : undefined;
+    if (!port || port.kind !== source.kind)
+      return {
+        ok: false,
+        reason: "invalid",
+        message: `stack ${stack.name}'s source type ${source.type} has no ${source.kind} source configured`,
+        issues: [
+          { path: "source.type", message: `no ${source.kind} source port` },
+        ],
+      };
+    const stackRefs = stack.preconditions?.allowedRefs;
+    const requestRefs = request.allowedRefs;
+    if (stackRefs && requestRefs?.some((ref) => !stackRefs.includes(ref)))
+      return {
+        ok: false,
+        reason: "invalid",
+        message: "the request's allowedRefs may only narrow the stack's",
+        issues: [
+          {
+            path: "preconditions.allowedRefs",
+            message: "may only narrow the stack's list",
+          },
+        ],
+      };
+    const allowedRefs = requestRefs ?? stackRefs;
+    const sourceRequest: SourceRequest = {
+      ...(request.ref === undefined ? {} : { ref: request.ref }),
+      ...(request.sha === undefined ? {} : { sha: request.sha }),
+      ...(request.versionId === undefined
+        ? {}
+        : { versionId: request.versionId }),
+    };
+    try {
+      const pinned = await port.resolve(
+        source,
+        sourceRequest,
+        allowedRefs ? { allowedRefs } : {},
+      );
+      return { ok: true, pinned };
+    } catch (error) {
+      if (!(error instanceof SourceError)) throw error;
+      return {
+        ok: false,
+        reason: "source",
+        message: `${error.path}: ${error.message}`,
+        issues: [
+          { path: error.path, message: `${error.code}: ${error.message}` },
+        ],
+      };
+    }
+  }
+
   /** Submit a plan, apply or auto job (ARCHITECTURE.md, "Jobs, queueing and concurrency"). */
   async submit(request: SubmitRequest): Promise<SubmitOutcome> {
     const { stack, kind } = request;
@@ -300,6 +434,13 @@ export class Scheduler {
       issues.push({ path: "planId", message: "an apply names its plan" });
     if (kind !== "apply" && request.planId !== undefined)
       issues.push({ path: "planId", message: "only an apply names a plan" });
+    if (stack.source && kind === "apply")
+      for (const field of ["ref", "sha", "versionId"] as const)
+        if (request[field] !== undefined)
+          issues.push({
+            path: field,
+            message: "an apply reuses its plan's pinned source",
+          });
     if (issues.length)
       return {
         ok: false,
@@ -307,12 +448,19 @@ export class Scheduler {
         message: issues.map((i) => `${i.path}: ${i.message}`).join("; "),
         issues,
       };
+    let pinned: PinnedSource | undefined;
+    if (stack.source && kind !== "apply") {
+      const resolved = await this.resolveSource(stack, stack.source, request);
+      if (!resolved.ok) return resolved;
+      pinned = resolved.pinned;
+    }
     for (let attempt = 0; attempt < this.attempts; attempt++) {
       const now = this.clock.now();
       const id = this.ids.next();
       const state = await this.store.getStackState(stack.name);
       const ops: StoreOp[] = [];
-      let sha = request.sha;
+      let sha = pinned ? pinnedVersion(pinned) : request.sha;
+      let source = pinned;
       if (kind !== "plan") {
         if (state?.attention)
           return {
@@ -349,6 +497,16 @@ export class Scheduler {
             message: "an apply reuses its plan's pinned source",
           };
         sha = plan.sha;
+        if (stack.source) {
+          // The runner checks the apply's tree against the digest its plan job recorded.
+          if (!plan.source?.digest)
+            return {
+              ok: false,
+              reason: "invalid",
+              message: `plan ${plan.id} records no pinned source with a tree digest`,
+            };
+          source = plan.source;
+        }
         ops.push({ op: "checkPlan", planId: plan.id, version: plan.version });
       }
       const job: JobRecord = {
@@ -363,6 +521,7 @@ export class Scheduler {
         queueTimeoutMs: stack.queueTimeoutMs,
         ...backstopMargin(stack),
         ...(sha === undefined ? {} : { sha }),
+        ...(source === undefined ? {} : { source }),
         planId: kind === "apply" ? (request.planId as string) : this.ids.next(),
         ...(request.variables ? { variables: request.variables } : {}),
       };
@@ -781,10 +940,14 @@ export class Scheduler {
             reason: "invalid",
             message: "plan.completed records the plan",
           };
+        const { sourceDigest, generator, ...result } = extras.plan;
+        const recorded = recordedSource(job, sourceDigest, generator);
+        if (!recorded.ok) return recorded;
         ops.push({
           op: "putPlan",
           plan: {
-            ...extras.plan,
+            ...result,
+            ...recorded.fields,
             id: job.planId as string,
             stack: job.stack,
             jobId,

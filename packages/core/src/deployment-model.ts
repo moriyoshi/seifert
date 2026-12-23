@@ -116,6 +116,11 @@ export interface AdapterManifest<C = unknown> {
   adapterAuthorization?: "secret-binding";
   /** Expected port kind for each named nested selection. */
   childKinds?: Record<string, PortKind>;
+  /**
+   * Capabilities this adapter serves without any cloud access, so their `null` policy is intended
+   * on an IAM platform (the GitHub source's `fetch` uses a token the runner gets from the vault).
+   */
+  accessFreeCapabilities?: string[];
 }
 export interface PlatformManifest<C = unknown> extends AdapterManifest<C> {
   kind: "platform";
