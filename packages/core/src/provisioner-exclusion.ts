@@ -10,6 +10,7 @@ import {
   type Plan,
   type ResourceChange,
 } from "./plan-schema.js";
+import type { ScannedProvisioner, SourceScan } from "./source-scan.js";
 import { moduleInScope } from "./terraform-address.js";
 
 /**
@@ -18,12 +19,15 @@ import { moduleInScope } from "./terraform-address.js";
  *
  * What plan JSON can and cannot tell (checked against Terraform 1.15.8, plan format 1.2):
  * - A resource's `provisioners` list gives each provisioner's `type` and `expressions` only. `when`
- *   is not exposed, so a provisioner may be creation-time or destroy-time: create, replace and
- *   delete of a resource with any prohibited provisioner all count as triggering it.
+ *   is not exposed. Without a source scan a provisioner may be creation-time or destroy-time:
+ *   create, replace and delete of a resource with any prohibited provisioner all count as
+ *   triggering it. With a source scan (`source-scan.ts`) whose provisioner list for the resource
+ *   matches the plan's (same types in the same order), a creation-time provisioner triggers on
+ *   create and replace only and a destroy-time one on delete and replace only.
  * - A `removed` block, including its destroy-time provisioners, does not appear in the plan at all.
  *   A delete whose resource has no configuration may therefore run a `removed`-block provisioner.
- *   Such deletes are refused in either mode unless a source scan (TODO(S3)) states which removed
- *   addresses carry provisioners; deletes the scan names are refused, the others proceed.
+ *   Such deletes are refused in either mode unless a source scan states which removed addresses
+ *   carry provisioners; deletes the scan names are refused, the others proceed.
  */
 
 export const PROVISIONER_TYPES = ["local-exec", "remote-exec", "file"] as const;
@@ -71,11 +75,47 @@ export interface ExclusionOptions {
   /** Re-plan rounds before giving up (default 3). */
   maxRounds?: number;
   /**
-   * The result of scanning the source for `removed` blocks (TODO(S3)): configuration addresses
-   * whose `removed` block carries a provisioner. Without it, every delete of an unconfigured
-   * resource is refused.
+   * The result of scanning the source for `removed` blocks: configuration addresses whose
+   * `removed` block carries a provisioner. Without it, every delete of an unconfigured resource is
+   * refused.
    */
   removedBlockScan?: { provisionerAddresses: readonly string[] };
+  /**
+   * Each resource's provisioners with their `when`, by configuration address, from the source
+   * scan. A resource missing here, or whose list does not match the plan's by type and order, has
+   * every provisioner treated as possibly creation-time and destroy-time.
+   */
+  provisionerTiming?: ReadonlyMap<string, readonly ScannedProvisioner[]>;
+}
+
+/**
+ * Exclusion options from a successful source scan. Only pass a scan that covers the plan
+ * (`scanCoverageIssues` is empty); otherwise leave both options out.
+ */
+export function exclusionOptionsFromScan(
+  scan: SourceScan,
+): Required<Pick<ExclusionOptions, "removedBlockScan" | "provisionerTiming">> {
+  const timing = new Map<string, readonly ScannedProvisioner[]>();
+  for (const [address, resource] of scan.resources)
+    if (resource.provisioners) timing.set(address, resource.provisioners);
+  return {
+    removedBlockScan: {
+      provisionerAddresses: [
+        ...new Set(
+          scan.removed
+            .filter((block) => block.provisioners.length)
+            .map((block) => block.address),
+        ),
+      ].sort(),
+    },
+    provisionerTiming: timing,
+  };
+}
+
+/** Whether a provisioner with this `when` runs for a change of this kind. */
+function triggers(kind: ChangeKind, when: ScannedProvisioner["when"]): boolean {
+  if (kind === "replace" || when === "unknown") return true;
+  return when === "create" ? kind === "create" : kind === "delete";
 }
 
 export interface ExclusionIssue {
@@ -164,12 +204,18 @@ function analyse(
       continue;
     }
     const exception = policy.allow.find((entry) => entry.address === address);
-    const types = (config.provisioners ?? [])
+    const planned = config.provisioners ?? [];
+    const timing = options.provisionerTiming?.get(address);
+    const matched =
+      timing?.length === planned.length &&
+      timing.every((p, i) => p.type === planned[i]?.type);
+    const running = planned.filter((_, i) =>
+      triggers(kind, matched ? (timing?.[i]?.when ?? "unknown") : "unknown"),
+    );
+    const types = running
       .map((p) => p.type)
       .filter((type) => !exception?.types.includes(type));
-    const excepted = (config.provisioners ?? []).some((p) =>
-      exception?.types.includes(p.type),
-    );
+    const excepted = running.some((p) => exception?.types.includes(p.type));
     if (excepted && exception?.requireObligation)
       analysis.requiredObligations.add(exception.requireObligation);
     if (types.length)

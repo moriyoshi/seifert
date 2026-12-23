@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { changeWindowsSchema, mergeChangeWindows } from "./change-windows.js";
 import {
   type ChangeKind,
   changeKind,
@@ -52,13 +53,15 @@ export const planPreconditionsSchema = z.strictObject({
 
 /**
  * Preconditions from the stack config or a request. A request may only tighten the stack's:
- * see `mergePreconditions`. Change windows are not modelled yet (TODO(S3)).
+ * see `mergePreconditions`.
  */
 export const preconditionsSchema = z.strictObject({
   /** Git refs a job may use; exact matches. */
   allowedRefs: z.array(z.string().min(1)).min(1).optional(),
   /** Tags every job must carry. */
   requiredJobTags: z.array(z.string().min(1)).optional(),
+  /** Change window policies; all must hold (see `change-windows.ts`). */
+  changeWindows: changeWindowsSchema.optional(),
   plan: planPreconditionsSchema.optional(),
 });
 
@@ -137,6 +140,11 @@ export function mergePreconditions(
     ]),
   ];
   if (tags.length) merged.requiredJobTags = tags;
+  const windows = mergeChangeWindows(
+    stack.changeWindows,
+    request.changeWindows,
+  );
+  if (windows) merged.changeWindows = windows;
   const s = stack.plan ?? {};
   const r = request.plan ?? {};
   const plan: PlanPreconditions = {};

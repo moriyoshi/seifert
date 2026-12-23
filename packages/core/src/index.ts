@@ -1,5 +1,6 @@
 export * from "./auth-settings.js";
 export * from "./authorization.js";
+export * from "./change-windows.js";
 export * from "./claims.js";
 export * from "./config-graph.js";
 export * from "./deployment.js";
@@ -13,6 +14,7 @@ export * from "./principal.js";
 export * from "./provider-allowlist.js";
 export * from "./provisioner-exclusion.js";
 export * from "./seifert-jwt.js";
+export * from "./source-scan.js";
 export * from "./terraform-address.js";
 export * from "./terraform-version.js";
 export * from "./token-signer.js";
