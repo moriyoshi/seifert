@@ -290,7 +290,8 @@ until their slices.
   `prefix` is refused at `stacks.<name>.source.prefix`: a prefix of many objects cannot be pinned by one
   `versionId`. The key must lie inside one of the selection's `locations`.
 - `path` is the root module (or the generator's working directory); `scope` is what the runner extracts, `path`
-  by default, or an ancestor of it when the root calls local modules elsewhere in the repository.
+  by default (confirmed 2026-12-23: extracting less is safer), or an ancestor of it when the root calls local modules
+  elsewhere in the repository; without it such an `init` fails.
 - `preconditions.allowedRefs` and `requireSourceShaClaim` apply to GitHub sources only and are refused otherwise.
 - `generator`: `null`, or `{ tool, version, ... }` for a tool the runner image ships; unknown tools are refused at
   `stacks.<name>.generator.tool`, a version the image does not ship at `.version` (`RegistryOptions.generators`).
@@ -374,8 +375,15 @@ holds the target's credentials: if a client could choose the source, it could ru
 - **Runner order.** The pinned source must match the stack's registry entry (`pinnedSourceIssues`) before the fetch;
   the source token is a known secret for redaction; then extraction and the digest check, then the generator, then
   the credentials endpoint, the pre-init checks and `init`.
-- **Generators.** Supported now: `errtraq` (`{ tool: errtraq, version, stackFile, lockFile? }`, paths relative to
-  `path`). The tool is baked into the runner image at the versions stacks may pin (TODO(S6): packaging) and run as an
+- **Generators are disabled (decided 2026-12-23).** A generator executes repository code (errtraq's stack file is
+  TypeScript), and inside the runner's container that code could read the runner's own credentials (`/proc/<ppid>/environ`
+  on Lambda, the task-role endpoint on ECS, which a uid drop does not hide). The runner image ships no generator, so
+  the CLI passes `generators: {}` and every `generator` is refused at validation. Generators move to "Later", as a
+  separate executor run with no cloud credentials beyond writing its own artifact prefix; the plan job then takes the
+  generated root, checked by its digest. errtraq packaging (its packages and `errtraq build` output) is decided then.
+  The mechanism below stays as the in-runner half of that design.
+- **Generators.** Supported by the mechanism: `errtraq` (`{ tool: errtraq, version, stackFile, lockFile? }`, paths relative to
+  `path`). The tool would be baked into the image at the versions stacks may pin (Later: packaging) and run as an
   absolute executable with fixed arguments (`infra generate --stack <file> --out <dir> --module-source vendor`), no
   shell, under the deadline supervisor, with an environment built from nothing (`PATH` its own directory, scratch
   `HOME` and `TMPDIR`, `LANG`, `NO_COLOR`) and its output through the secret scanner. It runs before the credentials
@@ -897,7 +905,7 @@ to destroy its table, its KMS keys and the audit bucket.
 | S9 | CodeBuild and Lambda executors |
 | S10 | Dashboard, read-only views first, then approval and admin actions |
 | S11 | Managed AI reviewers, the reviewer evaluation set, the reference LLM reviewer |
-| Later | Token issuer for machine clients (AWS IAM bridge); session policies derived from plans; other clouds and IaC tools |
+| Later | Generators as a separate credential-free executor run, and errtraq packaging; token issuer for machine clients (AWS IAM bridge); session policies derived from plans; other clouds and IaC tools |
 
 ## Open questions
 

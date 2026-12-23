@@ -507,3 +507,14 @@ Found wrong or underspecified in ARCHITECTURE.md:
 Verified: `pnpm typecheck`, `pnpm lint` (biome and the layering check), `pnpm test` (48 files: 46 passed, 2 skipped;
 705 tests passed, 28 skipped, up from 609; two consecutive full runs), `pnpm build` all exit 0;
 `SEIFERT_TEST_TERRAFORM=1` real-terraform test passes against terraform 1.15.8 with the fetched-archive path.
+
+## 2026-12-23 — S5 decisions
+
+The user approved the three S5 recommendations:
+
+- Generators stay disabled. They execute repository code that could read the runner's own credentials (a uid drop
+  does not hide the ECS task-role endpoint). They move to "Later" as a separate executor run without cloud
+  credentials beyond its artifact prefix; the plan job uses the generated root checked by its digest. The runner
+  image ships no generator, so the registry refuses every `generator`.
+- errtraq packaging is decided with that run, not in S6.
+- `scope` defaults to the stack's `path`.

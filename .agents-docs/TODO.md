@@ -68,11 +68,9 @@
   yet: the AWS provider is not cached here).
 - S6: scope the S3 source's runner `fetch` policy to the job's stack (`seifert:stack` session tag), which needs a key
   convention carrying the stack name.
-- S6 (needs the user's decision): package the errtraq generator in the runner image. Open: errtraq stack files are
-  TypeScript that imports errtraq's packages (the image must resolve them without the repository's node_modules), and
-  generated roots reference `errtraq build` output (Lambda bundles), which `infra generate` alone does not produce.
-  Also decide the generator's isolation (see the S5 journal entry): it executes repository code in the runner's
-  container, which can read the runner's own environment through `/proc`.
+- Later (decided 2026-12-23): generators as a separate executor run with no cloud credentials beyond writing its own
+  artifact prefix; the plan job takes the generated root checked by its digest. Package errtraq (its packages and
+  `errtraq build` output) then. Until then the CLI passes `generators: {}` to `parseStackRegistry` (S6).
 - S7: the runner fingerprints every obligation scope it is given; dropping obligations that match nothing is the
   evaluator's job.
 - S9: the Lambda runtime API loop for the runner image as a Lambda container.
