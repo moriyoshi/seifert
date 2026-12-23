@@ -73,7 +73,11 @@ COPY packages/runner/bundle/runner.mjs /opt/seifert/runner.mjs
 # of tool to { version, command, args }) and for `parseStackRegistry` (`generators`). Open: errtraq
 # stack files import errtraq's packages and its generated roots reference `errtraq build` output,
 # which the bundle must provide (see the S5 journal entry).
-# TODO(S6): the entry point reads these when it wires the job (packages/runner/src/main.ts).
+# The entry point reads these with the rest of its SEIFERT_* settings and refuses unknown ones
+# (packages/runner/src/settings.ts); the task definition adds the deployment's (SEIFERT_REGION,
+# SEIFERT_STORE_TABLE, SEIFERT_BLOB_BUCKET, SEIFERT_VAULT_*, SEIFERT_SOURCES, SEIFERT_JOB_ROLE_ARN;
+# TODO(S6c): from the generated root) and RunTask the job's (SEIFERT_JOB_ID, SEIFERT_STACK,
+# SEIFERT_PLAN_ID).
 ENV SEIFERT_TERRAFORM=/opt/seifert/bin/terraform \
     SEIFERT_PROVIDER_MIRROR=/opt/seifert/providers \
     SEIFERT_WORK_ROOT=/tmp/seifert \

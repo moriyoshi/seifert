@@ -32,6 +32,8 @@ export interface TerraformSetup {
   signal?: AbortSignal;
   now?: () => number;
   killGraceMs?: number;
+  /** A cancellation's grace before the hard stop (60 s by default; keep it below about 100 s). */
+  cancelGraceMs?: number;
   /** Receives scanned output only. */
   log?: (line: {
     command: string;
@@ -180,6 +182,9 @@ export class TerraformDriver {
       ...(this.setup.killGraceMs === undefined
         ? {}
         : { killGraceMs: this.setup.killGraceMs }),
+      ...(this.setup.cancelGraceMs === undefined
+        ? {}
+        : { cancelGraceMs: this.setup.cancelGraceMs }),
       ...(this.setup.signal ? { signal: this.setup.signal } : {}),
       ...(this.setup.now ? { now: this.setup.now } : {}),
       onStdout: onChunk("stdout"),
@@ -298,6 +303,40 @@ export class TerraformDriver {
       ],
       { takesLock: true },
     );
+  }
+
+  /**
+   * `terraform force-unlock -force <id>` (the `unlock` job). The ID is what Terraform printed as
+   * `Lock Info` or what the backend holds; it is refused unless it looks like a lock ID.
+   */
+  forceUnlock(lockId: string): Promise<CommandResult> {
+    if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/.test(lockId))
+      throw new Error("refusing a malformed lock ID");
+    return this.run(["force-unlock", "-force", "-no-color", lockId]);
+  }
+
+  /** The backend `init` recorded (`<data dir>/terraform.tfstate`): its type and configuration. */
+  async backend(): Promise<
+    { type: string; config: Record<string, unknown> } | undefined
+  > {
+    let text: string;
+    try {
+      text = await readFile(join(this.dataDir, "terraform.tfstate"), "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    }
+    const backend = (
+      JSON.parse(text) as { backend?: { type?: unknown; config?: unknown } }
+    ).backend;
+    if (typeof backend?.type !== "string") return undefined;
+    const config =
+      backend.config !== null &&
+      typeof backend.config === "object" &&
+      !Array.isArray(backend.config)
+        ? (backend.config as Record<string, unknown>)
+        : {};
+    return { type: backend.type, config };
   }
 
   /** The backend `init` configured (`<data dir>/terraform.tfstate`), or `undefined` for local state. */

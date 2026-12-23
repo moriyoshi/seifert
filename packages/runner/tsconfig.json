@@ -10,6 +10,24 @@
   "references": [
     {
       "path": "../core"
+    },
+    {
+      "path": "../aws-signing"
+    },
+    {
+      "path": "../adapters/store-dynamodb"
+    },
+    {
+      "path": "../adapters/blob-s3"
+    },
+    {
+      "path": "../adapters/vault-kms"
+    },
+    {
+      "path": "../adapters/source-github-app"
+    },
+    {
+      "path": "../adapters/source-s3"
     }
   ]
 }

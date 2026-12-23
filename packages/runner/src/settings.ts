@@ -1,0 +1,103 @@
+import {
+  NO_PLAN_ID,
+  RECORD_ID,
+  STACK_NAME_RULE,
+} from "@moriyoshi/seifert-core";
+import { z } from "zod";
+
+/**
+ * The runner's `SEIFERT_*` settings (ARCHITECTURE.md, "Runner"): the job's three values, which
+ * the executor passes per run, and the image's and task definition's static settings. Every
+ * `SEIFERT_*` variable must be one of these: an unknown one is refused rather than ignored, so a
+ * misspelt setting cannot silently fall back to a default.
+ */
+const ROLE_ARN =
+  /^arn:aws(?:-cn|-us-gov)?:iam::[0-9]{12}:role\/[\w+=,.@/-]{1,512}$/;
+const KMS_ARN =
+  /^arn:aws(?:-cn|-us-gov)?:kms:[a-z0-9-]+:[0-9]{12}:(?:key\/[0-9a-zA-Z-]{1,128}|alias\/[a-zA-Z0-9/_-]{1,256})$/;
+const seconds = (min: number, max: number, fallback: number) =>
+  z.coerce.number().int().min(min).max(max).default(fallback);
+
+/** How the runner builds each `sources` key's adapter (the deployment's selections, for `fetch`). */
+export const runnerSourcesSchema = z.record(
+  z.string().regex(/^[a-z][a-z0-9]*$/),
+  z.strictObject({
+    adapter: z.enum(["source-github-app", "source-s3"]),
+    config: z.record(z.string(), z.unknown()),
+  }),
+);
+
+export const runnerSettingsSchema = z.strictObject({
+  /** The job, the stack and the plan (`-` for none): the executor's per-run values. */
+  SEIFERT_JOB_ID: z.string().regex(RECORD_ID).max(80),
+  SEIFERT_STACK: z.string().regex(STACK_NAME_RULE),
+  SEIFERT_PLAN_ID: z.union([
+    z.literal(NO_PLAN_ID),
+    z.string().regex(RECORD_ID),
+  ]),
+  /** The job role the runner assumes with its session tags (the `ecs-runner` module sets it). */
+  SEIFERT_JOB_ROLE_ARN: z.string().regex(ROLE_ARN),
+  /** The deployment's region: the store, the bucket, the vault and the job role's STS. */
+  SEIFERT_REGION: z.string().regex(/^[a-z]{2}(?:-[a-z]+)+-\d$/),
+  SEIFERT_STORE_TABLE: z.string().regex(/^[A-Za-z0-9_.-]{3,255}$/),
+  SEIFERT_BLOB_BUCKET: z.string().regex(/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/),
+  SEIFERT_VAULT_KEY_ID: z.string().regex(KMS_ARN),
+  SEIFERT_VAULT_MAC_KEY_ID: z.string().regex(KMS_ARN),
+  /** JSON: `{ "<sources key>": { "adapter": "source-github-app" | "source-s3", "config": {...} } }`. */
+  SEIFERT_SOURCES: z
+    .string()
+    .transform((text, ctx) => {
+      try {
+        return JSON.parse(text) as unknown;
+      } catch {
+        ctx.addIssue({ code: "custom", message: "must be JSON" });
+        return z.NEVER;
+      }
+    })
+    .pipe(runnerSourcesSchema),
+  SEIFERT_TERRAFORM: z
+    .string()
+    .startsWith("/")
+    .default("/opt/seifert/bin/terraform"),
+  SEIFERT_PROVIDER_MIRROR: z
+    .string()
+    .startsWith("/")
+    .default("/opt/seifert/providers"),
+  SEIFERT_WORK_ROOT: z.string().startsWith("/").default("/tmp/seifert"),
+  /** The soft deadline's lead over the hard one (ARCHITECTURE.md, "Timeouts"). */
+  SEIFERT_GRACE_SEC: seconds(0, 3600, 120),
+  /**
+   * A cancellation's grace before the hard stop. At most 90 s: ECS sends SIGKILL 120 s after
+   * SIGTERM, and the hard stop, the kill grace (10 s) and the report must fit before it.
+   */
+  SEIFERT_CANCEL_GRACE_SEC: seconds(1, 90, 60),
+  SEIFERT_LOCK_TIMEOUT_SEC: seconds(0, 3600, 300),
+});
+export type RunnerSettings = z.output<typeof runnerSettingsSchema>;
+
+export type SettingsResult =
+  | { ok: true; settings: RunnerSettings }
+  | { ok: false; issues: { path: string; message: string }[] };
+
+/** Parse the environment's `SEIFERT_*` variables (and only those). */
+export function parseRunnerSettings(
+  environment: Readonly<Record<string, string | undefined>>,
+): SettingsResult {
+  const own = Object.fromEntries(
+    Object.entries(environment).filter(
+      ([name, value]) => name.startsWith("SEIFERT_") && value !== undefined,
+    ),
+  );
+  const parsed = runnerSettingsSchema.safeParse(own);
+  if (parsed.success) return { ok: true, settings: parsed.data };
+  return {
+    ok: false,
+    issues: parsed.error.issues.map((issue) => ({
+      path: issue.path.map(String).join(".") || "SEIFERT_*",
+      message:
+        issue.code === "unrecognized_keys"
+          ? `unknown settings ${issue.keys.join(", ")}`
+          : issue.message,
+    })),
+  };
+}

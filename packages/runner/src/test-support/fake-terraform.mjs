@@ -9,6 +9,8 @@
 //   fetchCredentials  `plan` fetches credentials from the endpoint, as the AWS SDK would
 //   showReplace       [from, envName]: replace `from` in the shown JSON with that variable's value
 //   apply             "ok" (default), "fail", or "hang" (ignores SIGINT, prints a lock error)
+//   backendConfig     the backend configuration init records
+//   forceUnlock       "ok" (default) or "fail"
 // It records every invocation (arguments and environment) in `$TF_DATA_DIR/calls.jsonl`.
 import {
   appendFileSync,
@@ -64,7 +66,10 @@ switch (args[0]) {
         join(dataDir, "terraform.tfstate"),
         JSON.stringify({
           version: 3,
-          backend: { type: config.backend ?? "s3", config: {} },
+          backend: {
+            type: config.backend ?? "s3",
+            config: config.backendConfig ?? {},
+          },
         }),
       );
     if (config.modules) {
@@ -138,6 +143,14 @@ switch (args[0]) {
     }
     process.stdout.write(
       "Apply complete! Resources: 1 added, 0 changed, 0 destroyed.\n",
+    );
+    break;
+  }
+  case "force-unlock": {
+    if (args[1] !== "-force") fail("force-unlock without -force would prompt");
+    if (config.forceUnlock === "fail") fail("failed to unlock state");
+    process.stdout.write(
+      `Terraform state has been successfully unlocked! (${args.at(-1)})\n`,
     );
     break;
   }

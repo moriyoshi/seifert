@@ -21,9 +21,17 @@
     "bundle": "esbuild src/main.ts --bundle --platform=node --format=esm --target=node22 --conditions=development --legal-comments=external --outfile=bundle/runner.mjs"
   },
   "dependencies": {
-    "@moriyoshi/seifert-core": "workspace:*"
+    "@moriyoshi/seifert-core": "workspace:*",
+    "zod": "4.6.7",
+    "@moriyoshi/seifert-aws-signing": "workspace:*",
+    "@moriyoshi/seifert-store-dynamodb": "workspace:*",
+    "@moriyoshi/seifert-blob-s3": "workspace:*",
+    "@moriyoshi/seifert-vault-kms": "workspace:*",
+    "@moriyoshi/seifert-source-github-app": "workspace:*",
+    "@moriyoshi/seifert-source-s3": "workspace:*"
   },
   "devDependencies": {
-    "esbuild": "0.28.2"
+    "esbuild": "0.28.2",
+    "@moriyoshi/seifert-testing": "workspace:*"
   }
 }

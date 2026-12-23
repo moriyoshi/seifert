@@ -29,7 +29,9 @@ describe("the concurrency scenario", () => {
     const report = await runConcurrencyScenario(new BrokenLeaseStore(), {
       stacks: 2,
       workersPerStack: 4,
-      jobsPerWorker: 2,
+      // Interleavings are random; with more jobs an overlap is all but certain (about 1 run in 50
+      // saw none with 2).
+      jobsPerWorker: 4,
     });
     expect(report.violations.length).toBeGreaterThan(0);
   }, 60_000);

@@ -41,6 +41,8 @@ export interface RunnerStack {
   /** The version constraint the Terraform binary must satisfy (`terraform.version`). */
   terraformVersion: string;
   region?: string;
+  /** The target account (`target.accountId`): the session's caller identity must be in it. */
+  accountId?: string;
   providers?: { allow?: readonly ProviderAllowEntry[] };
   provisioners: ProvisionerPolicy;
   preconditions?: Preconditions;
@@ -93,6 +95,17 @@ export interface ApplyJob extends JobBase {
   };
 }
 
+/**
+ * The force-unlock job (job kind `unlock`): initialize the backend with the source of the job that
+ * may have left the state lock held, then `terraform force-unlock` the recorded lock ID or, when
+ * none was recorded, the one the backend holds. Its `planId` is `-` (`NO_PLAN_ID`).
+ */
+export interface UnlockJob extends JobBase {
+  kind: "unlock";
+  /** The lock ID the runner of the job that left it recorded, when it could parse one. */
+  lockId?: string;
+}
+
 export interface ArtifactPointer {
   name: string;
   sha256: string;
@@ -125,6 +138,21 @@ export interface RunnerContext {
   now: () => number;
   signal?: AbortSignal;
   killGraceMs?: number;
+  /** A cancellation's grace before the hard stop; below about 100 s (ECS `stopTimeout` is 120 s). */
+  cancelGraceMs?: number;
+  /**
+   * The caller identity of the session Terraform gets (STS `GetCallerIdentity` through the stack's
+   * region): a pre-init check that it is in the stack's account and region.
+   */
+  callerIdentity?: () => Promise<{ account: string; arn: string }>;
+  /**
+   * For an unlock job without a recorded lock ID: the ID of the lock the backend holds, or null
+   * when it holds none (`backend-lock.ts`). Absent, such a job fails.
+   */
+  backendLock?: (backend: {
+    type: string;
+    config: Record<string, unknown>;
+  }) => Promise<string | null>;
   /** The job's source access (`Source.fetch` with the vault-held token; wiring TODO(S6)). */
   source: RunnerSourceAccess;
   /** Bounds for extracting the source archive (defaults in `archive.ts`). */

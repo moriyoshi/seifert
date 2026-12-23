@@ -60,6 +60,7 @@ import type {
   PlanJob,
   RunnerContext,
   RunnerStack,
+  UnlockJob,
 } from "./ports.js";
 import { SecretScanner } from "./redaction.js";
 import { type CommandResult, TerraformDriver } from "./terraform.js";
@@ -225,7 +226,7 @@ interface Prepared {
   log: string[];
 }
 
-async function run<T extends PlanJob | ApplyJob>(
+async function run<T extends PlanJob | ApplyJob | UnlockJob>(
   job: T,
   context: RunnerContext,
   body: (
@@ -283,7 +284,7 @@ async function run<T extends PlanJob | ApplyJob>(
 }
 
 async function prepare(
-  job: PlanJob | ApplyJob,
+  job: PlanJob | ApplyJob | UnlockJob,
   context: RunnerContext,
   checks: RunnerCheck[],
   warnings: RunnerWarning[],
@@ -330,20 +331,23 @@ async function prepare(
         message: "the job's deadline has passed or its grace is negative",
       },
     ]);
-  // TODO(S6): caller identity, the token's sha claim, NEEDS_ATTENTION and required job tags are
-  // checked where the job record and sessions live.
-  const windows = evaluateChangeWindows(merged.changeWindows, {
-    phase: job.kind,
-    start: now,
-    deadline: job.deadline,
-  });
-  checks.push(...windows.results);
-  if (!windows.passed)
-    throw refuse(
-      windows.results
-        .filter((r) => !r.passed)
-        .map(({ path, message }) => ({ path, message })),
-    );
+  // The token's sha claim is checked by the API at submission and NEEDS_ATTENTION by the
+  // scheduler at acquisition; the caller identity below. TODO(S6c): required job tags.
+  // A force-unlock changes no infrastructure, so change windows do not hold it back.
+  if (job.kind !== "unlock") {
+    const windows = evaluateChangeWindows(merged.changeWindows, {
+      phase: job.kind,
+      start: now,
+      deadline: job.deadline,
+    });
+    checks.push(...windows.results);
+    if (!windows.passed)
+      throw refuse(
+        windows.results
+          .filter((r) => !r.passed)
+          .map(({ path, message }) => ({ path, message })),
+      );
+  }
 
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(job.jobId))
     throw new Stop("FAILED", [{ path: "jobId", message: "malformed job ID" }]);
@@ -541,6 +545,9 @@ async function prepare(
       ...(context.killGraceMs === undefined
         ? {}
         : { killGraceMs: context.killGraceMs }),
+      ...(context.cancelGraceMs === undefined
+        ? {}
+        : { cancelGraceMs: context.cancelGraceMs }),
       log: ({ command, stream, text }) => {
         log.push(
           stream === "stderr"
@@ -585,6 +592,36 @@ async function prepare(
           message: `the runner's Terraform ${before.version.terraformVersion} does not satisfy ${stack.terraformVersion}`,
         },
       ]);
+
+    if (context.callerIdentity) {
+      let identity: { account: string; arn: string };
+      try {
+        identity = await context.callerIdentity();
+      } catch (error) {
+        throw refuse([
+          {
+            path: "target",
+            message: `the target session could not be established in ${stack.region ?? "the stack's region"}: ${error instanceof Error ? error.message : String(error)}`,
+          },
+        ]);
+      }
+      const passed =
+        stack.accountId === undefined || identity.account === stack.accountId;
+      checks.push({
+        path: "target.accountId",
+        passed,
+        message: passed
+          ? `the session is ${identity.arn} in ${stack.region ?? "its region"}`
+          : `the session is in account ${identity.account}, not the stack's ${stack.accountId}`,
+      });
+      if (!passed)
+        throw refuse([
+          {
+            path: "target.accountId",
+            message: `the session is in account ${identity.account}, not the stack's ${stack.accountId}`,
+          },
+        ]);
+    }
 
     progress("init", "terraform init");
     const init = await driver.init();
@@ -900,6 +937,73 @@ export function runApplyJob(
       lockTimeoutSec: job.lockTimeoutSec,
     });
     if (!applied.ok) throw commandStop(applied);
+    return { status: "SUCCEEDED", issues: [], artifacts: [] };
+  });
+}
+
+/**
+ * The force-unlock job: the backend is initialized as for any job (the pinned source of the job
+ * that may have left the lock, the pre-init checks, `init`), then `terraform force-unlock` with
+ * the recorded lock ID, or with the one the backend holds (`context.backendLock`). A backend that
+ * holds no lock means there is nothing to unlock, and the job succeeds.
+ */
+export function runUnlockJob(
+  job: UnlockJob,
+  context: RunnerContext,
+): Promise<RunnerReport> {
+  return run(job, context, async (prepared) => {
+    let lockId = job.lockId;
+    if (!lockId) {
+      const backend = await prepared.driver.backend();
+      if (!backend || !context.backendLock)
+        throw new Stop("FAILED", [
+          {
+            path: "unlock.lockId",
+            message: `no lock ID was recorded, and the lock of ${backend ? `a ${backend.type}` : "this"} backend cannot be read by the runner`,
+          },
+        ]);
+      let held: string | null;
+      try {
+        held = await context.backendLock(backend);
+      } catch (error) {
+        throw new Stop("FAILED", [
+          {
+            path: "unlock.lockId",
+            message: `no lock ID was recorded, and the backend's lock could not be read: ${error instanceof Error ? error.message : String(error)}`,
+          },
+        ]);
+      }
+      if (held === null) {
+        prepared.checks.push({
+          path: "unlock.lockId",
+          passed: true,
+          message: "the backend holds no state lock; nothing to unlock",
+        });
+        return { status: "SUCCEEDED", issues: [], artifacts: [] };
+      }
+      lockId = held;
+    }
+    context.progress?.({
+      step: "unlock",
+      message: `terraform force-unlock ${lockId}`,
+    });
+    let result: CommandResult;
+    try {
+      result = await prepared.driver.forceUnlock(lockId);
+    } catch (error) {
+      throw new Stop("FAILED", [
+        {
+          path: "unlock.lockId",
+          message: error instanceof Error ? error.message : String(error),
+        },
+      ]);
+    }
+    if (!result.ok) throw commandStop(result);
+    prepared.checks.push({
+      path: "unlock.lockId",
+      passed: true,
+      message: `released lock ${lockId}`,
+    });
     return { status: "SUCCEEDED", issues: [], artifacts: [] };
   });
 }

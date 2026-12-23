@@ -266,9 +266,11 @@ export function workflowWorld(
     stacks?: Record<string, StackEntryInput>;
     script?: RunnerScript;
     maxStopChecks?: number;
+    /** The virtual clock's start (epoch ms). */
+    start?: number;
   } = {},
 ) {
-  const clock = new VirtualClock();
+  const clock = new VirtualClock(options.start);
   const store = new MemoryStore({ clock, pause: async () => {} });
   const ids = new SequentialIds("id");
   const source = mintingSource();
