@@ -120,7 +120,7 @@ export function stacksAllowing(
  * `requireSourceShaClaim`: with the stack setting on, the pinned commit SHA of an apply must equal
  * the token's `sha` claim (GitHub Actions), so a workflow can only apply the commit it runs on.
  * A missing or non-string claim fails. SHAs compare case-insensitively (both are hex).
- * TODO(S6): the API calls this when it accepts an apply; the stack setting lives in the registry.
+ * The API calls it when it accepts an apply or auto job (`http/api.ts`, through `acceptSource`).
  */
 export function sourceShaAllowed(options: {
   requireSourceShaClaim: boolean;

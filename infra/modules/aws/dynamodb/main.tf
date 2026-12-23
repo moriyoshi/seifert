@@ -40,8 +40,8 @@ resource "terraform_data" "production_guard" {
 }
 locals {
   arn = aws_dynamodb_table.this.arn
-  # The runner's session carries its job ID as the `seifert:job` tag (TODO(S6b): which session;
-  # an ECS task role session has no tags of its own, see ARCHITECTURE.md "Runner writes").
+  # The runner's job role session carries its job ID as the `seifert:job` tag (the runner assumes
+  # the job role with it, see ARCHITECTURE.md "Runner writes").
   # `$${...}` is the IAM policy variable, escaped from Terraform interpolation.
   job_tag = "$${aws:PrincipalTag/seifert:job}"
   job_only = {

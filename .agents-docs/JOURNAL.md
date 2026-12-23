@@ -597,3 +597,103 @@ The user chose option A for the runner's tagged session: the runner assumes a jo
 the orchestrator handing over a session (1 hour, no refresh, no safe channel: RunTask overrides are readable through
 `ecs:DescribeTasks`), one IAM role per job (runtime IAM changes), and no confinement (one job's runner could forge
 another job's report, which the orchestrator acts on).
+
+## 2026-12-24 — S6b: API, job workflow, orchestrators, runner wiring
+
+Built (commits b9eb444, c87c112, 93a7ff2 and the docs commit after them):
+
+- `core/workflow.ts`: `JobWorkflow`, the step handlers both engines drive (Prepare, WaitForLease, BeforeRun, Watch,
+  Finalize, the placeholder Gate; `launch` and `poll` for the in-process engine), `workflowStateSchema`,
+  `handleStepEvent` (the `steps` function's event). Scheduler: caller-derived job IDs (`exists`), `acceptSource`,
+  `start` with the runner's inputs, `requestCancel`, an outcome on `advance`.
+- Executor runs per phase: `executorRunId` (`<jobId>.<phase>`, ECS `clientToken`), the `seifert:phase` task tag,
+  `Executor.find` (contract case; ECS `ListTasks` by `startedBy`), `SEIFERT_STACK` and `SEIFERT_PLAN_ID` beside
+  `SEIFERT_JOB_ID` (`runnerEnvironment`, `NO_PLAN_ID` = `-`). Runner reports per phase in all three stores
+  (`REPORT#<phase>`; SQLite schema 2).
+- `orchestrator-inprocess` and `orchestrator-sfn` (fake Step Functions JSON 1.0 API), both passing the orchestrator
+  contract; `stateMachineDefinition` (JSONata ASL), snapshot plus structural checks; `stateMachineIssues` refuses
+  Lambda and CodeBuild executors at `executors.<key>`.
+- `http/api.ts`, `http/api-schema.ts`: the Bearer-JWS API on Hono (routes in ARCHITECTURE.md). Tests in
+  `packages/testing` (an `http` test may import only `core`, so the memory store lives there).
+- `ecs-runner`: the job role (trust: the task role only, the three tags non-empty, `aws:TagKeys` within them, no
+  transitive tags), the task role reduced to assuming it, `SEIFERT_JOB_ROLE_ARN`, the `control` policy. Rows:
+  `orchestrator` `stop`, `executor` `control` for `steps` in place of the placeholder `run` row.
+- Runner: `settings.ts`, `aws-session.ts` (STS over fetch and SigV4), `wiring.ts`, `backend-lock.ts`,
+  `runUnlockJob`, the caller-identity pre-init check, `main.ts`; the cancel grace reaches the supervisor.
+
+Decisions where ARCHITECTURE.md was silent (recorded there):
+
+- The source token is minted in BeforeRun, after the lease, not in Prepare: an installation token lasts an hour and
+  `queueTimeout` defaults to an hour.
+- The runner reads only `JOB#`/`RUN#`, so the workflow copies the stack's registry entry, an apply's plan record and
+  the encrypted token onto the job (`JobRecord.run`). The runner therefore needs no registry delivery of its own.
+- An `auto` job runs the runner twice under one job ID, which the S6a layout did not allow (one report slot, one
+  `clientToken`, one `terraform.log` name): reports, runs and job artifacts are per phase now.
+- Cancelling a leased job goes through the workflow (`cancelRequested`, the Watch branch, the runner's graceful
+  stop), because `StopExecution` runs no Catch block and would leave the lease to expire.
+- The run is a Parallel state (the `.sync` task, which always ends in a Fail state, beside the Watch loop), so
+  cancellation never relies on Step Functions aborting the task.
+- Finalize finds and cancels the run itself and releases the lease only once it stopped; after 20 checks it marks
+  the stack and ends the job (the lease would expire anyway).
+- No report from a run that started marks the stack (`no-report`); a phase that never started its executor does not.
+- Placeholder gate: a stack with no `approval` policy and no credential slots needs no approval (its plan is armed at
+  once). The API refuses stacks with an `approval` policy, and applies of stacks with slots, until S7 and S8. **This
+  needs the user's confirmation**: it lets anyone with `apply:create` apply a stack that sets no policy.
+- Idempotency: an `Idempotency-Key` header; the job ID is derived from the requester, the stack and the key, so no
+  extra store record is needed and concurrent retries collide on `putJob`.
+- 403 also for an unknown stack (authorization comes first, so stack names do not leak); 404 for an unknown job.
+- `SourceIdentity` is the canonical ID when STS accepts it, else a sanitized form with 8 hex digits of its digest
+  (canonical IDs contain `:` and `/`, which STS refuses).
+- The force-unlock job initializes the backend with the source of the job that may hold the lock; without a
+  recorded ID it reads an `s3` backend's lock file or DynamoDB item; other backends fail the job.
+- Change windows do not hold back the force-unlock job.
+- The runner composes adapters itself (it is an entry point, like a platform); only the AWS ones for now.
+
+Dependency: `hono` 4.13.24 in `packages/http` (the approved HTTP framework, already allowed by the layering check).
+Released 2026-12-08, 16 days before today; the 4.x line errtraq uses (4.13.19), no dependencies of its own. 5.0.0
+was released the same day but is a new major; nothing in S6b needs it.
+
+Verified:
+
+- `pnpm install --frozen-lockfile`, `pnpm typecheck`, `pnpm lint`, `pnpm build` exit 0; `pnpm test` twice: 63 files
+  (61 passed, 2 skipped), 818 tests passed, 28 skipped, both runs (S6a ended at 762). The runner bundle is 1.0 MB.
+- `SEIFERT_TEST_TERRAFORM=1` real-terraform test passes (terraform 1.15.8).
+- Terraform 1.15.8, hashicorp/aws from the plugin cache under `.agents-workspace/tmp`: `terraform test` ecs-runner
+  5 of 5, `terraform validate` ecs-runner; `terraform fmt -check -recursive infra` clean.
+- The concurrency scenario's broken-store detection missed an overlap once in a full run and in 2 of 85 isolated
+  runs with 2 jobs per worker (0 of 85 at c7b28f9, not a significant difference); with 4 jobs per worker it caught
+  one in 60 of 60 isolated runs.
+
+AWS documentation on Step Functions stopping tasks (fetched 2026-12-24; documentation only, no AWS):
+
+- https://docs.aws.amazon.com/step-functions/latest/dg/connect-to-resource.html#connect-sync: an aborted `.sync`
+  task (execution stopped, a Parallel branch failed, a Map iteration failed) gets "a best-effort attempt to cancel
+  the task"; it may fail (missing IAM permission, an outage). Nothing about a task whose `TimeoutSeconds` passes.
+- https://docs.aws.amazon.com/step-functions/latest/dg/state-task.html: `TimeoutSeconds` fails the state with
+  `States.Timeout`; the `.sync` wait has no default timeout; nothing about stopping the job.
+- https://docs.aws.amazon.com/step-functions/latest/dg/connect-ecs.html: `.sync` needs `ecs:StopTask`,
+  `ecs:DescribeTasks`, `events:PutTargets`, `PutRule`, `DescribeRule` on `StepFunctionsGetEventsForECSTaskRule`;
+  Step Functions can stop only tasks it started; a non-empty `Failures` fails the state with `AmazonECS.Unknown`.
+- https://docs.aws.amazon.com/step-functions/latest/dg/connect-codebuild.html: `.sync` needs `codebuild:StopBuild`;
+  when it is called is not stated.
+
+Hence the backstop does not depend on it (Finalize, see ARCHITECTURE.md "Timeouts").
+
+Not verified (no cloud): real Step Functions (the ASL was never deployed or validated by AWS; JSONata
+`TimeoutSeconds` from state, `ClientToken`, `Tags` and `StartedBy` in `ecs:runTask.sync`, and Parallel aborting the
+`.sync` branch are from the documentation and the S6a TODO), real STS (AssumeRole with session tags and
+`SourceIdentity`, the trust conditions, JSON answers with epoch-second expirations), ECS `ListTasks` filters, the S3
+lock file and DynamoDB lock item layouts of a real S3 backend, and the runner image end to end (S6c).
+
+Found wrong or underspecified in ARCHITECTURE.md:
+
+- "Prepare mints a fresh installation token" cannot hold with a queue wait of up to an hour; minting moved to the
+  step after the lease.
+- One job ID per `auto` job conflicts with per-job report slots and executor idempotency; both phases run the runner.
+- Cancellation was "the engine's cleanup", but Step Functions' StopExecution runs no Catch: a leased job's
+  cancellation has to go through the workflow.
+- The runner had to read its stack's entry and its plan record, neither under `JOB#`/`RUN#`.
+- The approval gate placeholder had no defined behaviour; arming policy-free stacks is a decision to confirm.
+- Canonical IDs are not valid `SourceIdentity` values.
+- The 1m minimum `backstopMargin` is below what an ECS stop needs (exit grace, 120 s `stopTimeout`, Finalize).
+- The components diagram's Enqueue step happens at submission in the API, not in the workflow.

@@ -92,6 +92,10 @@ resource "aws_iam_role" "job" {
   }] })
   tags = var.tags
 }
+# TODO(S6c): the job role also assumes the stacks' plan and target roles (`sts:AssumeRole`,
+# `sts:TagSession`, `sts:SetSourceIdentity` on the registry's `planAccess.roleArn` and
+# `target.roleArn`), which come from the registry, not from requirement rows; the `target-roles`
+# module's trust policies accept only this job role with the three tags and a SourceIdentity.
 resource "aws_iam_role_policy" "job" {
   count  = length(var.job_role_policies)
   role   = aws_iam_role.job.id

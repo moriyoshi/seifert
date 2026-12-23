@@ -70,7 +70,7 @@ export {
   toStatesParameters,
 } from "./run-task.js";
 
-/** The ECS Fargate `Executor`. TODO(S6b): the deployed form reading `SEIFERT_ECS_RUNNER`. */
+/** The ECS Fargate `Executor`. TODO(S6c): the deployed form reading `SEIFERT_ECS_RUNNER`. */
 export function create(config: Config, bindings: Bindings = {}): Executor {
   const parsed = configSchema.parse(config);
   const region = CLUSTER_ARN.exec(parsed.cluster)?.[1] as string;

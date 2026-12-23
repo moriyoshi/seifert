@@ -22,7 +22,7 @@ export interface Bindings {
 export { S3BlobStore } from "./blob.js";
 export { BLOB_BUCKET_BINDING, infra, manifest, s3Blob } from "./deployment.js";
 
-/** The S3 `BlobStore`: signed requests, no AWS SDK. TODO(S6b): the deployed runtime form. */
+/** The S3 `BlobStore`: signed requests, no AWS SDK. TODO(S6c): the deployed runtime form of the api and steps roles (the runner builds it from `SEIFERT_BLOB_BUCKET`). */
 export function create(config: Config, bindings: Bindings = {}): BlobStore {
   const parsed = configSchema.parse(config);
   const env = bindings.environment ?? {};

@@ -46,8 +46,8 @@ export const manifest: AdapterManifest<SelectionConfig> = {
  * - `mac` (runner): `kms:GenerateMac` on the HMAC key with `HMAC_SHA_256` only.
  *
  * The roles get the key ARNs as `SEIFERT_VAULT_KEY_ID` (encrypt and decrypt) and
- * `SEIFERT_VAULT_MAC_KEY_ID` (mac). TODO(S6b): the deployed runtime form that builds `create`'s
- * config from these bindings; TODO(S6c): pass the runner roles to the module's
+ * `SEIFERT_VAULT_MAC_KEY_ID` (mac); the runner reads them as settings (S6b). TODO(S6c): the
+ * api and steps roles' runtime form that builds `create`'s config from these bindings; pass the runner roles to the module's
  * `decrypt_role_arns` and `mac_role_arns`.
  */
 export const infra: InfraDescriptor<SelectionConfig> = {

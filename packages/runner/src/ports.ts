@@ -17,17 +17,16 @@ import type { GeneratorInstalls } from "./generator.js";
 
 /**
  * What the runner needs from the rest of Seifert, as narrow local interfaces. The core ports they
- * stand for: the job record and progress writes (`Store`, `RunnerJournal`; wiring TODO(S6b)),
- * the pinned source (`Source.fetch`, S5; the token from `Vault.decrypt` under `sourceTokenContext`,
- * TODO(S6b)), plan files and artifacts (`BlobStore`, `core/blob.ts`: `plans/<planId>/` and
- * `jobs/<jobId>/`, TODO(S6b)), the fingerprint key (`Vault.fingerprintKey`, `core/vault.ts`; it is a
+ * stand for: the job record and progress writes (`Store`, `RunnerJournal`), the pinned source
+ * (`Source.fetch`; the token from `Vault.decrypt` under `sourceTokenContext`), plan files and
+ * artifacts (`BlobStore`, `core/blob.ts`: `plans/<planId>/` and `jobs/<jobId>/`), the fingerprint key (`Vault.fingerprintKey`, `core/vault.ts`; it is a
  * `FingerprintKey` as it is) and decrypted credentials (`Vault`, TODO(S8)).
  */
 
 /**
  * The parts of a stack registry entry the runner reads. The registry's own type is
- * `StackEntryView` (`core/stack-registry.ts`); TODO(S6): derive this from it when the runner loads
- * its job from the store.
+ * `StackEntryView` (`core/stack-registry.ts`); `wiring.ts` derives this from the snapshot the
+ * workflow copied onto the job (`JobRecord.run.stack`).
  */
 export interface RunnerStack {
   name: string;
@@ -114,7 +113,7 @@ export interface ArtifactPointer {
 }
 
 export interface ArtifactSink {
-  /** Store an artifact (TODO(S6b): `BlobStore.put` under `jobBlobKey` / `planBlobKey`). */
+  /** Store an artifact (`wiring.ts`: `BlobStore.put` under `planBlobKey` / `jobBlobKey`). */
   put(
     name: string,
     body: Uint8Array,
@@ -153,25 +152,25 @@ export interface RunnerContext {
     type: string;
     config: Record<string, unknown>;
   }) => Promise<string | null>;
-  /** The job's source access (`Source.fetch` with the vault-held token; wiring TODO(S6)). */
+  /** The job's source access (`Source.fetch` with the vault-held token). */
   source: RunnerSourceAccess;
   /** Bounds for extracting the source archive (defaults in `archive.ts`). */
   extractLimits?: Partial<ExtractLimits>;
   /** The generators the image ships, by tool (in the image: TODO(S6)). */
   generators?: GeneratorInstalls;
-  /** The plan's saved `plan.bin` for an apply (TODO(S6b): `BlobStore.get` of `planBlobKey`). */
+  /** The plan's saved `plan.bin` for an apply (`BlobStore.get` of `planBlobKey`). */
   fetchPlanFile(planId: string): Promise<Uint8Array>;
-  /** The session Terraform gets through the credentials endpoint (TODO(S6), slots TODO(S8)). */
+  /** The session Terraform gets through the credentials endpoint (the plan or target role; slots TODO(S8)). */
   credentials: CredentialProvider;
   /** Secrets the runner holds besides served credentials and the source token, never to be output. */
   knownSecrets?: readonly { name: string; value: string }[];
   /**
    * The deployment's fingerprint key, held by the vault: `Vault.fingerprintKey` (`vault-kms`
-   * `GenerateMac`, `vault-local` HMAC) is passed here unchanged (wiring TODO(S6b)).
+   * `GenerateMac`, `vault-local` HMAC) is passed here unchanged.
    */
   fingerprintKey: FingerprintKey;
   artifacts: ArtifactSink;
-  /** Progress for the job record (`RunnerJournal.progress`; wiring TODO(S6)). */
+  /** Progress for the job record (`RunnerJournal.progress`). */
   progress?: (event: ProgressEvent) => void;
   /**
    * Accept local state. Only for tests and local experiments: executors are ephemeral, so a

@@ -107,7 +107,7 @@ deployments/       example deployment configs
                       S3 (plans, logs index, results)   KMS (vault, signer)
                                                    │
  api / dashboard ── StartExecution ──▶ Step Functions (one execution per job)
-      Prepare ─▶ Enqueue ─▶ WaitForLease ─▶ RunExecutor(.sync) ─▶ [ApprovalGate] ─▶ ... ─▶ Finalize
+      Prepare ─▶ WaitForLease ─▶ BeforeRun ─▶ RunExecutor(.sync) ∥ Watch ─▶ Finalize ─▶ [ApprovalGate] ─▶ ...
                                                    │
                          Lambda Invoke | ECS RunTask.sync | CodeBuild StartBuild.sync
                                                    │
@@ -176,15 +176,19 @@ with a `MemoryOrchestrator`).
   versions.
 - **Executor.** `start(job) -> handle`, `status(handle)`, `cancel(handle)`. Manifest capabilities checked at
   validation: `maxTimeoutSec`, `ephemeralDiskGiB`, `network` (`private-subnets` or `host`), `gracefulCancel: true`.
-  - **The job ID** is the only thing the runner gets from the executor: `SEIFERT_JOB_ID` in its environment (ECS
-    container override, CodeBuild environment override; the Lambda invocation payload in S9). The runner loads
-    everything else from the store. Nothing secret is in a start request (RunTask overrides are readable with
-    `ecs:DescribeTasks`).
-  - `start` is idempotent per job (ECS `clientToken` = the job ID, 12 hours). `status` reports `starting`,
-    `running`, `stopping`, `stopped` (with the exit code) or `gone`; the job's outcome is the runner's report, not
-    the exit code. `cancel` of a stopped or unknown run does nothing.
+  - **The job ID, stack and plan** are all the runner gets from the executor: `SEIFERT_JOB_ID`, `SEIFERT_STACK` and
+    `SEIFERT_PLAN_ID` (`-` for a job without a plan) in its environment (ECS container override, CodeBuild
+    environment override; the Lambda invocation payload in S9), `runnerEnvironment` in `core/executor.ts`. The
+    runner loads everything else from the store. Nothing secret is in a start request (RunTask overrides are readable
+    with `ecs:DescribeTasks`).
+  - `start` is idempotent per job phase (ECS `clientToken` = `<jobId>.<phase>`, 12 hours; an `auto` job runs the
+    runner once per phase, S6b). `status` reports `starting`, `running`, `stopping`, `stopped` (with the exit code)
+    or `gone`; the job's outcome is the runner's report, not the exit code. `cancel` of a stopped or unknown run does
+    nothing. `find({ jobId, phase })` (S6b) returns the phase's run if the backend still knows it (ECS: `ListTasks`
+    by `startedBy`, running and recently stopped, then the `seifert:job` and `seifert:phase` tags), so Finalize can
+    stop a run Step Functions started.
   - **ECS.** `runTaskRequest(settings, job)` builds the one RunTask request (Fargate, private subnets, no public
-    IP, task tags `seifert:job`, `seifert:stack`, `seifert:plan`, `startedBy: seifert-runner`), and
+    IP, task tags `seifert:job`, `seifert:stack`, `seifert:plan`, `seifert:phase`, `startedBy: seifert-runner`), and
     `toStatesParameters` capitalizes it for Step Functions' `ecs:runTask.sync`, so the state machine (S6b) and
     the adapter start the runner identically; job values may be JSONata expressions there. `status` and `cancel`
     ignore a task whose `seifert:job` tag is not the handle's job. Module `ecs-runner`: read-only root filesystem,
@@ -198,7 +202,75 @@ with a `MemoryOrchestrator`).
   IDs are at most 80 characters); `resume({ jobId, token, outcome })` completes a waiting gate once (a used token
   is `conflict`, an unknown one `not-found`); `stop({ jobId }, reason)` ends a workflow and is a no-op for a
   finished or unknown one. The workflow's own cleanup (stopping the executor, releasing the lease) is the
-  engine's. Adapters are S6b.
+  engine's. Adapters: see below (S6b).
+
+### The job workflow, the API and the orchestrators (S6b)
+
+`core/workflow.ts` (`JobWorkflow`, the `steps` role), `http/api.ts` and `http/api-schema.ts`,
+`packages/adapters/orchestrator-sfn`, `packages/adapters/orchestrator-inprocess`.
+
+- **Steps.** Both engines drive the same step handlers in the same order; each takes the workflow state (JSON,
+  `workflowStateSchema`) and returns the next one, whose `next` names what the engine does next:
+  - **Prepare**: the job's stack is registered and its executor exists (else the job fails, naming
+    `stacks.<name>.executor`); a job found mid-way is routed to its step.
+  - **WaitForLease**: `Scheduler.acquire`, which never sleeps. `waiting` and `contended` go to a Wait state and back;
+    `queueTimeout` is enforced by `acquire` itself (the job ends `TIMED_OUT`, `queue-timeout`).
+  - **BeforeRun** (the job is `STARTING`): copies what the runner reads onto the job record (`JobRecord.run`: the
+    stack's registry entry, an apply phase's plan record hashes and fingerprints, the source token minted now and
+    encrypted under `sourceTokenContext(jobId)`), gives an `auto` job's apply phase its plan record's source with the
+    tree digest and an `unlock` job the source of the job that may hold the lock, and records `executor.started` in
+    the same write. The run's timeout is the time to the hard deadline plus an exit grace (60 s).
+  - **Run**: the executor run (Step Functions `ecs:runTask.sync`; in process `Executor.start` and `status`), with a
+    **Watch** beside it every 30 s that stops the executor when a cancellation was requested.
+  - **Finalize**: makes sure the executor has stopped (it `find`s the run and `cancel`s it while it still runs,
+    checking again every 15 s), then turns the runner's report for the phase (`RUN#<jobId>`) into `plan.completed`,
+    `plan.noApplicableChanges`, `apply.completed`, `precondition.failed`, `timed.out`, `cancelled` or `failed` with
+    `Scheduler.finish`, which releases the lease. A run that left no report marks the stack `NEEDS_ATTENTION`
+    (unless it was a `parallel` plan); a phase that never started its executor only fails. A success refused because
+    the lease was lost becomes `failed` (`lease-lost`). An executor still running after 20 checks is given up on: the
+    stack is marked and the job ends, since the lease would expire anyway.
+  - **Gate** (placeholder until S7): a stack without an `approval` policy and without credential slots needs no
+    approval, so its plan is armed at once (`approval.met`, `credentials.met`) and an `auto` job queues its apply
+    phase. Such stacks are refused at submission (below); one whose entry gained them later stays `PLANNED`.
+  Every step is idempotent under the engines' retries.
+- **State machine** (`stateMachineDefinition`, JSONata ASL, snapshot-tested): Init, Prepare, a Route Choice on
+  `next`, WaitForLease and its Wait, BeforeRun, a Choice on the executor key, `Run_<key>` (a Parallel of the
+  `ecs:runTask.sync` task, with `TimeoutSeconds` from the state and the Arguments of `executor-ecs`'s
+  `toStatesParameters(runTaskRequest(settings, STATE_MACHINE_RUN))`, which always ends in a Fail state so the Watch
+  branch is aborted, and the Watch loop), Finalize with its Wait, Gate, Done. Every Task and the Parallel catch
+  `States.ALL` into Finalize; Finalize retries ten times and then fails, leaving the lease to its expiry. Lambda
+  and CodeBuild executors are refused (`stateMachineIssues`, at `executors.<key>`) until S9.
+- **`orchestrator-sfn`**: `StartExecution` named by the job ID with `{ jobId }` as input (`ExecutionAlreadyExists`
+  is the same job's), `SendTaskSuccess` or, for an outcome `{ failure: { error, cause } }`, `SendTaskFailure`
+  (`TaskTimedOut` is `conflict`, `TaskDoesNotExist` and `InvalidToken` `not-found`), `StopExecution`
+  (`ExecutionDoesNotExist` is a no-op); JSON 1.0 over fetch and SigV4. Module `step-functions` (TODO(S6c)).
+- **`orchestrator-inprocess`**: the same steps with timers in the standalone process (`long-lived-process`,
+  `shared-process-state`); workflows do not survive the process.
+- **Cancellation.** Stopping a Step Functions execution runs none of its Catch blocks, so the API stops a workflow
+  only when its job holds no lease (the job is `cancelled` at once and the workflow stopped). A leased job gets
+  `cancelRequested` (`Scheduler.requestCancel`); its Watch step cancels the executor, the runner's graceful stop
+  reports `CANCELLED`, and Finalize records it.
+- **The API** (Bearer JWS, `api` entry point): `POST /v1/stacks/{stack}/jobs` (`plan:create`, or `apply:create` for
+  `apply` and `auto`), `GET /v1/jobs/{jobId}` (`stack:read`; the job without its runner inputs, and its runner
+  records), `GET /v1/stacks/{stack}/queue` (`stack:read`), `POST /v1/jobs/{jobId}/cancel` (`job:cancel`; 200 at
+  once, 202 for a running job), `POST /v1/stacks/{stack}/unlock` (`stack:unlock`). Requests are strict zod
+  schemas; errors are `{ error: { code, message, issues?, jobId? } }`, 403 when no grant allows the request (also
+  for an unknown stack, so stack names do not leak). A timeout is `min(request, stack.maxTimeout)`.
+  `requireSourceShaClaim` is checked when an `apply` or `auto` job is accepted (the pinned commit must be the token's
+  `sha`). Stacks with an `approval` policy (any job) or credential slots (`apply`, `auto`) are refused with 422 at
+  `stacks.<name>.approval` and `stacks.<name>.credentials.slots` until S7 and S8. A job whose workflow cannot be
+  started is cancelled (503 with its ID).
+- **Idempotency.** A client may send `Idempotency-Key`. The job ID is then derived from the requester's canonical
+  ID, the stack and the key (`k` and 40 hex digits of a SHA-256), the job records the request's digest, and a
+  retry of the same request returns the same job (200) and starts its workflow again (idempotent); the same key
+  with another request is 422 `idempotency-key-reused`. With a key, a workflow that could not start leaves the job
+  queued for the retry.
+- **Requirement rows.** `orchestrator` `start`, `signal` and `stop` for `api` and `dashboard`; `executor` `control`
+  (`find`, `status`, `cancel`: `ecs:ListTasks`, `ecs:DescribeTasks`, `ecs:StopTask`) for `steps`. Starting runners is
+  the workflow engine's: on AWS the state machine's execution role holds the executor's `run` policy (`ecs:RunTask`,
+  `iam:PassRole` of the task and execution roles), `ecs:StopTask`, `ecs:DescribeTasks`, `events:PutTargets`,
+  `events:PutRule`, `events:DescribeRule` on `StepFunctionsGetEventsForECSTaskRule` and `lambda:InvokeFunction` on
+  `steps`; the `step-functions` module builds it (TODO(S6c)), since rows grant function roles only.
 
 ## Authentication
 
@@ -359,9 +431,10 @@ holds the target's credentials: if a client could choose the source, it could ru
 - **Resolution at submit time.** The API resolves the reference to an immutable version and stores it on the job:
   - GitHub: ref to commit SHA through a GitHub App installation token, read-only, scoped to the registered repository.
   - S3: key to `versionId`; the bucket must have versioning enabled and the stack's archive key is fixed.
-- **Fetch in the runner.** The orchestrator's Prepare step mints a fresh installation token and stores it in the vault
-  under the job's encryption context; the runner decrypts it, fetches the tarball at the pinned SHA, and verifies the
-  content hash against the job record.
+- **Fetch in the runner.** The workflow mints a fresh installation token once the job holds the lease (the BeforeRun
+  step, not Prepare: a token lasts an hour and the queue wait may be longer) and stores it encrypted by the vault
+  under the job's encryption context on the job record; the runner decrypts it, fetches the tarball at the pinned SHA,
+  and verifies the content hash against the job record.
 - **Applies** reuse the pinned source of the plan they apply.
 - **Generators.** A stack may declare a generator step, pinned in the registry: the runner pulls the source, runs the
   generator in the sandbox (for example `errtraq infra generate` on an errtraq stack file), and plans the generated root.
@@ -516,9 +589,15 @@ Facts of the layout (S4, `packages/adapters/store-dynamodb`, `core/store.ts`):
   it in the queue, but never past another plan or the `unlock` job; the acquisition is conditioned on the stack state
   it read, so once the attention clears the queue is strict FIFO again.
   The force-unlock job is the job kind `unlock` (apply phase); it is queued at position 0, is the only apply-phase
-  job that may take the lease while the stack needs attention, and clears it when it succeeds.
-- **Runner writes.** The runner writes progress, warnings, artifact pointers and its report (outcome and lock state)
-  only, under `RUN#<jobId>`. Its IAM session is tagged with its job ID, and DynamoDB and S3 permissions are limited to
+  job that may take the lease while the stack needs attention, and clears it when it succeeds. The runner
+  (`runUnlockJob`, S6b) initializes the backend with the pinned source of the job that may hold the lock (the
+  attention's job), with the target role, then runs `terraform force-unlock -force <id>`. Without a recorded ID it
+  reads the one an `s3` backend holds (`backend-lock.ts`: the `<key>.tflock` object with `use_lockfile`, else the
+  `dynamodb_table` item `LockID = <bucket>/<key>`, default workspace only, refusing custom endpoints); a backend that
+  holds none means nothing is locked and the job succeeds. Other backend types fail the job, naming
+  `unlock.lockId`. Change windows do not apply to it.
+- **Runner writes.** The runner writes progress, warnings, artifact pointers and its report (outcome and lock state,
+  one per phase, `REPORT#<phase>`: an `auto` job runs the runner twice) only, under `RUN#<jobId>`. Its IAM session is tagged with its job ID, and DynamoDB and S3 permissions are limited to
   that job's keys by `dynamodb:LeadingKeys` and prefix conditions on the tag. Status transitions belong to the
   orchestrator. Runner writes are not fenced: they touch only the runner's own job.
   **Decided (2026-12-24): the runner assumes a job role itself.** The executor passes `SEIFERT_JOB_ID`,
@@ -531,6 +610,17 @@ Facts of the layout (S4, `packages/adapters/store-dynamodb`, `core/store.ts`):
   holds only the job session, not a fully compromised runner (which already holds target credentials; Terraform
   cannot reach the base credentials, see "Runner"). The session is role chaining (1 hour); the runner re-assumes
   before expiry from its base credentials.
+  **Implemented (S6b).** The `ecs-runner` module's job role trusts only the task role, for `sts:AssumeRole` and
+  `sts:TagSession`, with `aws:RequestTag/<key>` non-empty for each of the three keys, `aws:TagKeys` within them and
+  no `sts:TransitiveTagKeys`; the task role may do nothing else, and the job role holds the runner role's derived
+  policies (`SEIFERT_JOB_ROLE_ARN` in the task definition). The runner (`aws-session.ts`) names the session
+  `seifert-<jobId>` (shortened to 64 characters), re-assumes a session with less than 10 minutes left, reads its job
+  through it and refuses a record whose stack or plan differs (and reports the refusal, so Finalize does not assume
+  a held lock). The plan role (`planAccess`, plan phase) or the target role (apply phase, `unlock`) is assumed from
+  the job session with the same tags and `SourceIdentity` set to the requester's canonical ID, or, when that does
+  not fit STS's 2 to 64 characters of `[\w+=,.@-]`, the ID with every other character replaced by `_` and 8 hex
+  digits of its SHA-256 appended (`gha_repo_123_<hex>`). The job role's permission to assume those roles and their
+  trust policies come with `target-roles` (TODO(S6c)).
 
 Statuses:
 
@@ -549,10 +639,33 @@ Killing Terraform mid-apply can leave the state lock held and the state unwritte
 2. **Hard deadline in the runner:** a second SIGINT, then SIGKILL to the process group. The runner records `TIMED_OUT`
    and whether the lock may still be held, with the lock ID.
 3. **Backstop:** Step Functions `TimeoutSeconds` on the executor task, plus the executor's own limit (the Lambda
-   function timeout, CodeBuild `timeoutInMinutes`). ECS has no native limit, so it relies on Step Functions stopping the
-   task. That Step Functions stops the ECS task and the CodeBuild build on timeout and abort is to be verified in S6; the
-   runner's own deadlines hold regardless. A stopped ECS task gets SIGTERM and, `stopTimeout` (120 s) later, SIGKILL
-   (see [Vault, Blob, Executor and Orchestrator](#vault-blob-executor-and-orchestrator-s6a)).
+   function timeout, CodeBuild `timeoutInMinutes`), plus Finalize. ECS has no native limit. A stopped ECS task gets
+   SIGTERM and, `stopTimeout` (120 s) later, SIGKILL (see
+   [Vault, Blob, Executor and Orchestrator](#vault-blob-executor-and-orchestrator-s6a)).
+
+   **What the AWS documentation says (checked 2026-12-24, documentation only, not verified against AWS):**
+   - [Run a Job (.sync)](https://docs.aws.amazon.com/step-functions/latest/dg/connect-to-resource.html#connect-sync):
+     a `.sync` task can be *aborted* when the execution is stopped, when another branch of a Parallel state fails,
+     or when a Map iteration fails; "Step Functions will make a best-effort attempt to cancel the task", and may be
+     unable to (missing IAM permission, a temporary outage). No promise is made for a task whose own
+     `TimeoutSeconds` passes.
+   - [Task state](https://docs.aws.amazon.com/step-functions/latest/dg/state-task.html): `TimeoutSeconds` makes the
+     state fail with `States.Timeout`; the wait for a `.sync` job has no default timeout. The page says nothing
+     about stopping the job when the state times out.
+   - [ECS](https://docs.aws.amazon.com/step-functions/latest/dg/connect-ecs.html): `ecs:runTask.sync` needs
+     `ecs:StopTask` and `ecs:DescribeTasks` (and the EventBridge rule permissions), and "you can only stop Amazon ECS
+     tasks that were started by Step Functions". A non-empty `Failures` in the RunTask answer fails the state with
+     `AmazonECS.Unknown`.
+   - [CodeBuild](https://docs.aws.amazon.com/step-functions/latest/dg/connect-codebuild.html):
+     `codebuild:startBuild.sync` needs `codebuild:StopBuild`, but the page does not say when Step Functions calls it.
+
+   So Step Functions stopping the task is not guaranteed on timeout, and only best effort on abort. The design does
+   not depend on it: a timed-out or failed run goes to Finalize, which finds the run (`Executor.find`), cancels it
+   while it still runs and releases the lease only once it has stopped; the executor run sits in a Parallel state
+   beside the Watch branch, so a cancellation is the runner's graceful stop rather than an abort. The lease's
+   `expiresAt` (deadline plus the backstop margin) remains the last resort: the margin should cover the exit grace
+   (60 s), ECS's `stopTimeout` (120 s) and Finalize's checks (TODO(S6c): refuse an ECS stack whose `backstopMargin`
+   is below that).
 
 ```
 effectiveTimeout = min(request.timeout, stack.maxTimeout, executor.maxTimeout, minOverSlots(credentialExpiry) - now - margin)
@@ -697,6 +810,18 @@ image with a pinned `terraform` and the provider mirror. The image contains no `
 
 Steps: load the job, fetch the pinned source, run the generator if any, pre-init checks, `init`, `plan`, analysis and
 exclusion, upload artifacts; or, for an apply: fetch, verify the plan hash, re-check, `apply`, upload results.
+
+- **Settings (S6b, `settings.ts`).** Per run: `SEIFERT_JOB_ID`, `SEIFERT_STACK`, `SEIFERT_PLAN_ID`. From the task
+  definition: `SEIFERT_JOB_ROLE_ARN`, `SEIFERT_REGION`, `SEIFERT_STORE_TABLE`, `SEIFERT_BLOB_BUCKET`,
+  `SEIFERT_VAULT_KEY_ID`, `SEIFERT_VAULT_MAC_KEY_ID`, `SEIFERT_SOURCES` (JSON: each `sources` key's adapter and
+  config, for `fetch`). From the image, with defaults: `SEIFERT_TERRAFORM`, `SEIFERT_PROVIDER_MIRROR`,
+  `SEIFERT_WORK_ROOT`, `SEIFERT_GRACE_SEC` (120), `SEIFERT_CANCEL_GRACE_SEC` (60, at most 90),
+  `SEIFERT_LOCK_TIMEOUT_SEC` (300). Any other `SEIFERT_*` variable is refused.
+- **Inputs (S6b).** The runner reads only `JOB#<jobId>` and `RUN#<jobId>`, so the workflow copies onto the job what
+  it needs (`JobRecord.run`: the stack's registry entry, an apply phase's plan record, the encrypted source token).
+  Plan files go to `plans/<planId>/plan.bin` and `plan.json`, everything else to `jobs/<jobId>/<phase>-<name>`.
+- **Pre-init identity check (S6b).** `GetCallerIdentity` with the plan or target session, through STS in the stack's
+  region (so a disabled region fails), must answer the stack's `target.accountId`.
 
 - **Deadline supervisor.** Owns the Terraform child process (spawned in its own process group) and the soft and hard
   deadlines. It is covered by a contract test with a fake `terraform` that ignores SIGINT. A cancellation (SIGTERM to
@@ -976,6 +1101,8 @@ to destroy its table, its KMS keys and the audit bucket.
 ## Open questions
 
 
+- Until S7, the placeholder gate arms the plans of a stack that sets no `approval` policy at once (anyone with
+  `apply:create` can then apply it). Should such stacks instead be refused until S7, or keep that meaning later?
 - Human approval channel: Seifert's API, CLI and dashboard only, or also GitHub reviews and Slack actions mirrored in?
 - Should AI reviewers start in advisory mode only (shown, never counted)?
 - Who counts as the requester for separation of duties: the token's actor, the commit author, or the PR author?

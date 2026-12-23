@@ -102,7 +102,7 @@ export interface SubmitRequest {
   ref?: string;
   /** For an S3 source: the archive's version, else its current one. */
   versionId?: string;
-  /** The request's own `allowedRefs`, which may only narrow the stack's (TODO(S6): the API merges). */
+  /** The request's own `allowedRefs`, which may only narrow the stack's (checked in `resolveSource`). */
   allowedRefs?: readonly string[];
   /** For an apply: the plan to apply. */
   planId?: string;
@@ -1311,8 +1311,8 @@ export class Scheduler {
    * Clearing `NEEDS_ATTENTION` (`stack:unlock`, checked by the caller) runs a force-unlock job with
    * the lock ID the runner recorded. The job goes to the front of the queue and is the only
    * apply-phase job that may take the lease while the stack needs attention; its success clears it.
-   * TODO(S6): the runner's force-unlock, and finding the lock ID in the backend when none was
-   * recorded.
+   * The runner's `runUnlockJob` force-unlocks it, reading the ID from an `s3` backend when none
+   * was recorded.
    */
   async requestUnlock(
     stack: Pick<
