@@ -17,9 +17,11 @@ import type { GeneratorInstalls } from "./generator.js";
 
 /**
  * What the runner needs from the rest of Seifert, as narrow local interfaces. The core ports they
- * stand for: the job record and progress writes (`Store`, `RunnerJournal`; wiring TODO(S6)),
- * the pinned source (`Source.fetch`, S5; the token from the `Vault`, TODO(S6)), plan files and artifacts (`Blob`, TODO(S6)), the
- * fingerprint key and decrypted credentials (`Vault`, TODO(S6)/TODO(S8)).
+ * stand for: the job record and progress writes (`Store`, `RunnerJournal`; wiring TODO(S6b)),
+ * the pinned source (`Source.fetch`, S5; the token from `Vault.decrypt` under `sourceTokenContext`,
+ * TODO(S6b)), plan files and artifacts (`BlobStore`, `core/blob.ts`: `plans/<planId>/` and
+ * `jobs/<jobId>/`, TODO(S6b)), the fingerprint key (`Vault.fingerprintKey`, `core/vault.ts`; it is a
+ * `FingerprintKey` as it is) and decrypted credentials (`Vault`, TODO(S8)).
  */
 
 /**
@@ -99,7 +101,7 @@ export interface ArtifactPointer {
 }
 
 export interface ArtifactSink {
-  /** Store an artifact (TODO(S6): the `Blob` port, under the job's prefix). */
+  /** Store an artifact (TODO(S6b): `BlobStore.put` under `jobBlobKey` / `planBlobKey`). */
   put(
     name: string,
     body: Uint8Array,
@@ -129,13 +131,16 @@ export interface RunnerContext {
   extractLimits?: Partial<ExtractLimits>;
   /** The generators the image ships, by tool (in the image: TODO(S6)). */
   generators?: GeneratorInstalls;
-  /** The plan's saved `plan.bin` for an apply (TODO(S6)). */
+  /** The plan's saved `plan.bin` for an apply (TODO(S6b): `BlobStore.get` of `planBlobKey`). */
   fetchPlanFile(planId: string): Promise<Uint8Array>;
   /** The session Terraform gets through the credentials endpoint (TODO(S6), slots TODO(S8)). */
   credentials: CredentialProvider;
   /** Secrets the runner holds besides served credentials and the source token, never to be output. */
   knownSecrets?: readonly { name: string; value: string }[];
-  /** The deployment's fingerprint key, held by the vault (TODO(S6)). */
+  /**
+   * The deployment's fingerprint key, held by the vault: `Vault.fingerprintKey` (`vault-kms`
+   * `GenerateMac`, `vault-local` HMAC) is passed here unchanged (wiring TODO(S6b)).
+   */
   fingerprintKey: FingerprintKey;
   artifacts: ArtifactSink;
   /** Progress for the job record (`RunnerJournal.progress`; wiring TODO(S6)). */

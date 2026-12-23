@@ -13,6 +13,7 @@ import {
   type PortKind,
   REF,
 } from "./deployment-model.js";
+import { executorCapabilitySchemas } from "./executor.js";
 
 const role = z.enum(FUNCTION_ROLES);
 const portKind = z.enum(PORT_KINDS);
@@ -202,6 +203,7 @@ export const requiredCapabilities: Partial<
 > = {
   // Lease acquisition and status transitions are compare-and-set; a store that cannot is refused.
   store: { conditionalWrites: z.literal(true) },
-  // Validation of a registry stack's `maxTimeout` against its executor (S1) reads this.
-  executor: { maxTimeoutSec: z.number().int().positive() },
+  // Validation of a registry stack's `maxTimeout` against its executor (S1) reads `maxTimeoutSec`;
+  // the rest is the port's promise about disk, network and cancellation (`executor.ts`).
+  executor: executorCapabilitySchemas,
 };

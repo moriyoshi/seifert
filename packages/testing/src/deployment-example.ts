@@ -40,7 +40,12 @@ export function exampleSelection(
         kind === "store"
           ? { conditionalWrites: true }
           : kind === "executor"
-            ? { maxTimeoutSec: 86400 }
+            ? {
+                maxTimeoutSec: 86400,
+                ephemeralDiskGiB: 20,
+                network: "private-subnets",
+                gracefulCancel: true,
+              }
             : {},
       runtimes: ["node"],
       requires: ["aws-credentials"],

@@ -38,8 +38,10 @@ const row = (
  *   mints source access for the runner and stores it in the vault, publishes events and invokes the
  *   managed reviewer.
  * - `runner` writes only its own job's progress (`job-write`, scoped by session tag), reads and
- *   writes artifacts, fetches the pinned source and decrypts only its own job's secrets
- *   (`decrypt`, scoped by encryption context). It holds no orchestrator or notifier access.
+ *   writes only its own plan's and job's artifacts (`job-read`, `job-write`, scoped by the
+ *   `seifert:plan` and `seifert:job` session tags), fetches the pinned source, decrypts only its
+ *   own job's secrets (`decrypt`, scoped by encryption context) and MACs plan digests with the
+ *   fingerprint key (`mac`). It holds no orchestrator or notifier access.
  * - `reviewer` returns a verdict to its caller and holds nothing.
  */
 export const PORT_REQUIREMENTS: readonly PortRequirement[] = [
@@ -49,7 +51,7 @@ export const PORT_REQUIREMENTS: readonly PortRequirement[] = [
   row("store", "dashboard", "write"),
   row("store", "steps", "read"),
   row("store", "steps", "write"),
-  // TODO(S6): the scope is `dynamodb:LeadingKeys` = `JOB#${aws:PrincipalTag/seifert:job}`.
+  // `dynamodb:LeadingKeys` = `JOB#` / `RUN#${aws:PrincipalTag/seifert:job}` (`infra/modules/aws/dynamodb`).
   row("store", "runner", "job-write", { requireScoped: true }),
 
   row("orchestrator", "api", "start"),
@@ -57,8 +59,9 @@ export const PORT_REQUIREMENTS: readonly PortRequirement[] = [
   row("orchestrator", "dashboard", "start"),
   row("orchestrator", "dashboard", "signal"),
 
-  // TODO(S6): the Step Functions state machine's own role starts and stops executors through its
-  // `.sync` integrations; this row stands for the step handlers' cancel path until then.
+  // The step handlers' start, status and cancel (`Executor`). TODO(S6b): the Step Functions state
+  // machine's own role starts and stops ECS tasks through `ecs:runTask.sync`, which requirement rows
+  // cannot express yet; `executor-ecs`'s `runTaskRequest` gives it the same request.
   row("executor", "steps", "run"),
 
   row("source", "api", "resolve"),
@@ -68,14 +71,18 @@ export const PORT_REQUIREMENTS: readonly PortRequirement[] = [
   row("blob", "api", "read"),
   row("blob", "dashboard", "read"),
   row("blob", "steps", "read"),
-  row("blob", "runner", "read"),
-  row("blob", "runner", "write"),
+  // `plans/${aws:PrincipalTag/seifert:plan}/` and `jobs/${aws:PrincipalTag/seifert:job}/` only.
+  row("blob", "runner", "job-read", { requireScoped: true }),
+  row("blob", "runner", "job-write", { requireScoped: true }),
 
   row("vault", "api", "encrypt"),
   row("vault", "dashboard", "encrypt"),
   row("vault", "steps", "encrypt"),
-  // TODO(S6): the scope is `kms:EncryptionContext:jobId` = `${aws:PrincipalTag/seifert:job}`.
+  // `kms:EncryptionContext:jobId` = `${aws:PrincipalTag/seifert:job}`, in the IAM policy and
+  // again as a deny in the key policy (`infra/modules/aws/kms-vault`).
   row("vault", "runner", "decrypt", { requireScoped: true }),
+  // The fingerprint key: `kms:GenerateMac` (`HMAC_SHA_256`) on the deployment's HMAC key.
+  row("vault", "runner", "mac"),
 
   row("notifier", "api", "publish"),
   row("notifier", "dashboard", "publish"),

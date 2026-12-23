@@ -82,7 +82,7 @@ export interface JobRecord extends Job {
   replacedBy?: string;
   /** Why the job ended, for terminal statuses. */
   outcome?: { reason: string; message?: string };
-  /** TODO(S6): artifact pointers copied from the runner's records, the executor handle. */
+  /** TODO(S6b): artifact pointers copied from the runner's records, the `ExecutorHandle`. */
 }
 
 export interface QueueEntry {

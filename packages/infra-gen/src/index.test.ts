@@ -532,7 +532,11 @@ describe("Terraform generator", () => {
       existing: {
         arn: "arn:existing",
         name: "existing-bucket",
-        policies: { read: { primary: policy }, write: { primary: policy } },
+        policies: {
+          read: { primary: policy },
+          "job-read": { primary: policy },
+          "job-write": { primary: policy },
+        },
       },
     };
     const files = terraform(resolveDeployment(base));
@@ -552,7 +556,11 @@ describe("Terraform generator", () => {
       existing: {
         arn: output("store", "arn"),
         name: variable("BUCKET"),
-        policies: { read: { primary: policy }, write: { primary: policy } },
+        policies: {
+          read: { primary: policy },
+          "job-read": { primary: policy },
+          "job-write": { primary: policy },
+        },
       },
     };
     const files = terraform(resolveDeployment(base));

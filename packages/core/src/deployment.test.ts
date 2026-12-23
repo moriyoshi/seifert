@@ -64,7 +64,12 @@ const selection = (kind: PortKind): AdapterSelection => ({
       kind === "store"
         ? { conditionalWrites: true }
         : kind === "executor"
-          ? { maxTimeoutSec: 900 }
+          ? {
+              maxTimeoutSec: 900,
+              ephemeralDiskGiB: 10,
+              network: "private-subnets",
+              gracefulCancel: true,
+            }
           : {},
   },
   config: {},
@@ -201,11 +206,12 @@ describe("Seifert ports and roles", () => {
         .map((grant) => `${grant.selection}:${grant.capability}`)
         .sort();
     expect(of("runner")).toEqual([
-      "blob:read",
-      "blob:write",
+      "blob:job-read",
+      "blob:job-write",
       "source-github:fetch",
       "store:job-write",
       "vault:decrypt",
+      "vault:mac",
     ]);
     expect(of("steps")).toEqual([
       "blob:read",
@@ -828,7 +834,7 @@ describe("infrastructure model", () => {
     };
     v.blob.infra.resources = { primary: out("buckets", "primary", "arn") };
     v.blob.infra.capabilities = Object.fromEntries(
-      ["read", "write"].map((capability) => [
+      ["read", "job-read", "job-write"].map((capability) => [
         capability,
         { primary: out("policies", capability, "primary") },
       ]),
@@ -838,13 +844,17 @@ describe("infrastructure model", () => {
         name: "BUCKET_URL",
         kind: "env",
         purpose: "primary",
-        capabilities: ["write"],
+        capabilities: ["job-write"],
         value: out("buckets", "primary", "url"),
       },
     ];
     v.blob.existing = {
       buckets: { primary: { arn: "a", url: "a" } },
-      policies: { read: { primary: "{}" }, write: { primary: "{}" } },
+      policies: {
+        read: { primary: "{}" },
+        "job-read": { primary: "{}" },
+        "job-write": { primary: "{}" },
+      },
     };
     expect(validateDeployment(v)).toEqual([]);
     v.blob.existing.buckets = { primary: { arn: "a" } };
@@ -1443,7 +1453,8 @@ describe("infrastructure model", () => {
     ];
     v.blob.infra.capabilities = {
       read: { primary: null },
-      write: { primary: null },
+      "job-read": { primary: null },
+      "job-write": { primary: null },
     };
     expect(validateDeployment(v)).toEqual([]);
     v.platform.manifest.bindingKinds = ["env"];
@@ -1512,7 +1523,7 @@ describe("infrastructure model", () => {
     catalog.infra.resources = { primary: out("arn") };
     catalog.infra.capabilities = {
       read: { primary: out("policy") },
-      write: { primary: out("policy") },
+      "job-write": { primary: out("policy") },
     };
     catalog.infra.bindings = [
       {
@@ -1530,13 +1541,13 @@ describe("infrastructure model", () => {
     ];
     const engine = selection("store");
     engine.infra.resources = { primary: out("arn") };
-    engine.infra.capabilities = { write: { primary: out("policy") } };
+    engine.infra.capabilities = { "job-write": { primary: out("policy") } };
     engine.infra.bindings = [
       {
         name: "ENGINE_WRITE",
         kind: "env",
         purpose: "primary",
-        capabilities: ["write"],
+        capabilities: ["job-write"],
         value: out("arn"),
       },
     ];
@@ -1575,7 +1586,7 @@ describe("infrastructure model", () => {
     expect(
       runner?.policies.some(
         (grant) =>
-          grant.selection === "blob.engine" && grant.capability === "write",
+          grant.selection === "blob.engine" && grant.capability === "job-write",
       ),
     ).toBe(true);
     engine.infra.capabilities = { unsupported: { primary: out("policy") } };

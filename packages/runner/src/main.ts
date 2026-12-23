@@ -11,8 +11,9 @@ import type { ApplyJob, PlanJob, RunnerContext } from "./ports.js";
  * TODO(S6): construct the job's `Source` adapter (`source-github-app` or `source-s3`, by the stack's
  * `source.type`) and give the job `Source.fetch` with the token decrypted from the vault (Prepare
  * minted it) as `RunnerContext.source`; the image's generator installs as `context.generators`.
- * TODO(S6): the Blob, Vault and session wiring (plan and target roles), and the executor's way of
- * passing the job ID; TODO(S9): the Lambda runtime API loop for the Lambda executor.
+ * TODO(S6b): the Blob, Vault and session wiring (plan and target roles). The executor passes only
+ * the job ID, as `SEIFERT_JOB_ID` (`RUNNER_JOB_ID_ENV`, `core/executor.ts`); the rest comes from the
+ * store. TODO(S9): the Lambda runtime API loop for the Lambda executor (the job ID in the payload).
  */
 
 interface Wiring {

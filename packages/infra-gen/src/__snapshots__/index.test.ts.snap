@@ -78,9 +78,10 @@ exports[`Terraform generator > renders the example deployment deterministically 
           "policies": [
             "\${module.store.policies[\\"job-write\\"][\\"primary\\"]}",
             "\${module.source-github.policies[\\"fetch\\"][\\"primary\\"]}",
-            "\${module.blob.policies[\\"read\\"][\\"primary\\"]}",
-            "\${module.blob.policies[\\"write\\"][\\"primary\\"]}",
-            "\${module.vault.policies[\\"decrypt\\"][\\"primary\\"]}"
+            "\${module.blob.policies[\\"job-read\\"][\\"primary\\"]}",
+            "\${module.blob.policies[\\"job-write\\"][\\"primary\\"]}",
+            "\${module.vault.policies[\\"decrypt\\"][\\"primary\\"]}",
+            "\${module.vault.policies[\\"mac\\"][\\"primary\\"]}"
           ]
         },
         "shared": {
