@@ -589,3 +589,11 @@ Found wrong or underspecified in ARCHITECTURE.md:
 - The vault context requires `jobId` for the runner's scope, but credentials are stored per plan and may be lent
   before the apply job exists (S8).
 - `Blob` clashes with the Web-standard global of that name in TypeScript.
+
+## 2026-12-24 — runner job role
+
+The user chose option A for the runner's tagged session: the runner assumes a job role itself with the session tags
+`seifert:job`, `seifert:stack`, `seifert:plan` (self-asserted), from a base identity that may do nothing else. Rejected:
+the orchestrator handing over a session (1 hour, no refresh, no safe channel: RunTask overrides are readable through
+`ecs:DescribeTasks`), one IAM role per job (runtime IAM changes), and no confinement (one job's runner could forge
+another job's report, which the orchestrator acts on).

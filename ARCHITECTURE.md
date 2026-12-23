@@ -521,12 +521,16 @@ Facts of the layout (S4, `packages/adapters/store-dynamodb`, `core/store.ts`):
   only, under `RUN#<jobId>`. Its IAM session is tagged with its job ID, and DynamoDB and S3 permissions are limited to
   that job's keys by `dynamodb:LeadingKeys` and prefix conditions on the tag. Status transitions belong to the
   orchestrator. Runner writes are not fenced: they touch only the runner's own job.
-  **Open (S6a, needs a decision):** which session carries the tags. An ECS task role's (or a Lambda function role's,
-  or a CodeBuild service role's) session has no per-task tags, so the tag-scoped policies grant the task role
-  nothing on their own. If the runner assumes a job role itself with `sts:TagSession`, the tag value is
-  self-asserted and the confinement only guards against runner bugs; if the orchestrator assumes it with the tags
-  and hands the session over, it is role chaining (1 hour, no refresh by the runner) and the session must travel
-  somewhere the runner can read before it has a scoped session. See [Open questions](#open-questions).
+  **Decided (2026-12-24): the runner assumes a job role itself.** The executor passes `SEIFERT_JOB_ID`,
+  `SEIFERT_STACK` and `SEIFERT_PLAN_ID` (none secret). The runner's base identity (task, function or service role) may
+  only `sts:AssumeRole` plus `sts:TagSession` on the job role, and the job role's trust policy accepts only that base
+  role and requires exactly the tag keys `seifert:job`, `seifert:stack`, `seifert:plan` (transitive: no). Every
+  data-plane grant (`RUN#`/`JOB#` keys, blob prefixes, vault decrypt) is on the job role, scoped by the tags; the
+  base role has none. The runner reads its job through the tagged session and refuses to run if the record's stack
+  or plan differs from what it was given. The tags are self-asserted, so this confines runner bugs and anything that
+  holds only the job session, not a fully compromised runner (which already holds target credentials; Terraform
+  cannot reach the base credentials, see "Runner"). The session is role chaining (1 hour); the runner re-assumes
+  before expiry from its base credentials.
 
 Statuses:
 
@@ -971,10 +975,6 @@ to destroy its table, its KMS keys and the audit bucket.
 
 ## Open questions
 
-- How does the runner get an IAM session tagged with `seifert:job`, `seifert:plan` and `seifert:stack` (see "Runner
-  writes")? Options: the runner assumes a job role itself (self-asserted tags); the orchestrator assumes it and
-  hands the session over (role chaining, 1 hour); one role per job; or dropping tag confinement for runner
-  identity and relying on the task role plus the vault context. Blocks wiring the runner in S6b.
 
 - Human approval channel: Seifert's API, CLI and dashboard only, or also GitHub reviews and Slack actions mirrored in?
 - Should AI reviewers start in advisory mode only (shown, never counted)?

@@ -2,10 +2,10 @@
 
 - S7/S11: the Notifier (S7) and Reviewer (S11) port interfaces and their contract suites. Store (S4), Source (S5),
   Vault, Blob, Executor and Orchestrator (S6a) are done.
-- S6b (needs the user's decision first): which IAM session carries the runner's `seifert:job` / `seifert:plan` /
-  `seifert:stack` tags. An ECS task role session has no per-task tags, so the tag-scoped `job-write`, `job-read`,
-  `decrypt` policies grant the task role nothing by themselves (ARCHITECTURE.md, "Runner writes" and "Open
-  questions"). The job ID itself is decided: `SEIFERT_JOB_ID` (`RUNNER_JOB_ID_ENV`).
+- S6b: the job role (decided 2026-12-24, ARCHITECTURE.md "Runner writes"): the executor passes `SEIFERT_STACK` and
+  `SEIFERT_PLAN_ID` besides `SEIFERT_JOB_ID`; the runner assumes the job role with the three session tags, refreshes
+  it, reads its job through it and checks stack and plan; move the tag-scoped grants from the task role to the job
+  role in the HCL modules.
 - S6c: the audit export bucket with Object Lock, with the exporter that writes it (the audit records exist in the
   store since S4).
 - S6b: the deployed runtime forms of `vault-kms` (`SEIFERT_VAULT_KEY_ID`, `SEIFERT_VAULT_MAC_KEY_ID`), `blob-s3`
