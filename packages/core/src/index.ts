@@ -1,3 +1,6 @@
+export * from "./auth-settings.js";
+export * from "./authorization.js";
+export * from "./claims.js";
 export * from "./config-graph.js";
 export * from "./deployment.js";
 export * from "./job-state.js";
@@ -6,6 +9,7 @@ export * from "./plan-analysis.js";
 export * from "./plan-schema.js";
 export * from "./ports.js";
 export * from "./preconditions.js";
+export * from "./principal.js";
 export * from "./provider-allowlist.js";
 export * from "./provisioner-exclusion.js";
 export * from "./seifert-jwt.js";

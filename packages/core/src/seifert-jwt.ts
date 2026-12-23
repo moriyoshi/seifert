@@ -4,9 +4,50 @@
  * Seifert-signed JWTs: an ES256 key (held by the operator, a secret, or a KMS behind a
  * `TokenSigner`) signs short-lived tokens, and verifiers trust the public half through an inline
  * key set. WebCrypto only, so it runs wherever the verifier does.
- * TODO(S2): the claim set of Seifert tokens and the `seifert` issuer preset.
+ *
+ * S2 adds the verification side: the `seifert` issuer preset's constants and the claim set a
+ * Seifert token must carry. TODO(Later): minting tokens for machine clients (the token issuer).
  */
+import { z } from "zod";
+import { CANONICAL_ID } from "./principal.js";
 import type { TokenSigner } from "./token-signer.js";
+
+/** Prefix of the fixed issuer string of Seifert-signed JWTs (`seifert:<deployment name>`). */
+export const SEIFERT_ISSUER_PREFIX = "seifert:";
+/** A Seifert issuer string: the prefix and a deployment name. */
+export const SEIFERT_ISSUER = /^seifert:[a-z0-9]+(?:-[a-z0-9]+)*$/;
+/** The issuer string of a deployment's own tokens. */
+export function seifertIssuer(deploymentName: string): string {
+  return `${SEIFERT_ISSUER_PREFIX}${deploymentName}`;
+}
+/** Default audience of Seifert-signed JWTs. */
+export const SEIFERT_DEFAULT_AUDIENCE = "seifert";
+/** Longest lifetime a Seifert-signed JWT may be given: there is no revocation besides `notBefore`. */
+export const SEIFERT_MAX_LIFETIME_SEC = 24 * 3600;
+/** Default cap on a Seifert-signed JWT's lifetime. */
+export const SEIFERT_DEFAULT_MAX_LIFETIME_SEC = 3600;
+
+const numericDate = z.number().int().nonnegative();
+/**
+ * The claim set of a Seifert-signed JWT, checked after the signature and the standard claims.
+ * Strict: a claim Seifert does not mint is refused rather than ignored. `sub` is already the
+ * principal's canonical ID (the minting side derived it), and `iat` and `jti` are required.
+ */
+export const seifertTokenClaimsSchema = z
+  .strictObject({
+    iss: z.string().regex(SEIFERT_ISSUER),
+    sub: z.string().regex(CANONICAL_ID),
+    aud: z.string().min(1).max(512),
+    iat: numericDate,
+    nbf: numericDate.optional(),
+    exp: numericDate,
+    jti: z.string().regex(/^[A-Za-z0-9_-]{16,128}$/),
+  })
+  .refine((claims) => claims.exp > claims.iat, {
+    message: "exp must be after iat",
+    path: ["exp"],
+  });
+export type SeifertTokenClaims = z.infer<typeof seifertTokenClaimsSchema>;
 
 // Type aliases (not interfaces): they stay assignable to the settings' `Record<string, unknown>` keys.
 export type SeifertPublicJwk = {

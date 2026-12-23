@@ -165,6 +165,9 @@ export const rootSchema = z.strictObject({
   notifier: selectionSchema.optional(),
   reviewer: selectionSchema.optional(),
   signer: selectionSchema.optional(),
+  // Checked by `authSettingsIssues` (auth-settings.ts), which names each problem's setting path.
+  issuers: z.unknown().optional(),
+  proxyAuth: z.unknown().optional(),
   requirements: z
     .record(
       z.string(),

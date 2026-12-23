@@ -35,6 +35,7 @@ import {
   REF,
   resolveDeployment,
   selections,
+  signerPublicJwks,
   slotKind,
   terraformLiteral,
   terraformVariableType,
@@ -261,6 +262,59 @@ describe("Seifert ports and roles", () => {
         .map((grant) => grant.functionId),
     ).toEqual(["steps"]);
     expect(grants.some((grant) => grant.selection === "signer")).toBe(false);
+  });
+  it("validates issuers and proxyAuth, naming each problem's path, and resolves them", () => {
+    const v = deployment();
+    v.signer = selection("signer");
+    const grants = [
+      {
+        claim: "repository_id",
+        value: "1",
+        stacks: ["net"],
+        scopes: ["plan:create" as const],
+      },
+    ];
+    v.issuers = [
+      {
+        preset: "github-actions",
+        audience: "https://seifert.example.test",
+        grants,
+      },
+      { preset: "seifert", jwks: signerPublicJwks(), grants },
+    ];
+    v.proxyAuth = {
+      preset: "aws-verified-access",
+      signer: variable("SECRET"),
+      region: "eu-west-1",
+      canonicalId: { type: "email" },
+      grants,
+    };
+    expect(validateDeployment(v)).toEqual([]);
+    expect(resolveDeployment(v).issuers).toHaveLength(2);
+    v.issuers = [
+      {
+        preset: "seifert",
+        issuer: "seifert:prod",
+        jwks: signerPublicJwks(),
+        grants,
+      },
+    ];
+    v.proxyAuth = { preset: "aws-alb", grants };
+    expect(validateDeployment(v)).toEqual([
+      {
+        path: "issuers.0.issuer",
+        message:
+          "Must be seifert:test: the seifert preset trusts this deployment's own tokens only",
+      },
+    ]);
+    v.issuers = [];
+    expect(validateDeployment(v)).toEqual([
+      {
+        path: "proxyAuth.signer",
+        message:
+          "Required for aws-alb: the load balancer ARN the assertion's signer field must equal",
+      },
+    ]);
   });
   it("always splits the runner, dashboard and reviewer from a shared function", () => {
     expect(

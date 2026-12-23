@@ -1,7 +1,12 @@
 // Forked from errtraq (https://github.com/moriyoshi/errtraq) packages/core/src/stack-model.ts
 // at 49f7ff726f9be0533f1f8999ad5fd6e897b5d3a1. See THIRD_PARTY_NOTICES.md.
 // Errtraq's "stack" is Seifert's "deployment"; errtraq's ports, roles, topics and cron jobs are replaced.
+
 import type { z } from "zod";
+import type {
+  IssuerSettingsInput,
+  ProxySettingsInput,
+} from "./auth-settings.js";
 import type { Logger, SecretSource } from "./ports.js";
 
 export type PortKind =
@@ -507,6 +512,10 @@ export interface DeploymentConfig {
   reviewer?: AdapterSelection;
   /** Signs Seifert-issued tokens (later: machine clients). */
   signer?: AdapterSelection;
+  /** Trusted JWT issuers of the API entry point (at most 20, distinct). */
+  issuers?: IssuerSettingsInput[];
+  /** The identity-aware proxy in front of the dashboard entry point. */
+  proxyAuth?: ProxySettingsInput;
   requirements?: Record<string, Record<string, CapabilityValue>>;
 }
 export interface DeploymentValidationIssue {

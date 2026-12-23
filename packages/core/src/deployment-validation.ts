@@ -4,6 +4,8 @@
 // grants, physical functions, the deployment view and the dependency graphs. Removed: errtraq's
 // topics and queue triggers, cron jobs, record modes, archive, KV groups, alerts, erasure, the
 // issuer and release roles, per-role database users and workload identity.
+
+import { authSettingsIssues } from "./auth-settings.js";
 import {
   type AdapterSelection,
   ALWAYS_SPLIT_ROLES,
@@ -649,6 +651,7 @@ function inspect(input: unknown): {
   const issues: DeploymentValidationIssue[] = [];
   const fail = (path: string, message: string) =>
     issues.push({ path, message });
+  issues.push(...authSettingsIssues(deployment));
   const platformParsed = platformSchema.safeParse(deployment.platform.manifest);
   if (!platformParsed.success) {
     fail("platform.manifest", "Invalid platform manifest");
