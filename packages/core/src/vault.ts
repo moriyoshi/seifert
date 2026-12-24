@@ -7,8 +7,9 @@ import { RECORD_ID } from "./store.js";
  *
  * - **Context.** Every secret is bound to an encryption context, a small string map that names
  *   what the secret is for. It always carries `jobId` (the KMS key policy lets the runner decrypt
- *   only when `kms:EncryptionContext:jobId` equals its session's `seifert:job` tag) and
- *   `purpose`. Decrypting needs the identical context; key order does not matter.
+ *   only when `kms:EncryptionContext:jobId` equals its session's `seifert:job` tag, or, for lent
+ *   credentials, `planId` its `seifert:plan` tag: `credentialsContext`) and `purpose`.
+ *   Decrypting needs the identical context; key order does not matter.
  * - **Ciphertext.** An opaque string (base64 for `vault-kms`, `v1.` and base64 for `vault-local`),
  *   what the store keeps (`CredentialRecord.ciphertext`). Only the adapter that wrote it can read
  *   it.

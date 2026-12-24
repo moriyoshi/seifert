@@ -41,9 +41,22 @@ variable "target_policy_arns" {
   default     = []
   nullable    = false
 }
-variable "slot_principal_arns" {
-  type        = list(string)
-  description = "Human principals (for example Identity Center permission-set roles, wildcards allowed) a credential slot role may trust; only rendered as the slot_trust_policy output."
-  default     = []
+variable "slot_roles" {
+  type = map(object({
+    principal_arns = list(string)
+    policy_arns    = list(string)
+  }))
+  description = "Credential slot roles (assume mode) by slot id: the human principals allowed to assume each (Identity Center permission-set role ARNs or IAM user ARNs, wildcards allowed) and its managed policies. A registry slot's roleArn is the slot_role_arns output."
+  default     = {}
   nullable    = false
+  validation {
+    condition     = alltrue([for id in keys(var.slot_roles) : can(regex("^[a-z][a-z0-9-]{0,31}$", id))])
+    error_message = "slot_roles keys must be registry slot ids."
+  }
+  validation {
+    condition = alltrue(flatten([for slot in values(var.slot_roles) : concat([length(slot.principal_arns) > 0], [
+      for arn in slot.principal_arns : can(regex("^arn:aws(-cn|-us-gov)?:iam::[0-9]{12}:(role|user)/", arn)) && !strcontains(arn, ":role/seifert/") && !strcontains(arn, ":role/seifert-slots/") && !can(regex(":role/${var.deployment_name}-", arn))
+    ])]))
+    error_message = "Each slot role trusts at least one human principal (an IAM role or user ARN), never a role of Seifert's (<deployment>-*, /seifert/, /seifert-slots/)."
+  }
 }

@@ -272,6 +272,37 @@ describe("the aws platform", () => {
       "stacks.prod-network.target.roleArn",
       "stacks.prod-network.target.roleArn",
     ]);
+    // Slots: a planRoleArn is a job-role role in the slot's account; a slot role is not one.
+    const slotted = parseStackRegistry(
+      {
+        "prod-network": {
+          ...stacks["prod-network"],
+          credentials: {
+            slots: [
+              {
+                id: "dns",
+                accountId: "333333333333",
+                mode: "assume",
+                roleArn:
+                  "arn:aws:iam::333333333333:role/seifert/seifert-example/target",
+                planRoleArn: "arn:aws:iam::333333333333:role/readonly",
+                suppliedBy: { obligations: ["platform"] },
+                principalBinding: "identity-center",
+              },
+            ],
+          },
+        },
+      },
+      options,
+    );
+    expect(
+      slotted.ok
+        ? registryIssues(example, slotted.registry).map((i) => i.path)
+        : slotted.issues,
+    ).toEqual([
+      "stacks.prod-network.credentials.slots.0.roleArn",
+      "stacks.prod-network.credentials.slots.0.planRoleArn",
+    ]);
     // A generator is refused: the image ships none.
     const generator = parseStackRegistry(
       {

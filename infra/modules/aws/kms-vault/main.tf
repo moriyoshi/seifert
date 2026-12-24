@@ -6,9 +6,12 @@
 #   KMS; the runner MACs plan digests with GenerateMac.
 #
 # The key policies enable IAM policies in the account (the derived grants below), and deny on top
-# of them what no identity policy may widen: decrypting without the caller's own `seifert:job` tag
-# matching the context's `jobId`, and (when the role lists are given) decrypting or MACing by any
-# other role. So the API can encrypt but never decrypt, whatever else it is granted.
+# of them what no identity policy may widen: decrypting unless the context's `jobId` is the
+# caller's own `seifert:job` tag or, for lent credentials (`purpose` `credentials`, S8), the
+# context's `planId` is the caller's own `seifert:plan` tag (credentials are lent per plan and
+# encrypted under the plan job's ID, before the apply job exists), and (when the role lists are
+# given) decrypting or MACing by any other role. So the API can encrypt but never decrypt,
+# whatever else it is granted.
 data "aws_caller_identity" "current" {}
 data "aws_partition" "current" {}
 locals {
@@ -19,6 +22,7 @@ locals {
   mac_roles        = concat(var.mac_role_arns, local.runner_role_arns)
   account_root     = "arn:${data.aws_partition.current.partition}:iam::${data.aws_caller_identity.current.account_id}:root"
   job_tag          = "$${aws:PrincipalTag/seifert:job}"
+  plan_tag         = "$${aws:PrincipalTag/seifert:plan}"
   context_keys     = ["jobId", "purpose", "planId", "slot", "principal"]
   enable_iam = {
     Sid    = "EnableIamPolicies", Effect = "Allow", Principal = { AWS = local.account_root },
@@ -31,8 +35,17 @@ locals {
         Condition = { Null = { "aws:PrincipalTag/seifert:job" = "true" } }
       },
       {
+        Sid       = "DenyDecryptWithoutPlanTag", Effect = "Deny", Principal = "*", Action = "kms:Decrypt", Resource = "*",
+        Condition = { Null = { "aws:PrincipalTag/seifert:plan" = "true" } }
+      },
+      # Allowed: the caller's own job, or lent credentials of the caller's own plan.
+      {
         Sid       = "DenyDecryptOfOtherJobs", Effect = "Deny", Principal = "*", Action = "kms:Decrypt", Resource = "*",
-        Condition = { StringNotEquals = { "kms:EncryptionContext:jobId" = local.job_tag } }
+        Condition = { StringNotEquals = { "kms:EncryptionContext:jobId" = local.job_tag, "kms:EncryptionContext:planId" = local.plan_tag } }
+      },
+      {
+        Sid       = "DenyDecryptOfOtherJobsSecrets", Effect = "Deny", Principal = "*", Action = "kms:Decrypt", Resource = "*",
+        Condition = { StringNotEquals = { "kms:EncryptionContext:jobId" = local.job_tag, "kms:EncryptionContext:purpose" = "credentials" } }
       },
     ],
     length(local.decrypt_roles) == 0 ? [] : [{
@@ -78,26 +91,36 @@ resource "terraform_data" "production_guard" {
 }
 locals {
   policies = {
-    # api, dashboard, steps: encrypt only, always with a jobId, never with an unknown context key.
+    # api, dashboard, steps: encrypt only, always with a jobId and a known purpose, never with an
+    # unknown context key (the api encrypts lent credentials, S8).
     encrypt = {
       primary = jsonencode({ Version = "2012-10-17", Statement = [{
         Effect = "Allow", Action = ["kms:Encrypt"], Resource = aws_kms_key.this.arn,
         Condition = {
           Null                        = { "kms:EncryptionContext:jobId" = "false" }
           "ForAllValues:StringEquals" = { "kms:EncryptionContextKeys" = local.context_keys }
-          StringEquals                = { "kms:EncryptionAlgorithm" = "SYMMETRIC_DEFAULT" }
+          StringEquals                = { "kms:EncryptionAlgorithm" = "SYMMETRIC_DEFAULT", "kms:EncryptionContext:purpose" = ["source-token", "credentials"] }
         }
       }] })
     }
-    # runner: its own job's secrets only.
+    # runner: its own job's secrets, and the credentials lent to its own plan.
     decrypt = {
-      primary = jsonencode({ Version = "2012-10-17", Statement = [{
-        Effect = "Allow", Action = ["kms:Decrypt"], Resource = aws_kms_key.this.arn,
-        Condition = {
-          Null         = { "aws:PrincipalTag/seifert:job" = "false" }
-          StringEquals = { "kms:EncryptionContext:jobId" = local.job_tag }
-        }
-      }] })
+      primary = jsonencode({ Version = "2012-10-17", Statement = [
+        {
+          Effect = "Allow", Action = ["kms:Decrypt"], Resource = aws_kms_key.this.arn,
+          Condition = {
+            Null         = { "aws:PrincipalTag/seifert:job" = "false" }
+            StringEquals = { "kms:EncryptionContext:jobId" = local.job_tag }
+          }
+        },
+        {
+          Effect = "Allow", Action = ["kms:Decrypt"], Resource = aws_kms_key.this.arn,
+          Condition = {
+            Null         = { "aws:PrincipalTag/seifert:plan" = "false" }
+            StringEquals = { "kms:EncryptionContext:planId" = local.plan_tag, "kms:EncryptionContext:purpose" = "credentials" }
+          }
+        },
+      ] })
     }
     # runner: the fingerprint key, HMAC-SHA-256 only.
     mac = {

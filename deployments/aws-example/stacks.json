@@ -7,7 +7,9 @@
       "path": "envs/prod/network",
       "scope": "envs/prod"
     },
-    "terraform": { "version": "~> 1.15.0" },
+    "terraform": {
+      "version": "~> 1.15.0"
+    },
     "executor": "ecs",
     "maxTimeout": "45m",
     "queueTimeout": "10m",
@@ -20,7 +22,10 @@
       "roleArn": "arn:aws:iam::222222222222:role/seifert/seifert-example/plan"
     },
     "variables": {
-      "image_tag": { "type": "string", "pattern": "v\\d+\\.\\d+\\.\\d+" }
+      "image_tag": {
+        "type": "string",
+        "pattern": "v\\d+\\.\\d+\\.\\d+"
+      }
     },
     "approval": {
       "timeout": "48h",
@@ -34,7 +39,12 @@
               "scope": "all",
               "require": {
                 "human": 1,
-                "grants": [{ "claim": "groups", "value": "platform" }]
+                "grants": [
+                  {
+                    "claim": "groups",
+                    "value": "platform"
+                  }
+                ]
               }
             },
             {
@@ -48,10 +58,30 @@
               },
               "require": {
                 "human": 1,
-                "grants": [{ "claim": "groups", "value": "security" }]
+                "grants": [
+                  {
+                    "claim": "groups",
+                    "value": "security"
+                  }
+                ]
               }
             }
           ]
+        }
+      ]
+    },
+    "credentials": {
+      "slots": [
+        {
+          "id": "prod",
+          "accountId": "222222222222",
+          "mode": "assume",
+          "roleArn": "arn:aws:iam::222222222222:role/seifert-slots/seifert-example/slot-prod",
+          "suppliedBy": {
+            "obligations": ["platform"]
+          },
+          "principalBinding": "identity-center",
+          "minRemaining": "30m"
         }
       ]
     },
@@ -64,7 +94,9 @@
       "key": "stacks/shared-dns/stack.tar.gz",
       "path": "."
     },
-    "terraform": { "version": ">= 1.15.0" },
+    "terraform": {
+      "version": ">= 1.15.0"
+    },
     "executor": "ecs",
     "maxTimeout": "30m",
     "target": {

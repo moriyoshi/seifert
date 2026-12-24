@@ -48,8 +48,10 @@ export const manifest: AdapterManifest<SelectionConfig> = {
  * - `encrypt` (api, dashboard, steps): `kms:Encrypt` on the symmetric key, only with a `jobId` in
  *   the context and no context key outside `VAULT_CONTEXT_KEYS`;
  * - `decrypt` (runner): `kms:Decrypt` on it only when `kms:EncryptionContext:jobId` equals the
- *   session's `seifert:job` tag. The key policy denies every other decrypt as well, so an identity
- *   policy granted elsewhere cannot widen it (the API can never decrypt);
+ *   session's `seifert:job` tag, or (lent credentials, S8: `purpose` `credentials`, encrypted under
+ *   the plan job's ID) `kms:EncryptionContext:planId` equals its `seifert:plan` tag. The key policy
+ *   denies every other decrypt as well, so an identity policy granted elsewhere cannot widen it
+ *   (the API can never decrypt);
  * - `mac` (runner): `kms:GenerateMac` on the HMAC key with `HMAC_SHA_256` only.
  *
  * The roles get the key ARNs as `SEIFERT_VAULT_KEY_ID` (encrypt and decrypt) and

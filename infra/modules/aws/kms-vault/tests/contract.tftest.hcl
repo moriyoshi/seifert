@@ -27,20 +27,29 @@ run "keys_and_policies" {
       Condition = {
         Null                        = { "kms:EncryptionContext:jobId" = "false" }
         "ForAllValues:StringEquals" = { "kms:EncryptionContextKeys" = ["jobId", "purpose", "planId", "slot", "principal"] }
-        StringEquals                = { "kms:EncryptionAlgorithm" = "SYMMETRIC_DEFAULT" }
+        StringEquals                = { "kms:EncryptionAlgorithm" = "SYMMETRIC_DEFAULT", "kms:EncryptionContext:purpose" = ["source-token", "credentials"] }
       }
     }] })
-    error_message = "encrypt: Encrypt only, with a jobId and known context keys."
+    error_message = "encrypt: Encrypt only, with a jobId, a known purpose and known context keys."
   }
   assert {
-    condition = jsonencode(jsondecode(output.policies.decrypt.primary)) == jsonencode({ Version = "2012-10-17", Statement = [{
-      Effect = "Allow", Action = ["kms:Decrypt"], Resource = aws_kms_key.this.arn,
-      Condition = {
-        Null         = { "aws:PrincipalTag/seifert:job" = "false" }
-        StringEquals = { "kms:EncryptionContext:jobId" = "$${aws:PrincipalTag/seifert:job}" }
-      }
-    }] })
-    error_message = "decrypt: the caller's own job's context only."
+    condition = jsonencode(jsondecode(output.policies.decrypt.primary)) == jsonencode({ Version = "2012-10-17", Statement = [
+      {
+        Effect = "Allow", Action = ["kms:Decrypt"], Resource = aws_kms_key.this.arn,
+        Condition = {
+          Null         = { "aws:PrincipalTag/seifert:job" = "false" }
+          StringEquals = { "kms:EncryptionContext:jobId" = "$${aws:PrincipalTag/seifert:job}" }
+        }
+      },
+      {
+        Effect = "Allow", Action = ["kms:Decrypt"], Resource = aws_kms_key.this.arn,
+        Condition = {
+          Null         = { "aws:PrincipalTag/seifert:plan" = "false" }
+          StringEquals = { "kms:EncryptionContext:planId" = "$${aws:PrincipalTag/seifert:plan}", "kms:EncryptionContext:purpose" = "credentials" }
+        }
+      },
+    ] })
+    error_message = "decrypt: the caller's own job's secrets, and the credentials lent to its own plan."
   }
   assert {
     condition     = jsonencode(jsondecode(output.policies.mac.primary)) == jsonencode({ Version = "2012-10-17", Statement = [{ Effect = "Allow", Action = ["kms:GenerateMac"], Resource = aws_kms_key.mac.arn, Condition = { StringEquals = { "kms:MacAlgorithm" = "HMAC_SHA_256" } } }] })
@@ -51,8 +60,8 @@ run "keys_and_policies" {
     error_message = "Output shapes must match the descriptor."
   }
   assert {
-    condition     = [for s in jsondecode(aws_kms_key.this.policy).Statement : s.Sid] == ["EnableIamPolicies", "DenyDecryptWithoutJobTag", "DenyDecryptOfOtherJobs"] && one([for s in jsondecode(aws_kms_key.this.policy).Statement : s.Condition if s.Sid == "DenyDecryptOfOtherJobs"]) == { StringNotEquals = { "kms:EncryptionContext:jobId" = "$${aws:PrincipalTag/seifert:job}" } } && one([for s in jsondecode(aws_kms_key.this.policy).Statement : s.Principal if s.Sid == "EnableIamPolicies"]) == { AWS = "arn:aws:iam::111111111111:root" }
-    error_message = "The vault key policy denies every decrypt outside the caller's own job."
+    condition     = [for s in jsondecode(aws_kms_key.this.policy).Statement : s.Sid] == ["EnableIamPolicies", "DenyDecryptWithoutJobTag", "DenyDecryptWithoutPlanTag", "DenyDecryptOfOtherJobs", "DenyDecryptOfOtherJobsSecrets"] && one([for s in jsondecode(aws_kms_key.this.policy).Statement : s.Condition if s.Sid == "DenyDecryptOfOtherJobs"]) == { StringNotEquals = { "kms:EncryptionContext:jobId" = "$${aws:PrincipalTag/seifert:job}", "kms:EncryptionContext:planId" = "$${aws:PrincipalTag/seifert:plan}" } } && one([for s in jsondecode(aws_kms_key.this.policy).Statement : s.Condition if s.Sid == "DenyDecryptOfOtherJobsSecrets"]) == { StringNotEquals = { "kms:EncryptionContext:jobId" = "$${aws:PrincipalTag/seifert:job}", "kms:EncryptionContext:purpose" = "credentials" } } && one([for s in jsondecode(aws_kms_key.this.policy).Statement : s.Principal if s.Sid == "EnableIamPolicies"]) == { AWS = "arn:aws:iam::111111111111:root" }
+    error_message = "The vault key policy denies every decrypt but the caller's own job's, or (lent credentials) its own plan's."
   }
   assert {
     condition     = [for s in jsondecode(aws_kms_key.mac.policy).Statement : s.Sid] == ["EnableIamPolicies"]
