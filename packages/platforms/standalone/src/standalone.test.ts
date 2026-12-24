@@ -1,6 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
@@ -95,6 +97,7 @@ async function token(claims: Record<string, unknown> = {}): Promise<string> {
 function deploymentOf(
   state: string,
   runner?: { bundle: string; mirror: string },
+  sts?: string,
 ): DeploymentConfig {
   return {
     name: "standalone-test",
@@ -103,6 +106,7 @@ function deploymentOf(
       split: [],
       stateDirectory: state,
       port: 0,
+      ...(sts ? { sts: { endpoint: sts } } : {}),
     }),
     store: sqliteStore({ path: join(state, "store.sqlite") }),
     orchestrator: inProcessOrchestrator({
@@ -144,8 +148,14 @@ function deploymentOf(
           {
             claim: "repository_id",
             value: "1",
-            stacks: ["demo", "gated"],
+            stacks: ["demo", "gated", "lent"],
             scopes: ["plan:create", "apply:create", "job:cancel"],
+          },
+          {
+            claim: "repository_id",
+            value: "2",
+            stacks: ["lent"],
+            scopes: ["credentials:supply", "stack:read"],
           },
           {
             claim: "repository_id",
@@ -219,6 +229,159 @@ const registry = {
     },
   },
 };
+
+/** The `lent` stack: one direct mode credential slot that only `gha:repo/2`'s session may fill. */
+const APPROVER_ARN = "arn:aws:sts::000000000000:assumed-role/Approver/two";
+const lentRegistry = {
+  ...registry,
+  lent: {
+    ...registry.demo,
+    source: { ...registry.demo.source, key: "stacks/lent/stack.tar.gz" },
+    credentials: {
+      slots: [
+        {
+          id: "prod",
+          accountId: "000000000000",
+          mode: "direct",
+          principalBinding: {
+            type: "mapping",
+            principals: { "gha:repo/2": [APPROVER_ARN] },
+          },
+        },
+      ],
+    },
+  },
+};
+
+/** A fake STS answering GetCallerIdentity for the approver's temporary key (no cloud). */
+async function fakeSts(): Promise<{
+  url: string;
+  close(): void;
+  seen: string[];
+}> {
+  const seen: string[] = [];
+  const server = createServer((request, response) => {
+    let body = "";
+    request.on("data", (chunk) => {
+      body += chunk;
+    });
+    request.on("end", () => {
+      const key =
+        /Credential=([^/]+)\//.exec(request.headers.authorization ?? "")?.[1] ??
+        "";
+      seen.push(key);
+      if (key !== LENT.accessKeyId || !body.includes("GetCallerIdentity")) {
+        response
+          .writeHead(403, { "content-type": "application/json" })
+          .end(JSON.stringify({ __type: "InvalidClientTokenId" }));
+        return;
+      }
+      response.writeHead(200, { "content-type": "application/json" }).end(
+        JSON.stringify({
+          GetCallerIdentityResponse: {
+            GetCallerIdentityResult: {
+              Account: "000000000000",
+              Arn: APPROVER_ARN,
+              UserId: "AROAEXAMPLE:two",
+            },
+          },
+        }),
+      );
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return {
+    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    close: () => server.close(),
+    seen,
+  };
+}
+const LENT = {
+  accessKeyId: "ASIALENTLENTLENTLENT",
+  secretAccessKey: "lent-secret-access-key-value-0000",
+  sessionToken: "lent-session-token-value-000000000000",
+  expiration: new Date(Date.now() + 4 * 3_600_000).toISOString(),
+};
+
+/** The lent stack: the plan waits for its slot, the approver lends, the plan arms, the apply runs. */
+async function planLendApply(standalone: Standalone, timeoutMs: number) {
+  const submitted = await call(
+    standalone,
+    "POST",
+    "/v1/stacks/lent/jobs",
+    { kind: "plan", variables: { message: "lent" } },
+    REQUESTER,
+  );
+  expect(submitted.status, JSON.stringify(submitted.body)).toBe(201);
+  const jobId = submitted.body.job.id;
+  const waiting = await until(
+    standalone,
+    jobId,
+    ["AWAITING_CREDENTIALS", "FAILED", "PRECONDITION_FAILED"],
+    timeoutMs,
+  );
+  expect(waiting.job.status, JSON.stringify(waiting)).toBe(
+    "AWAITING_CREDENTIALS",
+  );
+  const planId = waiting.job.planId;
+  // The requester holds no credentials:supply; the approver's credentials bind to the approver.
+  const refused = await call(
+    standalone,
+    "POST",
+    `/v1/plans/${planId}/credentials`,
+    { slot: "prod", credentials: LENT },
+    REQUESTER,
+  );
+  expect(refused.status).toBe(403);
+  const lent = await call(
+    standalone,
+    "POST",
+    `/v1/plans/${planId}/credentials`,
+    { slot: "prod", credentials: LENT },
+    APPROVER,
+  );
+  expect(lent.status, JSON.stringify(lent.body)).toBe(201);
+  expect(lent.body.credential).toMatchObject({
+    slot: "prod",
+    supplied: true,
+    callerArn: APPROVER_ARN,
+  });
+  const plan = await until(
+    standalone,
+    jobId,
+    ["ARMED", "CREDENTIALS_EXPIRED", "FAILED"],
+    timeoutMs,
+  );
+  expect(plan.job.status, JSON.stringify(plan)).toBe("ARMED");
+  expect(plan.job.credentials.expiresAt).toBe(Date.parse(LENT.expiration));
+  const apply = await call(
+    standalone,
+    "POST",
+    "/v1/stacks/lent/jobs",
+    { kind: "apply", planId },
+    REQUESTER,
+  );
+  expect(apply.status, JSON.stringify(apply.body)).toBe(201);
+  const applied = await until(
+    standalone,
+    apply.body.job.id,
+    ["SUCCEEDED", "FAILED", "PRECONDITION_FAILED", "TIMED_OUT"],
+    timeoutMs,
+  );
+  expect(applied.job.status, JSON.stringify(applied)).toBe("SUCCEEDED");
+  // The apply was the lending's one use: the slot is empty again.
+  const after = await call(
+    standalone,
+    "GET",
+    `/v1/plans/${planId}/approval`,
+    undefined,
+    APPROVER,
+  );
+  expect(after.body.credentials).toMatchObject([
+    { slot: "prod", supplied: false },
+  ]);
+  return { plan, applied };
+}
 
 /** A ustar archive of regular files (no directories needed: the extractor creates them). */
 function tarGz(files: Record<string, string>): Uint8Array {
@@ -541,6 +704,32 @@ describe("the standalone platform", () => {
     }
   });
 
+  it("lends credentials to a slot, arms on them and deletes them after the apply (daemon-free)", async () => {
+    const state = await stateDirectory();
+    const sts = await fakeSts();
+    const journals = openStore({ path: join(state, "store.sqlite") });
+    const executor = new ScriptedExecutor(
+      (jobId) => journals.runnerJournal(jobId),
+      reportingRunner(),
+    );
+    const standalone = await startStandalone({
+      deployment: deploymentOf(state, undefined, sts.url),
+      registry: lentRegistry,
+      terraformVersion: "1.15.8",
+      environment: { SEIFERT_TEST_VAULT_KEY: KEY },
+      executors: { local: executor },
+    });
+    try {
+      await putStack(standalone, "lent", "lent");
+      const { applied } = await planLendApply(standalone, 10_000);
+      expect(applied.runner.reports.apply?.status).toBe("SUCCEEDED");
+      expect(sts.seen).toEqual([LENT.accessKeyId]);
+    } finally {
+      await standalone.close();
+      sts.close();
+    }
+  });
+
   it.skipIf(!E2E)(
     "plans and applies a terraform_data stack with the real runner (SEIFERT_TEST_E2E=1)",
     async () => {
@@ -560,9 +749,10 @@ describe("the standalone platform", () => {
         logLevel: "error",
       });
       const lines: string[] = [];
+      const sts = await fakeSts();
       const standalone = await startStandalone({
-        deployment: deploymentOf(state, { bundle, mirror }),
-        registry,
+        deployment: deploymentOf(state, { bundle, mirror }, sts.url),
+        registry: lentRegistry,
         terraformVersion: execFileSync(
           TERRAFORM as string,
           ["version", "-json"],
@@ -610,8 +800,26 @@ describe("the standalone platform", () => {
             }
           ).outputs.message.value,
         ).toBe("approved");
+        // The lent stack: the real runner serves the decrypted slot on its loopback IMDS endpoint.
+        await putStack(standalone, "lent", "lent");
+        const lent = await planLendApply(standalone, 120_000).catch((error) => {
+          throw new Error(`${error.message}\n${lines.join("\n")}`);
+        });
+        expect(
+          lent.applied.runner.progress.map((p: { step: string }) => p.step),
+        ).toContain("credentials");
+        expect(lines.join("\n")).not.toContain(LENT.secretAccessKey);
+        const lentState = await fetch(`${standalone.servicesUrl}/_state/lent`);
+        expect(
+          (
+            (await lentState.json()) as {
+              outputs: { message: { value: string } };
+            }
+          ).outputs.message.value,
+        ).toBe("lent");
       } finally {
         await standalone.close();
+        sts.close();
       }
     },
     180_000,

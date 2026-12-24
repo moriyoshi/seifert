@@ -539,6 +539,11 @@ async function prepare(
       scanner.addKnownValue("aws-session-token", credentials.sessionToken);
     scanner.addKnownValue("aws-access-key-id", credentials.accessKeyId);
   };
+  if (lent.length)
+    progress(
+      "credentials",
+      `serving credential slots ${stackSlots.map((slot) => slot.id).join(", ")} on loopback IMDS endpoints`,
+    );
   // A stack with slots gets one loopback IMDS endpoint per slot, selected by profile; one
   // without gets the container endpoint (ARCHITECTURE.md, "Runner").
   const endpoint =
