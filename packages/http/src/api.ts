@@ -288,7 +288,8 @@ export function createApiApp(options: ApiOptions): Hono {
     const stack = stackOf(name);
     const at = `stacks.${name}`;
     // TODO(S7): approval policies; TODO(S8): credential slots. Refused, never ignored.
-    if (stack.approval !== undefined)
+    // Fail-closed: only `approval: none` runs before S7 (the registry requires the setting).
+    if (stack.approval !== "none")
       throw new ApiFailure(
         "unsupported",
         "approval policies are not enforced until S7, so this stack cannot run jobs yet",

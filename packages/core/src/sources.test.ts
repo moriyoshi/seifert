@@ -220,6 +220,7 @@ describe("the registry with sources and generators", () => {
       roleArn: "arn:aws:iam::111111111111:role/seifert-target",
     },
     planAccess: { roleArn: "arn:aws:iam::111111111111:role/seifert-plan" },
+    approval: "none",
     ...overrides,
   });
   const paths = (input: unknown, options = {}) => {

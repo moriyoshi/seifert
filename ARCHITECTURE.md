@@ -399,7 +399,7 @@ prod-network:
   providers: { allow: [] }         # added to the deployment default
   provisioners: { mode: exclude, allow: [] }
   preconditions: { ... }
-  approval: { ... }
+  approval: { ... }                # required: none, or a policy (see Approvals)
   credentials: { slots: [] }
   plans: serialize                 # | parallel | coalesce
 ```
@@ -410,8 +410,9 @@ Terraform, `executor` must name a deployment executor whose `maxTimeoutSec` cove
 credential slot is allowed until S8, and `variables` declare `type` (`string`, `number`, `bool`) with optional
 `pattern` (matched in full), `enum`, `minimum`, `maximum` and `maxLength` (default 1024). A request may set only
 declared variables; the scheduler checks them at submission and the runner again. `source` and `generator` are
-parsed by `core/sources.ts` (S5, see [Sources](#sources)); `approval` and the slot fields beyond `id` are opaque
-until their slices.
+parsed by `core/sources.ts` (S5, see [Sources](#sources)). `approval` is required: `none` or a policy object, and
+an entry without it is refused at `stacks.<name>.approval` (S6c); the policy's content and the slot fields beyond
+`id` are opaque until their slices.
 
 - `source.type` is a key of the deployment's `sources`; that selection's manifest (`capabilities.sourceKind`) decides
   the kind. Without the deployment (`RegistryOptions.sources` absent) the type must itself be `github` or `s3`.

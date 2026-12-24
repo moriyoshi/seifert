@@ -27,6 +27,7 @@ const entry = (overrides: Record<string, unknown> = {}) => ({
   variables: {
     image_tag: { type: "string", pattern: "^v\\d+\\.\\d+\\.\\d+$" },
   },
+  approval: "none",
   ...overrides,
 });
 const options = {
@@ -50,6 +51,40 @@ describe("stack registry", () => {
       plans: "serialize",
       provisioners: { mode: "exclude" },
       credentials: { slots: [] },
+    });
+  });
+
+  it("requires an explicit approval setting: none or a policy (fail-closed)", () => {
+    const { approval: _omitted, ...withoutApproval } = entry();
+    const missing = parseStackRegistry({ net: withoutApproval }, options);
+    expect(missing.ok).toBe(false);
+    expect(missing.ok ? [] : missing.issues).toEqual([
+      {
+        path: "stacks.net.approval",
+        message: "is required: none, or an approval policy",
+      },
+    ]);
+    expect(paths({ net: entry({ approval: null }) })).toEqual([
+      "stacks.net.approval",
+    ]);
+    expect(paths({ net: entry({ approval: [] }) })).toEqual([
+      "stacks.net.approval",
+    ]);
+    expect(paths({ net: entry({ approval: "None" }) })).toEqual([
+      "stacks.net.approval",
+    ]);
+    expect(paths({ net: entry({ approval: false }) })).toEqual([
+      "stacks.net.approval",
+    ]);
+    const none = parseStackRegistry({ net: entry() }, options);
+    expect(none.ok && none.registry.get("net")?.approval).toBe("none");
+    // A policy is accepted by the registry and stays opaque until S7 (the API refuses it).
+    const policy = parseStackRegistry(
+      { net: entry({ approval: { stages: [] } }) },
+      options,
+    );
+    expect(policy.ok && policy.registry.get("net")?.approval).toEqual({
+      stages: [],
     });
   });
 

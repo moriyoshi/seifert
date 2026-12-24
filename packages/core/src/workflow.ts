@@ -702,9 +702,9 @@ export class JobWorkflow {
 
   /**
    * The approval gate. TODO(S7): the stages as `waitForTaskToken` states, the evaluator and
-   * `Orchestrator.resume`. Until then a stack without an `approval` policy and without credential
-   * slots needs no approval: its plan is armed at once, and an auto job continues into its apply
-   * phase. A stack with either is refused at submission (`stacks.<name>.approval`,
+   * `Orchestrator.resume`. Until then only a stack with `approval: none` and without credential
+   * slots is armed at once (its plan, and an auto job continues into its apply phase); a stack
+   * with a policy or slots is refused at submission (`stacks.<name>.approval`,
    * `stacks.<name>.credentials.slots`); one whose registry entry gained them since stays
    * `PLANNED`.
    */
@@ -714,10 +714,9 @@ export class JobWorkflow {
       const job = await this.job(state.jobId);
       if (!job) return { jobId: state.jobId, next: "done" };
       const stack = this.options.stacks(job.stack);
-      const gated =
-        !stack ||
-        stack.approval !== undefined ||
-        stack.credentials.slots.length > 0;
+      const gated = !(
+        stack?.approval === "none" && stack.credentials.slots.length === 0
+      );
       let result: Awaited<ReturnType<Scheduler["advance"]>> | undefined;
       if (job.status === "PLANNED") {
         if (gated) return { jobId: state.jobId, next: "done" };

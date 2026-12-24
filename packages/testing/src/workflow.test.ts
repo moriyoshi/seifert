@@ -97,6 +97,23 @@ describe("the job workflow's steps", () => {
     expect((await w.workflow.gate(done)).next).toBe("done");
   });
 
+  it("the placeholder gate arms only approval: none; a stack that gained a policy stays PLANNED", async () => {
+    const w = workflowWorld({ script: reportingRunner() });
+    const { job, state } = await running(w);
+    const launched = await w.workflow.launch(state);
+    await settle();
+    const done = await w.workflow.finalize({
+      ...launched,
+      failure: { error: "Seifert.RunnerStopped" },
+    });
+    expect((await w.store.getJob(job.id))?.status).toBe("PLANNED");
+    const registry = w.registry as Map<string, unknown>;
+    const entry = w.registry.get("net");
+    registry.set("net", { ...entry, approval: { stages: [] } });
+    expect((await w.workflow.gate(done)).next).toBe("done");
+    expect((await w.store.getJob(job.id))?.status).toBe("PLANNED");
+  });
+
   it("Finalize waits for a stopping executor before it releases the lease", async () => {
     const w = workflowWorld({ script: cancellableRunner });
     const { job, state } = await running(w);

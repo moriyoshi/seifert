@@ -2,9 +2,9 @@
  * The stack registry (ARCHITECTURE.md, "Stack registry"): the server-side document that defines
  * every stack Seifert manages. S4 defines the parts the scheduler and the runner read (name rule,
  * limits, `plans` mode, `terraform.version`, declared `variables`, credential slots) and validates
- * them with path-named issues; S5 adds `source` and `generator` (`sources.ts`). Parts owned by
- * later slices are kept opaque and marked: `approval` (TODO(S7)), the slot fields beyond `id`
- * (TODO(S8)).
+ * them with path-named issues; S5 adds `source` and `generator` (`sources.ts`). `approval` is
+ * required (`none` or a policy). Parts owned by later slices are kept opaque and marked: the
+ * approval policy's content (TODO(S7)), the slot fields beyond `id` (TODO(S8)).
  */
 import { z } from "zod";
 import { preconditionsSchema } from "./preconditions.js";
@@ -148,8 +148,17 @@ export const stackEntrySchema = z.strictObject({
     .default({ allow: [] }),
   provisioners: provisionerPolicySchema.default({ mode: "exclude", allow: [] }),
   preconditions: preconditionsSchema.optional(),
-  /** TODO(S7): obligations, stages and quorum. */
-  approval: z.unknown().optional(),
+  /**
+   * Required (decided 2026-12-24, fail-closed): `none` (applies need no approval; `apply:create`
+   * suffices) or a policy object. A missing setting never means "no approval needed".
+   * TODO(S7): the policy's obligations, stages and quorum; it stays opaque until then.
+   */
+  approval: z.union([z.literal("none"), z.record(z.string(), z.unknown())], {
+    error: (issue) =>
+      issue.input === undefined
+        ? "is required: none, or an approval policy"
+        : "must be none or an approval policy object",
+  }),
   credentials: z
     .strictObject({
       /** TODO(S8): slot modes, principal binding and suppliers. */

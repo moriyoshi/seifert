@@ -53,6 +53,7 @@ export function stackEntry(
     },
     planAccess: { roleArn: "arn:aws:iam::111111111111:role/seifert-plan" },
     variables: { image_tag: { type: "string", pattern: "v\\d+" } },
+    approval: "none",
     ...overrides,
   };
 }
