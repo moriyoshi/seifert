@@ -45,9 +45,9 @@ L4  Entrypoints      lambda handlers (api, steps, dashboard) | runner container 
 L3  Apps (Hono)      api app | dashboard BFF app | steps (workflow step handlers) | runner job program
 L2  Core services    auth & grants, policy, scheduler (queue/lease/fencing), plan analysis, preconditions,
                      provisioner exclusion, approvals (obligations/quorum/carry-over), credential slots, audit
-L1  Ports            Store, Orchestrator, Executor, Source, Blob, Vault, Notifier, Reviewer, Signer; Clock/Id/Logger
+L1  Ports            Store, Orchestrator, Executor, Source, Blob, Vault, Notifier, Reviewer, Signer, AuditArchive; Clock/Id/Logger
 L0  Adapters         dynamodb/sqlite · step-functions/in-process · lambda/ecs/codebuild/local ·
-                     github-app/s3-versioned · s3/fs · kms/local · eventbridge/github-pr/slack · lambda/http · aws-kms/secret
+                     github-app/s3-versioned · s3/fs · kms/local · eventbridge/github-pr/slack · lambda/http · aws-kms/secret · s3 (audit)
 ```
 
 Rules, as in errtraq:
@@ -87,6 +87,7 @@ packages/
     blob-s3/ blob-fs/
     vault-kms/ vault-local/
     notifier-eventbridge/ notifier-github-pr/ notifier-slack/
+    audit-s3/
     reviewer-lambda/ reviewer-http/
     signer-aws-kms/ signer-secret/                                                  [forked]
   platforms/
@@ -133,9 +134,10 @@ deployments/       example deployment configs
 | `Source` | `resolve(ref) -> pinned version` at submit time; `fetch(pinned) -> tarball` in the runner. | `source-github-app`, `source-s3` |
 | `Blob` | Plan files, plan JSON, results, redacted logs (`BlobStore` in TypeScript: `Blob` is the Web-standard global). The S3 bucket is versioned; old versions expire per prefix, configurable, by default after 1 day for `plans/` (plan files hold sensitive values) and 30 days for `jobs/`. | `blob-s3`, `blob-fs` |
 | `Vault` | Encrypt and decrypt short-lived secrets (approver credentials, GitHub installation tokens) bound to an encryption context; MAC plan digests with the deployment's fingerprint key (a KMS `HMAC_256` key, `GenerateMac`), which never leaves the vault. | `vault-kms`, `vault-local` |
-| `Notifier` | Deliver approval and job events. At least once. | `notifier-eventbridge`, `notifier-github-pr`, `notifier-slack` |
+| `Notifier` | Deliver approval and job events. At least once. | `notifier-eventbridge`, `notifier-github-pr` (S7), `notifier-slack` (not built), `notifier-local-events` (standalone) |
 | `Reviewer` | Managed AI reviewer: given a redacted review bundle, return a schema-checked verdict. | `reviewer-lambda`, `reviewer-http` |
 | `Signer` | ES256 signing for Seifert-issued tokens (later: machine clients). | `signer-aws-kms`, `signer-secret` |
+| `AuditArchive` | Write-once objects for the audit export (S7). | `audit-s3` (S3 with Object Lock) |
 
 Port semantics that are part of the contract:
 
@@ -233,15 +235,16 @@ with a `MemoryOrchestrator`).
   - **`approval` is required (decided 2026-12-24, fail-closed, permanent).** Every stack entry states either
     `approval: none` (applies need no approval; `apply:create` suffices) or a policy; an entry with neither is refused
     at `stacks.<name>.approval` when the registry is validated. Only `approval: none` arms at once.
-  - **Gate** (placeholder until S7): a stack with `approval: none` and without credential slots needs no
-    approval, so its plan is armed at once (`approval.met`, `credentials.met`) and an `auto` job queues its apply
-    phase. Such stacks are refused at submission (below); one whose entry gained them later stays `PLANNED`.
+  - **Gate** (S7, see [The gate (S7)](#the-gate-s7)): a stack with `approval: none` and without credential slots
+    arms its plan at once (`approval.met`, `credentials.met`) and an `auto` job queues its apply phase; a policy
+    opens the gate and waits in **GateWait** for decisions; **Notify** delivers approval and job events.
   Every step is idempotent under the engines' retries.
 - **State machine** (`stateMachineDefinition`, JSONata ASL, snapshot-tested): Init, Prepare, a Route Choice on
   `next`, WaitForLease and its Wait, BeforeRun, a Choice on the executor key, `Run_<key>` (a Parallel of the
   `ecs:runTask.sync` task, with `TimeoutSeconds` from the state and the Arguments of `executor-ecs`'s
   `toStatesParameters(runTaskRequest(settings, STATE_MACHINE_RUN))`, which always ends in a Fail state so the Watch
-  branch is aborted, and the Watch loop), Finalize with its Wait, Gate, Done. Every Task and the Parallel catch
+  branch is aborted, and the Watch loop), Finalize with its Wait, Gate, GateWait
+  (`lambda:invoke.waitForTaskToken`, S7), Notify (S7), Done. Every Task and the Parallel catch
   `States.ALL` into Finalize; Finalize retries ten times and then fails, leaving the lease to its expiry. Lambda
   and CodeBuild executors are refused (`stateMachineIssues`, at `executors.<key>`) until S9.
 - **`orchestrator-sfn`**: `StartExecution` named by the job ID with `{ jobId }` as input (`ExecutionAlreadyExists`
@@ -261,9 +264,10 @@ with a `MemoryOrchestrator`).
   schemas; errors are `{ error: { code, message, issues?, jobId? } }`, 403 when no grant allows the request (also
   for an unknown stack, so stack names do not leak). A timeout is `min(request, stack.maxTimeout)`.
   `requireSourceShaClaim` is checked when an `apply` or `auto` job is accepted (the pinned commit must be the token's
-  `sha`). Stacks with an `approval` policy (any job) or credential slots (`apply`, `auto`) are refused with 422 at
-  `stacks.<name>.approval` and `stacks.<name>.credentials.slots` until S7 and S8. A job whose workflow cannot be
-  started is cancelled (503 with its ID).
+  `sha`). Stacks with credential slots (`apply`, `auto`) are refused with 422 at `stacks.<name>.credentials.slots`
+  until S8 (approval policies are enforced since S7). A job whose workflow cannot be started is cancelled (503 with
+  its ID). S7 adds `GET /v1/plans/{planId}/approval` and `POST /v1/plans/{planId}/decisions` (see
+  [The gate (S7)](#the-gate-s7)), and the submission fields `carryOverFrom` and `tags`.
 - **Idempotency.** A client may send `Idempotency-Key`. The job ID is then derived from the requester's canonical
   ID, the stack and the key (`k` and 40 hex digits of a SHA-256), the job records the request's digest, and a
   retry of the same request returns the same job (200) and starts its workflow again (idempotent); the same key
@@ -320,8 +324,8 @@ A verified credential becomes a `Principal`:
 - **`actor`** comes from the source's `actors` rules (grant-style claim matches, each naming an actor). **The first
   matching rule in list order wins**; no match is `unknown`. A rule may assign `unknown` to carve a principal out ahead of
   a broader rule. `github-actions` and `gitlab` default to `workload` for every token; explicit `actors` replace the
-  default. A principal's own claims never declare its actor. An `unknown` principal cannot approve. (Whether `workload`
-  principals may approve is decided with the quorum rules in S7.)
+  default. A principal's own claims never declare its actor. An `unknown` principal cannot approve. **Decided in
+  S7: a `workload` principal never counts towards an obligation either**; only `human` and `ai` principals do.
 - **Groups** may be missing from proxy assertions. An optional directory resolver (Google Directory, Okta, Entra Graph)
   adds them with a short cache; the audit log records which claims were resolved rather than asserted.
 
@@ -412,8 +416,9 @@ credential slot is allowed until S8, and `variables` declare `type` (`string`, `
 `pattern` (matched in full), `enum`, `minimum`, `maximum` and `maxLength` (default 1024). A request may set only
 declared variables; the scheduler checks them at submission and the runner again. `source` and `generator` are
 parsed by `core/sources.ts` (S5, see [Sources](#sources)). `approval` is required: `none` or a policy object, and
-an entry without it is refused at `stacks.<name>.approval` (S6c); the policy's content and the slot fields beyond
-`id` are opaque until their slices.
+an entry without it is refused at `stacks.<name>.approval` (S6c); the policy is parsed by `core/approval-policy.ts`
+(S7, issues at `stacks.<name>.approval.<path>`), and an obligation named by `providers.allow[].requireObligation` or
+`provisioners.allow[].requireObligation` must exist in it. The slot fields beyond `id` are opaque until S8.
 
 - `source.type` is a key of the deployment's `sources`; that selection's manifest (`capabilities.sourceKind`) decides
   the kind. Without the deployment (`RegistryOptions.sources` absent) the type must itself be `github` or `s3`.
@@ -700,7 +705,10 @@ Preconditions come from the stack config. A request may only tighten them; the m
 - The source SHA matches the job (and the token's `sha` claim when required); the ref is allowed.
 - `.terraform.lock.hcl` is present. Every provider in it is on the allow-list, within its version range.
 - A remote backend is configured (local state is refused: executors are ephemeral). The stack is not `NEEDS_ATTENTION`.
-- Optional change windows (below) and required job tags.
+- Optional change windows (below) and required job tags. **Decided in S7:** a request may set `tags` (at most 16,
+  keys `^[a-z][a-z0-9_.-]{0,63}$`, values 1 to 256 printable characters; a change ticket, say), which the job and
+  its submission's audit event record; every key in the stack's (and the request's) `preconditions.requiredJobTags`
+  must be set. The scheduler checks at submission (issues at `tags.<key>`) and the runner again before `init`.
 
 **Change windows** (`preconditions.changeWindows`, `core/change-windows.ts`) are a list of policies, and every policy
 must allow the job:
@@ -982,7 +990,94 @@ Applying one change makes other pending plans stale. To avoid collecting every a
 
 The gate is a loop over stages, each a `waitForTaskToken` state with the stage timeout. Every decision re-runs the
 evaluator; the API resumes the execution when a stage is decided. The stack lease is not held while waiting, unless the
-stack sets `holdLeaseDuringApproval` (with a maximum).
+stack sets `holdLeaseDuringApproval` (with a maximum). (S7: one GateWait state serves every stage, with the
+evaluator's next deadline as its timeout, and the API resumes it on every decision; `holdLeaseDuringApproval` is not
+supported and is refused as an unknown policy key.)
+
+### The gate (S7)
+
+`core/approval-policy.ts` (schema), `core/approvals.ts` (the evaluator, `decisionIssues`, `carriedApprovals`),
+`core/workflow.ts` (Gate, GateWait, Notify), `http/api.ts`, the CLI's `approval`, `approve`, `reject`, `withdraw`.
+
+- **Policy.** `timeout` (48h), `approvalTtl` (7d), `separationOfDuties` (true), `replanOnStale` (false; `true` is
+  refused until a later slice), `carryOverRequiresSameSha` (false), `tiers` (a first-match tier list; by default
+  `standard` for a plan that destroys nothing and `destructive` otherwise), and up to 10 `stages` (`name`, `when.tier`
+  naming tiers of the policy, `acceptEarly`, `timeout`, `minWait`, up to 32 `obligations` across the policy). An
+  obligation has `id`, `scope` (`changeScopeSchema`), `require`, `carryOver` (true), `rejectPolicy` (`end` or
+  `count`) and `minWait`. A `require` node has counts (`human`, `ai`, `any`, 1 to 20 each, all of which must hold)
+  or `all_of` / `any_of` (at most 10 children, 3 levels), with `grants` (claim conditions, optionally of one
+  `issuer`, ANDed down the tree), `distinctBy` (a claim path; approvers must differ in it, one without it does not
+  count) and `reviewers` on a counting node; `exclusive` on the top node only. The schema is strict: an unknown key
+  (`holdLeaseDuringApproval`, say) is an issue at its path. Refused: an `ai` count without `reviewers`, a reviewer
+  named without a namespace (a managed reviewer: S11), and a policy in which no obligation can count a human.
+- **Applicability (deterministic).** The runner fingerprints every obligation scope it is given (`JobRunInputs.
+  obligations`, copied by BeforeRun) and reports the changing addresses each matched (`obligationChanges`); the plan
+  record keeps them, the scopes used (`obligationScopes`, so the apply re-fingerprints the same) and the
+  `requiredObligations` of allowed providers and provisioner exceptions. An obligation applies when its stage's
+  `when` holds and its scope matched a change or the plan requires it by id; one the plan reports nothing about (the
+  policy gained it later) applies (fail-closed); a required obligation the policy lacks blocks the plan (`FAILED`,
+  `approval-blocked`). A stage applies when one of its obligations does; stages without applicable obligations are
+  skipped.
+- **Counting.** The latest decision of a principal (by `canonicalId`) per obligation wins: `withdraw` and `reject`
+  end an approval. An approval counts while it is bound to the plan's `sha256` and the obligation's fingerprint,
+  younger than `approvalTtl` from when it was first given (carry-over keeps the original time), and, in a stage
+  without `acceptEarly`, given after the stage opened (carried approvals count once their stage opens). Quorum counts
+  distinct principals; `human` and `ai` actors only; an AI only where an `ai` or `any` count lists its
+  `canonicalId` in `reviewers` (S11 adds managed reviewers by name); with separation of duties the plan job's
+  requester (`requester.canonicalId`) never counts. With `exclusive`, a principal that approved several applicable
+  obligations does not count towards the exclusive one (and the API refuses such an approval).
+- **Destructive plans** (the tier `destructive`, or any delete or replace, or an unreadable summary) need at least one
+  counted human approval among the obligations that apply, whatever the policy says (`humanRequired`).
+- **Eligibility** for a decision: the `plan:approve` scope on the stack (the approver's own source's grants, so one
+  source's claims never satisfy another's rules), then the evaluator's rules (separation of duties, a counting actor,
+  a node of the quorum it can count at). Rejections count only from eligible principals.
+- **Outcome.** `rejected` (an eligible rejection of an applicable obligation with `rejectPolicy: end`) wins; then
+  `met` (every applicable stage open and met, `minWait`s passed, the human rule held); then `expired` (the policy's
+  `timeout` from the gate's opening, or an open stage's `timeout` from its opening). `wakeAt` is the next time the
+  result can change without a decision (a `minWait`, a timeout, an approval's TTL).
+- **The gate.** PLANNED → `gate.opened` (the job records `gate: { openedAt, stages }`) → AWAITING_APPROVAL. The gate
+  records the carry-over links once, opens stages in order as the evaluator asks (one write per stage, with a
+  `stage.opened` event) and ends with `approval.met` (then `credentials.met` without slots: ARMED; an `auto` job
+  queues its apply), `approval.rejected` (REJECTED), `approval.expired` (APPROVAL_EXPIRED) or, when the plan went
+  stale meanwhile, `stale`. A stack with slots stays AWAITING_CREDENTIALS until S8. While pending, the workflow waits
+  in **GateWait**: the step receives the task token, stores it on the job (`gate.token`) and then checks for a
+  decision it has not announced or a result the gate would act on, and resumes its own wait if so (the `steps` role
+  holds `orchestrator` `signal` for that), so a decision recorded while the token was not stored is never missed.
+  The wait's timeout is `wakeAt` (at most 6 hours), after which the gate runs again.
+- **Decisions** (`POST /v1/plans/{planId}/decisions`, `plan:approve`): `{ decision, obligations, planSha256,
+  fingerprints, comment? }`. Refused: a stack with `approval: none` or a plan job not in AWAITING_APPROVAL (409; so
+  **withdrawal ends when the plan is armed**, narrower than "until the apply starts"), a stale plan (409), a hash or
+  a fingerprint that is not the plan's (409, at `planSha256` or `fingerprints.<id>`), an ineligible principal (403,
+  issues at `obligations.<i>`), an obligation that does not apply, a stage not yet open without `acceptEarly`, an
+  exclusive conflict, a withdrawal of nothing (409). The record is written with `checkPlan` on the plan's version;
+  `Idempotency-Key` derives its ID from the principal, the plan and the key (a replay is 200, another request with
+  the key 422). The API then resumes the gate's stored token (a used or unknown one is ignored).
+  `GET /v1/plans/{planId}/approval` (`stack:read`) shows the plan's hashes, the evaluation (the obligation matrix
+  with changes, approvals, rejections, stage times) and the decisions. The CLI's `approve` reads that view first and
+  sends the hash and fingerprints it shows.
+- **Apply submission** additionally re-evaluates the plan at that time: an ARMED plan whose approvals have since
+  passed `approvalTtl` is refused (`plan-not-approved`, 409).
+- **Carry-over links.** A plan or auto job may name `carryOverFrom` (a plan of the same stack). When its gate opens,
+  each live approval of that plan for an obligation that allows carry-over, applies to the new plan and has the same
+  fingerprint in both (and, strictly, the same source version) is recorded as a new decision record on the new plan
+  (`carriedFrom: { planId, decisionId, givenAt }`, ID `c` + 40 hex digits of a SHA-256 of the two IDs, bound to the new
+  plan's hash and fingerprints). Records stay append-only. `replanOnStale` (which would name it automatically) is
+  not built yet.
+- **Notifications** (outbound only, see Open questions): the gate and Finalize put events (`stage.opened`,
+  `decision.recorded`, `gate.approved`, `gate.rejected`, `gate.expired`, `job.finished`) with deterministic IDs
+  (`<jobId>:<what>`) into the workflow state's `outbox`; the **Notify** step delivers them, retried with backoff for
+  about an hour, after which the workflow goes on without them. `notifier-eventbridge` puts one entry per event
+  (`DetailType` `seifert.<type>`, the event as `Detail`; consumers dedupe on `detail.id`); `notifier-github-pr` sets a
+  commit status on the pinned commit (`<context>/<stack>/approval` and `<context>/<stack>/<kind>`) with an
+  installation token for that one repository with `statuses: write` only, from its own App (its key in a second
+  `github-app-secret`); events of jobs without a GitHub source go nowhere. `notifier-slack` is not built.
+- **Audit export.** The `AuditArchive` port (`audit-s3`: `PutObject` with `If-None-Match: *` and a SHA-256 checksum)
+  and `AuditExporter` (core): after Finalize and the gate, the workflow exports the job's stack's audit events after
+  the stack's `auditCursor` as `audit/<stack>/<ts>-<id>.json`, each preceded by the decision record a `decision.*`
+  event names (`decisions/<stack>/<planId>/<decisionId>.json`), then advances the cursor; repeats are absorbed by the
+  write-once put. Module `audit-export`: Object Lock at creation, versioning, default retention (`COMPLIANCE` for
+  production, `GOVERNANCE` for disposable, 365 days), no public access, TLS only, SSE-S3, and `export` (steps) as
+  `s3:PutObject` under `audit/` and `decisions/` only.
 
 ## Approver-supplied credentials
 
@@ -1059,10 +1154,12 @@ a subset of the HCL modules). Each forked file starts with a provenance note nam
   budget check, path-named validation errors, and the generator itself.
 - **Replaced:** the port kinds and the role-by-port requirement table now describe Seifert's ports and roles: `api`,
   `steps` (the workflow step handlers), `runner`, `dashboard`, `reviewer`. Grants are derived from the requirement rows; nothing
-  is hand-written.
+  is hand-written. S7 adds the port kind `audit` (row `audit` `export` for `steps`) and the row `orchestrator`
+  `signal` for `steps`.
 - **HCL modules.** Forked: `lambda-app` (adapted in S6c), `dynamodb`, `s3`, `kms-signing-key`, `alb-lambda-target`,
   `static-site` (not needed: the dashboard function serves its own assets; kept until S10), `private-network`. New:
-  `step-functions`, `ecs-runner`, `api-gateway`, `github-app-secret`, `s3-source`, `kms-vault`, and `target-roles`
+  `step-functions`, `ecs-runner`, `api-gateway`, `github-app-secret`, `s3-source`, `kms-vault`, `eventbridge-notifier`
+  and `audit-export` (S7), and `target-roles`
   (installed in each target account: the read-only plan role, the target role, and the slot roles' trust policy);
   `codebuild-runner` and `lambda-runner` come with S9, `verified-access` with the dashboard (S10).
 - **Build.** `seifert build` produces the Lambda bundles, the runner image context, and (S10) the dashboard.
@@ -1084,8 +1181,8 @@ a subset of the HCL modules). Each forked file starts with a provenance note nam
   `deploymentRegistryOptions` carries it and the executors' `minBackstopMarginSec` into the registry compile.
 - **The aws platform** composes exactly `store-dynamodb`, `orchestrator-sfn`, one `executor-ecs` (the job role's
   name is fixed), `source-github-app` and `source-s3`, `blob-s3`, `vault-kms` and optionally `signer-aws-kms`;
-  anything else is refused at its slot (`executors.<key>`, `sources.<key>`, ...), as are the notifier (S7), the
-  reviewer (S11), an exposed dashboard (S10), and a deployment margin below the ECS stop path at `backstopMargin`. It
+  optionally (S7) `notifier-eventbridge` or `notifier-github-pr` and `audit-s3`; anything else is refused at its
+  slot (`executors.<key>`, `sources.<key>`, ...), as are the reviewer (S11), an exposed dashboard (S10), and a deployment margin below the ECS stop path at `backstopMargin`. It
   deploys `api`, `steps` and (a placeholder until S10 that authenticates the proxy assertion and answers 501)
   `dashboard` as Lambda functions `<deployment>-<function id>` (`lambda-app`), the api behind an HTTP API
   (`api-gateway`); the runner role is no function, `executor-ecs` gives its grants to the job role.
@@ -1117,7 +1214,8 @@ a subset of the HCL modules). Each forked file starts with a provenance note nam
   `api.github.com` and `codeload.github.com` needs an egress proxy or AWS Network Firewall (Later).
 - **The standalone platform** is one Node process: the api on a loopback port, `orchestrator-inprocess`,
   `store-sqlite`, `blob-fs`, `vault-local` (its key from a runtime environment value, written to a 0600 key file
-  for the runner) and `executor-local`. It serves on a second loopback port an S3-compatible archive server
+  for the runner), `executor-local` and optionally (S7) `notifier-local-events` (events appended once by ID to
+  `<stateDirectory>/events.jsonl`); it has no audit archive (refused at `audit`). It serves on a second loopback port an S3-compatible archive server
   (`<state>/archives/<bucket>/<key>`, versioned by content, old versions kept once reported) that the
   `source-local-archives` selection reaches with `source-s3`'s code, so the runner pulls a pinned version through
   the Source port, and a Terraform `http` backend (`/_state/<stack>`, with `LOCK`/`UNLOCK`), so stacks keep remote
@@ -1161,7 +1259,10 @@ to destroy its table, its KMS keys and the audit bucket.
 - **Least privilege.** Grants are derived from requirement rows. Runner sessions are confined to their own job by
   session tags. The API cannot decrypt the vault. Seifert has no standing write access when slots are used.
 - **Audit.** Every change in CloudTrail carries `SourceIdentity` and Seifert session tags. Decisions and jobs are
-  exported to S3 with Object Lock.
+  exported to S3 with Object Lock (S7, [The gate (S7)](#the-gate-s7)). The approval evaluator, the grant matcher and
+  claim matching are property-tested (seeded, no dependency): input order and foreign decisions never change the
+  result, decisions that may not count change nothing, more eligible approvals never unmeet a policy, AIs alone never
+  arm a destructive plan, and the matcher never matches through the prototype.
 
 ## Milestones
 
@@ -1185,9 +1286,15 @@ to destroy its table, its KMS keys and the audit bucket.
 
 
 - Human approval channel: Seifert's API, CLI and dashboard only, or also GitHub reviews and Slack actions mirrored in?
-- Should AI reviewers start in advisory mode only (shown, never counted)?
+  **S7 default, to confirm:** the API and the CLI only (the dashboard comes with S10); GitHub and Slack are outbound
+  notifications only, nothing is mirrored in.
+- Should AI reviewers start in advisory mode only (shown, never counted)? **S7 default, to confirm:** an AI counts only
+  where an obligation's `ai` or `any` count names it in `reviewers`, and never alone for a destructive plan.
 - Who counts as the requester for separation of duties: the token's actor, the commit author, or the PR author?
-- Should repositories be able to add stricter obligations through a checked-in file?
+  **S7 default, to confirm:** the submitting token's `canonicalId`; commit and PR authors are not considered
+  (TODO(Later)).
+- Should repositories be able to add stricter obligations through a checked-in file? **S7 default, to confirm:**
+  no; obligations come from the registry only.
 - Which identity provider issues human tokens, and where do groups come from?
 - Which IAP fronts the dashboard first: Verified Access or ALB OIDC?
 - Is AWS IAM Identity Center how approvers obtain credentials (this decides principal binding)?

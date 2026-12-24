@@ -792,3 +792,100 @@ Found wrong or underspecified in ARCHITECTURE.md:
 - The job role's assumption of registry roles had no source of ARNs in the generated root; a path convention does.
 - `executor-local-docker` alone cannot give a daemon-free end-to-end run, and a containerized runner cannot reach a
   loopback-only standalone server.
+
+## 2026-12-25 — S7: approvals, the gate, notifiers, the audit export, required job tags
+
+Built (commits e66363a to the docs commit after 3c2dfdb):
+
+- `core/approval-policy.ts` (the policy schema, strict, path-named issues) and `core/approvals.ts` (the pure
+  evaluator `evaluateApproval`, `decisionIssues`, `carriedApprovals`, `planTier`); the registry parses policies and
+  checks that `requireObligation` of providers and provisioner exceptions names an obligation of the policy.
+- The gate (`core/workflow.ts`): Gate, GateWait (task token stored on the job, self-resume when a decision was
+  missed), Notify (an `outbox` in the workflow state); `Scheduler.updateGate`, `recordDecision`, `advance` with a
+  `from` status, `carryOverFrom`, the apply-time re-evaluation (`plan-not-approved`); the state machine's GateWait
+  (`lambda:invoke.waitForTaskToken`) and Notify states; the in-process engine's equivalents; the runner fingerprints
+  the policy's scopes and reports each obligation's changed addresses.
+- API: `GET /v1/plans/{planId}/approval`, `POST /v1/plans/{planId}/decisions`; job views show `gate`, `tags` and
+  `carryOverFrom`; the S6b refusal of policies is gone. CLI: `approval`, `approve`, `reject`, `withdraw`,
+  `--carry-over-from`, `--tag`.
+- The Notifier port and contract (`testing/notifier-contract.ts`, `MemoryNotifier`); adapters
+  `notifier-eventbridge` (PutEvents over fetch and SigV4; module `eventbridge-notifier`) and `notifier-github-pr`
+  (commit statuses; `github-app-secret` gains `secret_suffix` and a `publish` policy); the standalone platform's
+  `notifier-local-events`.
+- The audit export: port kind `audit` (`AuditArchive`, contract and `MemoryAuditArchive`), `AuditExporter` (core),
+  adapter `audit-s3`, module `audit-export` (Object Lock); rows `audit` `export` and `orchestrator` `signal` for
+  `steps`. The aws platform composes the notifier and the archive; the example deployment uses both and its
+  `prod-network` stack has a policy.
+- Required job tags: request `tags`, `jobTagIssues` at submission and in the runner before `init`.
+
+Defaults applied for the open questions (to confirm; recorded in ARCHITECTURE.md "Open questions"):
+
+- Approvals through the API and the CLI only (the dashboard is S10); GitHub and EventBridge are outbound only.
+- An AI counts only where an `ai` or `any` count names its `canonicalId` in `reviewers`, never alone for a
+  destructive plan; managed reviewers by name are refused until S11.
+- The requester for separation of duties is the submitting token's `canonicalId`; commit and PR authors are not
+  considered (TODO(Later)).
+- No checked-in obligation files.
+
+Decisions where ARCHITECTURE.md was silent (recorded in "The gate (S7)" and the sections they touch):
+
+- `workload` principals never count (like `unknown`).
+- Tiers are part of the policy (default `standard` / `destructive`); "destructive" is also any delete or replace and an
+  unreadable summary, so renaming tiers cannot switch off the human rule.
+- Obligation `grants` are claim conditions (with an optional `issuer`) on top of the `plan:approve` scope from the
+  approver's own source, so one issuer's claims cannot satisfy a rule meant for another.
+- `exclusive` lives on an obligation's `require`; `rejectPolicy: count` records a rejection that simply does not
+  count; rejections are honoured from eligible principals at any stage.
+- An obligation the plan reports nothing about applies (fail-closed); a required obligation unknown to the policy
+  fails the plan (`approval-blocked`).
+- Stage opening times are recorded on the job (`gate`), since they cannot be derived once decisions are withdrawn.
+- One GateWait serves every stage, with the evaluator's `wakeAt` (at most 6 hours) as its timeout; the API resumes
+  it on every decision, and GateWait resumes itself if a decision landed before its token was stored.
+- Withdrawals and decisions need AWAITING_APPROVAL: withdrawal ends when the plan is armed (the architecture says
+  "until the apply starts"); an armed plan is re-evaluated at apply submission (TTL).
+- Carry-over sources are explicit (`carryOverFrom` on a plan or auto job; `replanOnStale` would set it, and is
+  refused when `true` until a later slice); links are new decision records with `carriedFrom`, bound to the new
+  plan's hash and fingerprints and keeping the original time for `approvalTtl`.
+- Notifications travel in the workflow state (`outbox`) through a Notify step with retries, not a store outbox; IDs
+  are deterministic, so a redelivery is recognisable. The GitHub notifier posts commit statuses (no PR number is
+  known to Seifert), with a separate App limited to `statuses: write`.
+- The audit export keys objects by the store keys, writes with `If-None-Match: *`, keeps its cursor on the stack
+  state, and runs after Finalize and the gate (best effort; the cursor catches up).
+- Required job tags: keys a request must set (`tags`), checked at submission and by the runner.
+- The standalone platform's notifier writes JSON lines to its state directory; it has no audit archive.
+
+Dependencies: none new. Property tests use a seeded mulberry32 in the test file rather than a property-testing
+library.
+
+Verified:
+
+- `pnpm install --frozen-lockfile`, `pnpm typecheck`, `pnpm lint`, `pnpm build` exit 0; `pnpm test` twice: 74 files
+  (72 passed, 2 skipped), 908 tests passed, 29 skipped, both runs (S6c ended at 861 passed).
+- `SEIFERT_TEST_E2E=1 npx vitest run packages/platforms/standalone`: 4 of 4 (the real runner bundle, terraform
+  1.15.8): the `approval: none` stack as before, then the gated stack: AWAITING_APPROVAL, the requester's approval
+  403 (separation of duties), another principal's 201, ARMED, apply SUCCEEDED, the state's output in the http
+  backend; about 1.6 s. The daemon-free variant runs in plain `pnpm test` and checks the events file.
+- Terraform 1.15.8, hashicorp/aws 6.75.0 (plugin cache under `.agents-workspace/tmp`): `terraform test`
+  eventbridge-notifier 2/2, audit-export 3/3, step-functions 3/3; `terraform validate` github-app-secret;
+  `terraform fmt -check -recursive infra` clean. The example's root regenerated with `seifert infra generate
+  --vendor` (now with the notifier and audit modules) passes `terraform validate`.
+
+Not verified (no cloud; listed in TODO.md): GateWait's `waitForTaskToken` with JSONata `TimeoutSeconds` and the
+Notify catch's `$sift`; `SendTaskSuccess` from steps; EventBridge `PutEvents` under the `events:source` condition;
+S3 conditional writes with a checksum on an Object Lock bucket; GitHub's commit status API with a
+`statuses: write` installation token.
+
+Found wrong or underspecified in ARCHITECTURE.md:
+
+- "Withdrawal is possible until the apply starts" conflicts with the plan job's state machine (ARMED has no way back
+  to AWAITING_APPROVAL and the plan's workflow has ended); withdrawal ends at arming for now.
+- "The gate is a loop over stages, each a `waitForTaskToken` state with the stage timeout" needs the stage opening
+  times, `minWait`, `acceptEarly`, TTL expiry and the gate's own timeout in one wake-up time; one wait state with the
+  evaluator's next deadline does that.
+- Where tiers are defined, and what "destructive" means, was not said; nor which earlier plan carry-over takes
+  approvals from, nor where per-obligation scope matches come from (the runner reports them now).
+- Obligation `grants` without an issuer would let any trusted issuer's claims satisfy them; the approver's own
+  `plan:approve` grant is required too.
+- "The decision records gain a link to the new plan" contradicts "append-only": links are new records (as the S4
+  entry noted).
+- The `Notifier` port was listed but no deployment slot could hold two notifiers; the slot holds one.
