@@ -1,0 +1,197 @@
+import {
+  type AdapterSelection,
+  type DeploymentConfig,
+  type DeploymentValidationIssue,
+  FUNCTION_ROLES,
+  type InfraDescriptor,
+  isS3Prefix,
+  type PlatformManifest,
+  type PlatformSelection,
+  s3BucketSchema,
+} from "@moriyoshi/seifert-core";
+import { z } from "zod";
+
+/**
+ * The standalone platform (ARCHITECTURE.md, "Repository layout"): one Node process for local
+ * development that serves the api role over HTTP on a loopback address and runs the job workflow
+ * in process (`orchestrator-inprocess`), with `store-sqlite`, `blob-fs`, `vault-local` and the
+ * local executor (`executor-local`: the runner as a child process, or the runner image through
+ * docker). It has no cloud and no Terraform infrastructure (`infra-gen` answers not-applicable).
+ *
+ * Sources: stacks pull from a local, S3-compatible archive server the process serves on loopback
+ * (`<stateDirectory>/archives/<bucket>/<key>`, versioned by content), through the real
+ * `source-s3` adapter, so the runner pulls a pinned version through the Source port and nothing is
+ * uploaded through the API (`localArchiveSource`). GitHub sources are refused (no App key handling
+ * here).
+ *
+ * State: the process also serves a Terraform `http` backend (`<services>/_state/<stack>`, with
+ * `LOCK`/`UNLOCK`), so stacks keep remote state; local state stays refused by the runner.
+ */
+export const PLATFORM_ID = "standalone";
+/** The selection id of the standalone archive source (`localArchiveSource`). */
+export const LOCAL_ARCHIVES_ID = "source-local-archives";
+
+const role = z.enum(FUNCTION_ROLES);
+export const configSchema = z.strictObject({
+  roles: z.array(role).min(1),
+  split: z.array(role),
+  http: z.array(role).optional(),
+  settings: z.partialRecord(role, z.object({}).passthrough()).optional(),
+  /** Where the store, blobs, the vault key file, archives, state and run scratch live. */
+  stateDirectory: z.string().startsWith("/"),
+  /** The API's loopback port (0: any free port). */
+  port: z.number().int().min(0).max(65535).default(8080),
+  /** The archive and state server's loopback port (0: any free port). */
+  servicesPort: z.number().int().min(0).max(65535).default(0),
+});
+export type Config = z.input<typeof configSchema>;
+
+const SUPPORTED: Record<string, readonly string[]> = {
+  store: ["store-sqlite"],
+  orchestrator: ["orchestrator-inprocess"],
+  executors: ["executor-local"],
+  sources: [LOCAL_ARCHIVES_ID],
+  blob: ["blob-fs"],
+  vault: ["vault-local"],
+};
+
+export function deploymentIssues(
+  deployment: DeploymentConfig,
+): DeploymentValidationIssue[] {
+  const issues: DeploymentValidationIssue[] = [];
+  const parsed = configSchema.safeParse(deployment.platform.config);
+  if (!parsed.success)
+    return parsed.error.issues.map((issue) => ({
+      path: ["platform", "config", ...issue.path.map(String)].join("."),
+      message: issue.message,
+    }));
+  for (const required of ["api", "steps", "runner"] as const)
+    if (!parsed.data.roles.includes(required))
+      issues.push({
+        path: "platform.config.roles",
+        message: `The standalone platform runs the ${required} role`,
+      });
+  for (const other of ["dashboard", "reviewer"] as const)
+    if (parsed.data.roles.includes(other))
+      issues.push({
+        path: "platform.config.roles",
+        message: `The standalone platform does not serve the ${other} role (S10, S11)`,
+      });
+  const check = (path: string, id: string, slot: string) => {
+    const allowed = SUPPORTED[slot];
+    if (allowed && !allowed.includes(id))
+      issues.push({
+        path,
+        message: `The standalone platform composes ${allowed.join(" or ")} here, not ${id}`,
+      });
+  };
+  for (const slot of ["store", "orchestrator", "blob", "vault"])
+    check(
+      slot,
+      (deployment as unknown as Record<string, { manifest: { id: string } }>)[
+        slot
+      ]?.manifest.id ?? "",
+      slot,
+    );
+  for (const slot of ["notifier", "reviewer", "signer"])
+    if ((deployment as unknown as Record<string, unknown>)[slot] !== undefined)
+      issues.push({
+        path: slot,
+        message: `The standalone platform does not compose a ${slot}`,
+      });
+  for (const [key, selection] of Object.entries(deployment.executors))
+    check(`executors.${key}`, selection.manifest.id, "executors");
+  for (const [key, selection] of Object.entries(deployment.sources)) {
+    check(`sources.${key}`, selection.manifest.id, "sources");
+  }
+  return issues;
+}
+
+const archiveSourceConfig = z.strictObject({
+  /** Buckets (directories under `<stateDirectory>/archives/`) and key prefixes stacks may name. */
+  locations: z
+    .array(
+      z.strictObject({
+        bucket: s3BucketSchema,
+        prefix: z.string().refine(isS3Prefix, {
+          message: "must be a key prefix of /-separated segments ending in /",
+        }),
+      }),
+    )
+    .min(1),
+});
+
+/**
+ * The standalone platform's source: `source-s3`'s code against the platform's own archive server
+ * (no cloud, so no AWS credentials or module). Its kind is `s3`: stacks name a bucket and a key,
+ * and every job pins a version. Only the standalone platform composes it; the aws platform refuses
+ * it at `sources.<key>`.
+ */
+export function localArchiveSource(config: {
+  locations: { bucket: string; prefix: string }[];
+}): AdapterSelection {
+  return {
+    manifest: {
+      id: LOCAL_ARCHIVES_ID,
+      kind: "source",
+      configSchema: archiveSourceConfig,
+      capabilities: { sourceKind: "s3" },
+      runtimes: ["node"],
+      requires: ["long-lived-process"],
+    },
+    infra: {
+      module: { provider: "local", component: "local-archives", outputs: {} },
+      inputs: () => ({}),
+      resources: { primary: "local" },
+      capabilities: {
+        resolve: { primary: null },
+        mint: { primary: null },
+        fetch: { primary: null },
+      },
+      bindings: [],
+    },
+    config: archiveSourceConfig.parse(config),
+    runtimeModule: "@moriyoshi/seifert-source-s3",
+  };
+}
+
+export const manifest: PlatformManifest<Config> = {
+  id: PLATFORM_ID,
+  kind: "platform",
+  runtime: "node",
+  compute: "long-lived",
+  configSchema,
+  capabilities: {},
+  runtimes: ["node"],
+  requires: [],
+  provides: [
+    "writable-filesystem",
+    "long-lived-process",
+    "shared-process-state",
+  ],
+  authorization: "none",
+  // vault-local's key arrives as a runtime environment value, never in generated files.
+  valueSecrets: "external",
+  bindingKinds: ["env", "secret"],
+  configReferenceKinds: ["env"],
+  reservedBindings: [],
+  deploymentIssues,
+};
+
+/** No Terraform: everything runs in the one process. */
+export const infra: InfraDescriptor<Config> = {
+  module: { provider: "local", component: "standalone", outputs: {} },
+  inputs: () => ({}),
+  resources: {},
+  capabilities: {},
+  bindings: [],
+};
+
+export function standalonePlatform(config: Config): PlatformSelection {
+  return {
+    manifest: manifest as PlatformManifest,
+    infra: infra as InfraDescriptor<unknown>,
+    config: configSchema.parse(config),
+    runtimeModule: "@moriyoshi/seifert-platform-standalone",
+  };
+}

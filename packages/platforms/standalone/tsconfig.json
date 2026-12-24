@@ -1,0 +1,19 @@
+{
+  "extends": "../../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist",
+    "types": ["node"]
+  },
+  "include": ["src/**/*.ts"],
+  "exclude": ["src/**/*.test.ts", "src/test-support/**"],
+  "references": [
+    { "path": "../../core" },
+    { "path": "../../http" },
+    { "path": "../../adapters/executor-local" },
+    { "path": "../../adapters/orchestrator-inprocess" },
+    { "path": "../../adapters/source-s3" },
+    { "path": "../../adapters/store-sqlite" },
+    { "path": "../../adapters/vault-local" }
+  ]
+}

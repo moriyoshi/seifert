@@ -1,0 +1,37 @@
+{
+  "name": "@moriyoshi/seifert-platform-standalone",
+  "version": "0.0.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "development": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": "^22.18.0 || >=23.6.0"
+  },
+  "dependencies": {
+    "@moriyoshi/seifert-core": "workspace:*",
+    "@moriyoshi/seifert-executor-local": "workspace:*",
+    "@moriyoshi/seifert-http": "workspace:*",
+    "@moriyoshi/seifert-orchestrator-inprocess": "workspace:*",
+    "@moriyoshi/seifert-source-s3": "workspace:*",
+    "@moriyoshi/seifert-store-sqlite": "workspace:*",
+    "@moriyoshi/seifert-vault-local": "workspace:*",
+    "hono": "4.13.24",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@moriyoshi/seifert-runner": "workspace:*",
+    "@moriyoshi/seifert-testing": "workspace:*",
+    "esbuild": "0.28.2",
+    "@moriyoshi/seifert-blob-fs": "workspace:*"
+  }
+}

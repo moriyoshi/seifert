@@ -28,6 +28,15 @@
     },
     {
       "path": "../adapters/source-s3"
+    },
+    {
+      "path": "../adapters/store-sqlite"
+    },
+    {
+      "path": "../adapters/blob-fs"
+    },
+    {
+      "path": "../adapters/vault-local"
     }
   ]
 }

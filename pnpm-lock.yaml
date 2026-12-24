@@ -257,6 +257,19 @@ importers:
         specifier: workspace:*
         version: link:../../testing
 
+  packages/adapters/executor-local:
+    dependencies:
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@moriyoshi/seifert-core':
+        specifier: workspace:*
+        version: link:../../core
+      '@moriyoshi/seifert-testing':
+        specifier: workspace:*
+        version: link:../../testing
+
   packages/adapters/orchestrator-inprocess:
     dependencies:
       zod:
@@ -507,11 +520,57 @@ importers:
         specifier: workspace:*
         version: link:../../testing
 
+  packages/platforms/standalone:
+    dependencies:
+      '@moriyoshi/seifert-core':
+        specifier: workspace:*
+        version: link:../../core
+      '@moriyoshi/seifert-executor-local':
+        specifier: workspace:*
+        version: link:../../adapters/executor-local
+      '@moriyoshi/seifert-http':
+        specifier: workspace:*
+        version: link:../../http
+      '@moriyoshi/seifert-orchestrator-inprocess':
+        specifier: workspace:*
+        version: link:../../adapters/orchestrator-inprocess
+      '@moriyoshi/seifert-source-s3':
+        specifier: workspace:*
+        version: link:../../adapters/source-s3
+      '@moriyoshi/seifert-store-sqlite':
+        specifier: workspace:*
+        version: link:../../adapters/store-sqlite
+      '@moriyoshi/seifert-vault-local':
+        specifier: workspace:*
+        version: link:../../adapters/vault-local
+      hono:
+        specifier: 4.13.24
+        version: 4.13.24
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@moriyoshi/seifert-blob-fs':
+        specifier: workspace:*
+        version: link:../../adapters/blob-fs
+      '@moriyoshi/seifert-runner':
+        specifier: workspace:*
+        version: link:../../runner
+      '@moriyoshi/seifert-testing':
+        specifier: workspace:*
+        version: link:../../testing
+      esbuild:
+        specifier: 0.28.2
+        version: 0.28.2
+
   packages/runner:
     dependencies:
       '@moriyoshi/seifert-aws-signing':
         specifier: workspace:*
         version: link:../aws-signing
+      '@moriyoshi/seifert-blob-fs':
+        specifier: workspace:*
+        version: link:../adapters/blob-fs
       '@moriyoshi/seifert-blob-s3':
         specifier: workspace:*
         version: link:../adapters/blob-s3
@@ -527,9 +586,15 @@ importers:
       '@moriyoshi/seifert-store-dynamodb':
         specifier: workspace:*
         version: link:../adapters/store-dynamodb
+      '@moriyoshi/seifert-store-sqlite':
+        specifier: workspace:*
+        version: link:../adapters/store-sqlite
       '@moriyoshi/seifert-vault-kms':
         specifier: workspace:*
         version: link:../adapters/vault-kms
+      '@moriyoshi/seifert-vault-local':
+        specifier: workspace:*
+        version: link:../adapters/vault-local
       zod:
         specifier: 4.6.7
         version: 4.6.7

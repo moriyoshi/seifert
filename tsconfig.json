@@ -63,6 +63,12 @@
     },
     {
       "path": "./packages/cli"
+    },
+    {
+      "path": "./packages/adapters/executor-local"
+    },
+    {
+      "path": "./packages/platforms/standalone"
     }
   ]
 }

@@ -27,7 +27,7 @@ export const runnerSourcesSchema = z.record(
   }),
 );
 
-export const runnerSettingsSchema = z.strictObject({
+const commonSettings = {
   /** The job, the stack and the plan (`-` for none): the executor's per-run values. */
   SEIFERT_JOB_ID: z.string().regex(RECORD_ID).max(80),
   SEIFERT_STACK: z.string().regex(STACK_NAME_RULE),
@@ -35,14 +35,8 @@ export const runnerSettingsSchema = z.strictObject({
     z.literal(NO_PLAN_ID),
     z.string().regex(RECORD_ID),
   ]),
-  /** The job role the runner assumes with its session tags (the `ecs-runner` module sets it). */
-  SEIFERT_JOB_ROLE_ARN: z.string().regex(ROLE_ARN),
   /** The deployment's region: the store, the bucket, the vault and the job role's STS. */
   SEIFERT_REGION: z.string().regex(/^[a-z]{2}(?:-[a-z]+)+-\d$/),
-  SEIFERT_STORE_TABLE: z.string().regex(/^[A-Za-z0-9_.-]{3,255}$/),
-  SEIFERT_BLOB_BUCKET: z.string().regex(/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/),
-  SEIFERT_VAULT_KEY_ID: z.string().regex(KMS_ARN),
-  SEIFERT_VAULT_MAC_KEY_ID: z.string().regex(KMS_ARN),
   /** JSON: `{ "<sources key>": { "adapter": "source-github-app" | "source-s3", "config": {...} } }`. */
   SEIFERT_SOURCES: z
     .string()
@@ -72,8 +66,42 @@ export const runnerSettingsSchema = z.strictObject({
    */
   SEIFERT_CANCEL_GRACE_SEC: seconds(1, 90, 60),
   SEIFERT_LOCK_TIMEOUT_SEC: seconds(0, 3600, 300),
+};
+
+/** The AWS backends (the default): the job role, DynamoDB, S3 and KMS. */
+export const awsRunnerSettingsSchema = z.strictObject({
+  ...commonSettings,
+  SEIFERT_BACKEND: z.literal("aws").default("aws"),
+  /** The job role the runner assumes with its session tags (the `ecs-runner` module sets it). */
+  SEIFERT_JOB_ROLE_ARN: z.string().regex(ROLE_ARN),
+  SEIFERT_STORE_TABLE: z.string().regex(/^[A-Za-z0-9_.-]{3,255}$/),
+  SEIFERT_BLOB_BUCKET: z.string().regex(/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/),
+  SEIFERT_VAULT_KEY_ID: z.string().regex(KMS_ARN),
+  SEIFERT_VAULT_MAC_KEY_ID: z.string().regex(KMS_ARN),
 });
+
+/**
+ * The standalone platform's backends (`SEIFERT_BACKEND=local`): the SQLite store, the blob
+ * directory and the local vault's key file the standalone process uses. There is no job role and no
+ * cloud: Terraform gets no credentials (the endpoint answers every request with an error) and the
+ * caller-identity check is not made, so only stacks whose providers need no cloud credentials can
+ * run. The standalone executor alone sets it; the aws platform never does.
+ */
+export const localRunnerSettingsSchema = z.strictObject({
+  ...commonSettings,
+  SEIFERT_BACKEND: z.literal("local"),
+  SEIFERT_STORE_PATH: z.string().startsWith("/"),
+  SEIFERT_BLOB_ROOT: z.string().startsWith("/"),
+  SEIFERT_VAULT_KEY_FILE: z.string().startsWith("/"),
+});
+
+export const runnerSettingsSchema = z.union([
+  awsRunnerSettingsSchema,
+  localRunnerSettingsSchema,
+]);
 export type RunnerSettings = z.output<typeof runnerSettingsSchema>;
+export type AwsRunnerSettings = z.output<typeof awsRunnerSettingsSchema>;
+export type LocalRunnerSettings = z.output<typeof localRunnerSettingsSchema>;
 
 export type SettingsResult =
   | { ok: true; settings: RunnerSettings }
@@ -88,7 +116,11 @@ export function parseRunnerSettings(
       ([name, value]) => name.startsWith("SEIFERT_") && value !== undefined,
     ),
   );
-  const parsed = runnerSettingsSchema.safeParse(own);
+  const parsed = (
+    own.SEIFERT_BACKEND === "local"
+      ? localRunnerSettingsSchema
+      : awsRunnerSettingsSchema
+  ).safeParse(own);
   if (parsed.success) return { ok: true, settings: parsed.data };
   return {
     ok: false,

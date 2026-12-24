@@ -87,6 +87,7 @@ function settingsOf(job: JobRecord): RunnerSettings {
     SEIFERT_JOB_ID: job.id,
     SEIFERT_STACK: job.stack,
     SEIFERT_PLAN_ID: job.planId ?? "-",
+    SEIFERT_BACKEND: "aws",
     SEIFERT_JOB_ROLE_ARN: "arn:aws:iam::222222222222:role/seifert-runner-job",
     SEIFERT_REGION: "ap-northeast-1",
     SEIFERT_STORE_TABLE: "seifert",

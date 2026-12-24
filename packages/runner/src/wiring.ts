@@ -48,7 +48,11 @@ export interface RunnerSessions {
     region: string;
     sourceIdentityOf: string;
   }): Session & {
-    identity(): Promise<{ account: string; arn: string }>;
+    /**
+     * The session's caller identity (STS), for the pre-init account check. Absent only for the
+     * standalone platform's local backends, which have no cloud and lend Terraform nothing.
+     */
+    identity?(): Promise<{ account: string; arn: string }>;
   };
 }
 
@@ -222,7 +226,17 @@ export async function wireRun(options: {
       ...(access ? { token: access.token } : {}),
     },
     credentials: target,
-    callerIdentity: () => target.identity(),
+    ...(target.identity
+      ? {
+          callerIdentity: () =>
+            (
+              target.identity as () => Promise<{
+                account: string;
+                arn: string;
+              }>
+            )(),
+        }
+      : {}),
     fingerprintKey: vault.fingerprintKey,
     fetchPlanFile: async (planId) => {
       const object = await blob.get(planBlobKey(planId, "plan.bin"), {

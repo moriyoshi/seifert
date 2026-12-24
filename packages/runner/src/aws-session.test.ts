@@ -216,6 +216,30 @@ describe("runner settings", () => {
       false,
     );
   });
+  it("takes the standalone backends only with SEIFERT_BACKEND=local, and none of the AWS ones", () => {
+    const local = {
+      SEIFERT_JOB_ID: "job-1",
+      SEIFERT_STACK: "net",
+      SEIFERT_PLAN_ID: "-",
+      SEIFERT_REGION: "us-east-1",
+      SEIFERT_SOURCES: "{}",
+      SEIFERT_BACKEND: "local",
+      SEIFERT_STORE_PATH: "/state/store.sqlite",
+      SEIFERT_BLOB_ROOT: "/state/blob",
+      SEIFERT_VAULT_KEY_FILE: "/state/vault.key",
+    };
+    expect(parseRunnerSettings(local).ok).toBe(true);
+    const mixed = parseRunnerSettings({
+      ...local,
+      SEIFERT_JOB_ROLE_ARN: valid.SEIFERT_JOB_ROLE_ARN,
+    });
+    expect(mixed.ok ? [] : mixed.issues.map((i) => i.message)).toEqual([
+      "unknown settings SEIFERT_JOB_ROLE_ARN",
+    ]);
+    // Without the switch, the local settings are unknown to the AWS form.
+    const { SEIFERT_BACKEND: _backend, ...unswitched } = local;
+    expect(parseRunnerSettings(unswitched).ok).toBe(false);
+  });
 });
 
 describe("backend lock", () => {

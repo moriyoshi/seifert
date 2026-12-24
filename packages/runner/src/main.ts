@@ -1,9 +1,13 @@
+import { readFileSync } from "node:fs";
+import { create as blobFs } from "@moriyoshi/seifert-blob-fs";
 import { create as blobS3 } from "@moriyoshi/seifert-blob-s3";
 import type { Source } from "@moriyoshi/seifert-core";
 import { create as githubSource } from "@moriyoshi/seifert-source-github-app";
 import { create as s3Source } from "@moriyoshi/seifert-source-s3";
 import { create as dynamoStore } from "@moriyoshi/seifert-store-dynamodb";
+import { create as sqliteStore } from "@moriyoshi/seifert-store-sqlite";
 import { create as kmsVault } from "@moriyoshi/seifert-vault-kms";
+import { create as localVault } from "@moriyoshi/seifert-vault-local";
 import {
   AssumedRoleSession,
   baseSession,
@@ -13,8 +17,14 @@ import {
   sourceIdentityOf,
 } from "./aws-session.js";
 import { backendLockId } from "./backend-lock.js";
+import type { AwsCredentials } from "./credentials-endpoint.js";
 import { runApplyJob, runPlanJob, runUnlockJob } from "./job.js";
-import { parseRunnerSettings, type RunnerSettings } from "./settings.js";
+import {
+  type AwsRunnerSettings,
+  type LocalRunnerSettings,
+  parseRunnerSettings,
+  type RunnerSettings,
+} from "./settings.js";
 import {
   type RunnerBackends,
   RunnerRefusal,
@@ -34,12 +44,35 @@ import {
  *
  * SIGTERM (ECS stopping the task, `Executor.cancel`) and SIGINT start the graceful-stop path:
  * Terraform gets one interrupt, then the hard stop after the cancel grace. TODO(S9): the Lambda
- * runtime API loop for the Lambda executor (the job values in the payload). TODO(S6c): the
- * standalone platform's backends (`store-sqlite`, `blob-fs`, `vault-local`) for
- * `executor-local-docker`.
+ * runtime API loop for the Lambda executor (the job values in the payload).
+ *
+ * With `SEIFERT_BACKEND=local` (the standalone platform's executor) the runner uses the standalone
+ * process's `store-sqlite`, `blob-fs` and `vault-local` instead, has no job role and no target
+ * session: Terraform's credentials endpoint answers every request with an error, so only stacks
+ * whose providers need no cloud credentials can run, and the caller-identity check is not made.
  */
 
-function awsBackends(settings: RunnerSettings): RunnerBackends {
+function sourceOf(
+  settings: RunnerSettings,
+  type: string,
+  session: Session,
+): Source {
+  const selection = Object.hasOwn(settings.SEIFERT_SOURCES, type)
+    ? settings.SEIFERT_SOURCES[type]
+    : undefined;
+  if (!selection)
+    throw new RunnerRefusal(
+      `no source ${JSON.stringify(type)} in SEIFERT_SOURCES`,
+    );
+  if (selection.adapter === "source-github-app")
+    return githubSource(selection.config as never);
+  return s3Source(
+    { region: settings.SEIFERT_REGION, ...selection.config } as never,
+    { credentials: () => session.credentials() },
+  );
+}
+
+function awsBackends(settings: AwsRunnerSettings): RunnerBackends {
   const region = settings.SEIFERT_REGION;
   const credentials = (session: Session) => () => session.credentials();
   return {
@@ -61,25 +94,12 @@ function awsBackends(settings: RunnerSettings): RunnerBackends {
         },
         { credentials: credentials(session) },
       ),
-    source: (type, session): Source => {
-      const selection = Object.hasOwn(settings.SEIFERT_SOURCES, type)
-        ? settings.SEIFERT_SOURCES[type]
-        : undefined;
-      if (!selection)
-        throw new RunnerRefusal(
-          `no source ${JSON.stringify(type)} in SEIFERT_SOURCES`,
-        );
-      if (selection.adapter === "source-github-app")
-        return githubSource(selection.config as never);
-      return s3Source({ region, ...selection.config } as never, {
-        credentials: credentials(session),
-      });
-    },
+    source: (type, session) => sourceOf(settings, type, session),
   };
 }
 
 function awsSessions(
-  settings: RunnerSettings,
+  settings: AwsRunnerSettings,
   environment: NodeJS.ProcessEnv,
 ): RunnerSessions {
   const tags = {
@@ -110,6 +130,46 @@ function awsSessions(
   };
 }
 
+/** The standalone process's store, blob directory and vault (its key file). */
+async function openLocalBackends(
+  settings: LocalRunnerSettings,
+): Promise<RunnerBackends> {
+  const store = sqliteStore({ path: settings.SEIFERT_STORE_PATH });
+  const blob = blobFs({ root: settings.SEIFERT_BLOB_ROOT });
+  const key = readFileSync(settings.SEIFERT_VAULT_KEY_FILE, "utf8").trim();
+  const vault = await localVault({}, { key });
+  return {
+    store: () => store,
+    blob: () => blob,
+    vault: () => vault,
+    source: (type, session) => sourceOf(settings, type, session),
+  };
+}
+
+/**
+ * No cloud: the job session's credentials are placeholders that only a local, S3-compatible
+ * source server accepts (it verifies no signature), and Terraform is lent nothing.
+ */
+function localSessions(): RunnerSessions {
+  const job: Session = {
+    credentials: async (): Promise<AwsCredentials> => ({
+      accessKeyId: "seifert-local",
+      secretAccessKey: "seifert-local",
+      expiration: new Date(Date.now() + 3_600_000),
+    }),
+  };
+  return {
+    job,
+    target: () => ({
+      credentials: async () => {
+        throw new Error(
+          "the standalone runner lends Terraform no cloud credentials",
+        );
+      },
+    }),
+  };
+}
+
 async function main(): Promise<number> {
   const controller = new AbortController();
   for (const signal of ["SIGTERM", "SIGINT"] as const)
@@ -122,17 +182,21 @@ async function main(): Promise<number> {
     return 2;
   }
   const { settings } = parsed;
-  const sessions = awsSessions(settings, process.env);
+  const local = settings.SEIFERT_BACKEND === "local";
+  const sessions = local ? localSessions() : awsSessions(settings, process.env);
+  const backends = local
+    ? await openLocalBackends(settings)
+    : awsBackends(settings);
   const wired = await wireRun({
     settings,
-    backends: awsBackends(settings),
+    backends,
     sessions,
     inheritedEnv: process.env,
     now: Date.now,
     signal: controller.signal,
   });
   const { job, context } = wired;
-  if (job.kind === "unlock")
+  if (job.kind === "unlock" && !local)
     context.backendLock = (backend) =>
       backendLockId(backend, {
         credentials: () => context.credentials.credentials(),

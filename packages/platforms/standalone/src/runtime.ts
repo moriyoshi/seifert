@@ -1,0 +1,270 @@
+import { chmod, mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import {
+  type Clock,
+  type DeploymentConfig,
+  deploymentRegistryOptions,
+  type Executor,
+  isEnvRef,
+  JobWorkflow,
+  type Logger,
+  parseAuthSettings,
+  parseStackRegistry,
+  randomIds,
+  resolveDeployment,
+  Scheduler,
+  type Source,
+  type StackRegistry,
+  systemClock,
+} from "@moriyoshi/seifert-core";
+import { create as localExecutor } from "@moriyoshi/seifert-executor-local";
+import { createApiApp, createAuthenticator } from "@moriyoshi/seifert-http";
+import { create as inProcessOrchestrator } from "@moriyoshi/seifert-orchestrator-inprocess";
+import { create as s3Source } from "@moriyoshi/seifert-source-s3";
+import { create as sqliteStore } from "@moriyoshi/seifert-store-sqlite";
+import { create as localVault } from "@moriyoshi/seifert-vault-local";
+import { configSchema } from "./deployment.js";
+import { type Served, serve } from "./serve.js";
+import { servicesApp } from "./services.js";
+
+/**
+ * The standalone process: the API on a loopback port, the workflow in process, the runner as the
+ * local executor's child, and the archive and state services. Only the `env()` reference form is
+ * resolved in adapter configs (from `environment`), as the platform's manifest declares.
+ */
+export interface StandaloneOptions {
+  deployment: DeploymentConfig;
+  /** The stack registry document (compiled against the deployment here). */
+  registry: unknown;
+  /** The Terraform version the runner will use (the registry's constraints must allow it). */
+  terraformVersion: string;
+  environment?: Readonly<Record<string, string | undefined>>;
+  clock?: Clock;
+  logger?: Logger;
+  /** Replaces the deployment's executors (tests: a scripted runner, no processes). */
+  executors?: Readonly<Record<string, Executor>>;
+  /** The runner's output lines. */
+  output?: (jobId: string, line: string) => void;
+}
+
+export interface Standalone {
+  /** The API's origin. */
+  url: string;
+  /** The archive and state services' origin (`/_state/<stack>`, `/<bucket>/<key>`). */
+  servicesUrl: string;
+  /** Where stack archives go: `<archives>/<bucket>/<key>`. */
+  archives: string;
+  registry: StackRegistry;
+  workflow: JobWorkflow;
+  close(): Promise<void>;
+}
+
+/** The S3 region the source adapter signs for (the archive server ignores it). */
+const LOCAL_REGION = "us-east-1";
+
+function resolveEnv(
+  value: unknown,
+  environment: Readonly<Record<string, string | undefined>>,
+  at: string,
+): unknown {
+  if (isEnvRef(value)) {
+    const raw = environment[value.name] ?? value.defaultValue;
+    if (raw === undefined)
+      throw new Error(`${at}: the environment has no ${value.name}`);
+    return raw + (value.suffix ?? "");
+  }
+  if (Array.isArray(value))
+    return value.map((item, i) => resolveEnv(item, environment, `${at}.${i}`));
+  if (value !== null && typeof value === "object")
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [
+        key,
+        resolveEnv(item, environment, `${at}.${key}`),
+      ]),
+    );
+  return value;
+}
+
+export async function startStandalone(
+  options: StandaloneOptions,
+): Promise<Standalone> {
+  const deployment = resolveDeployment(options.deployment);
+  const environment = options.environment ?? process.env;
+  const clock = options.clock ?? systemClock;
+  const config = configSchema.parse(deployment.platform.config);
+  const state = config.stateDirectory;
+  const paths = {
+    archives: join(state, "archives"),
+    states: join(state, "tfstate"),
+    work: join(state, "work"),
+    vaultKey: join(state, "vault.key"),
+  };
+  for (const directory of [state, paths.archives, paths.states, paths.work])
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+
+  const parsed = parseStackRegistry(
+    options.registry,
+    deploymentRegistryOptions(deployment, {
+      terraformVersion: options.terraformVersion,
+    }),
+  );
+  if (!parsed.ok)
+    throw new Error(
+      `the stack registry is invalid: ${parsed.issues.map((i) => `${i.path}: ${i.message}`).join("; ")}`,
+    );
+  const registry = parsed.registry;
+  const stacks = (name: string) => registry.get(name);
+
+  const storeConfig = resolveEnv(
+    deployment.store.config,
+    environment,
+    "store.config",
+  ) as {
+    path: string;
+  };
+  const blobConfig = resolveEnv(
+    deployment.blob.config,
+    environment,
+    "blob.config",
+  ) as {
+    root: string;
+  };
+  await mkdir(blobConfig.root, { recursive: true, mode: 0o700 });
+  // vault-local's key arrives by value (its binding, `SEIFERT_VAULT_KEY` from the environment
+  // reference); the runner reads the same key from a file only this user can read.
+  const keyBinding = deployment.vault.infra.bindings.find(
+    (binding) => binding.purpose === "primary",
+  );
+  const key =
+    keyBinding && isEnvRef(keyBinding.value)
+      ? environment[keyBinding.value.name]
+      : undefined;
+  if (!key)
+    throw new Error(
+      "vault: the standalone platform needs the vault key as a runtime environment value (localVault({ secret: env(...) }))",
+    );
+  await writeFile(paths.vaultKey, key, { mode: 0o600 });
+  await chmod(paths.vaultKey, 0o600);
+
+  const services = await serve(
+    servicesApp({ archives: paths.archives, states: paths.states }).fetch,
+    config.servicesPort,
+  );
+  const closers: Served[] = [services];
+  try {
+    const store = sqliteStore({ path: storeConfig.path }, { clock });
+    const vault = await localVault({}, { key });
+    const placeholder = async () => ({
+      accessKeyId: "seifert-local",
+      secretAccessKey: "seifert-local",
+    });
+    const sourceConfigs: Record<string, Record<string, unknown>> = {};
+    const sources: Record<string, Source> = {};
+    for (const [key_, selection] of Object.entries(deployment.sources)) {
+      const own = selection.config as Record<string, unknown>;
+      sourceConfigs[key_] = {
+        ...own,
+        endpoint: services.url,
+        forcePathStyle: true,
+      };
+      sources[key_] = s3Source(
+        { region: LOCAL_REGION, ...sourceConfigs[key_] } as never,
+        { credentials: placeholder },
+      );
+    }
+    const scheduler = new Scheduler({
+      store,
+      clock,
+      ids: randomIds,
+      sources,
+    });
+    const runnerSettings: Record<string, string> = {
+      SEIFERT_BACKEND: "local",
+      SEIFERT_REGION: LOCAL_REGION,
+      SEIFERT_STORE_PATH: storeConfig.path,
+      SEIFERT_BLOB_ROOT: blobConfig.root,
+      SEIFERT_VAULT_KEY_FILE: paths.vaultKey,
+      SEIFERT_WORK_ROOT: paths.work,
+      SEIFERT_SOURCES: JSON.stringify(
+        Object.fromEntries(
+          Object.entries(sourceConfigs).map(([k, c]) => [
+            k,
+            { adapter: "source-s3", config: c },
+          ]),
+        ),
+      ),
+    };
+    const executors: Record<string, Executor> = options.executors
+      ? { ...options.executors }
+      : Object.fromEntries(
+          Object.entries(deployment.executors).map(([k, selection]) => [
+            k,
+            localExecutor(
+              {
+                ...(selection.config as Record<string, unknown>),
+                settings: runnerSettings,
+                mounts: [state],
+              } as never,
+              {
+                clock,
+                ...(options.logger ? { logger: options.logger } : {}),
+                ...(options.output ? { output: options.output } : {}),
+              },
+            ),
+          ]),
+        );
+    const workflow = new JobWorkflow({
+      store,
+      scheduler,
+      stacks,
+      sources,
+      vault,
+      executors,
+      clock,
+      ...(options.logger ? { logger: options.logger } : {}),
+    });
+    const orchestratorConfig = resolveEnv(
+      deployment.orchestrator.config,
+      environment,
+      "orchestrator.config",
+    ) as Record<string, unknown>;
+    const orchestrator = inProcessOrchestrator(orchestratorConfig as never, {
+      steps: workflow,
+      clock,
+      ...(options.logger ? { logger: options.logger } : {}),
+    });
+    const authenticate = createAuthenticator({
+      entry: "api",
+      settings: parseAuthSettings(
+        { issuers: deployment.issuers },
+        { deploymentName: deployment.name },
+      ),
+      now: () => Math.floor(clock.now() / 1000),
+    });
+    const app = createApiApp({
+      authenticate,
+      scheduler,
+      store,
+      stacks,
+      orchestrator,
+      clock,
+      ...(options.logger ? { logger: options.logger } : {}),
+    });
+    const api = await serve(app.fetch, config.port);
+    closers.push(api);
+    return {
+      url: api.url,
+      servicesUrl: services.url,
+      archives: paths.archives,
+      registry,
+      workflow,
+      async close() {
+        await (orchestrator as { close?: () => Promise<void> }).close?.();
+        for (const served of closers.reverse()) await served.close();
+      },
+    };
+  } catch (error) {
+    for (const served of closers) await served.close();
+    throw error;
+  }
+}

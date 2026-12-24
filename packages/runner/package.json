@@ -38,7 +38,10 @@
     "@moriyoshi/seifert-blob-s3": "workspace:*",
     "@moriyoshi/seifert-vault-kms": "workspace:*",
     "@moriyoshi/seifert-source-github-app": "workspace:*",
-    "@moriyoshi/seifert-source-s3": "workspace:*"
+    "@moriyoshi/seifert-source-s3": "workspace:*",
+    "@moriyoshi/seifert-store-sqlite": "workspace:*",
+    "@moriyoshi/seifert-blob-fs": "workspace:*",
+    "@moriyoshi/seifert-vault-local": "workspace:*"
   },
   "devDependencies": {
     "esbuild": "0.28.2",

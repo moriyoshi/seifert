@@ -90,6 +90,15 @@
       "@moriyoshi/seifert-orchestrator-sfn/deployment": [
         "packages/adapters/orchestrator-sfn/src/deployment.ts"
       ],
+      "@moriyoshi/seifert-executor-local": [
+        "packages/adapters/executor-local/src/index.ts"
+      ],
+      "@moriyoshi/seifert-executor-local/deployment": [
+        "packages/adapters/executor-local/src/deployment.ts"
+      ],
+      "@moriyoshi/seifert-platform-standalone": [
+        "packages/platforms/standalone/src/index.ts"
+      ],
       "@moriyoshi/seifert-cli": ["packages/cli/src/index.ts"],
       "@moriyoshi/seifert-runner/image": ["packages/runner/src/image.ts"],
       "@moriyoshi/seifert-runner/main": ["packages/runner/src/main.ts"],
