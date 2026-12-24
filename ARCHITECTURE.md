@@ -229,7 +229,10 @@ with a `MemoryOrchestrator`).
     (unless it was a `parallel` plan); a phase that never started its executor only fails. A success refused because
     the lease was lost becomes `failed` (`lease-lost`). An executor still running after 20 checks is given up on: the
     stack is marked and the job ends, since the lease would expire anyway.
-  - **Gate** (placeholder until S7): a stack without an `approval` policy and without credential slots needs no
+  - **`approval` is required (decided 2026-12-24, fail-closed, permanent).** Every stack entry states either
+    `approval: none` (applies need no approval; `apply:create` suffices) or a policy; an entry with neither is refused
+    at `stacks.<name>.approval` when the registry is validated. Only `approval: none` arms at once.
+  - **Gate** (placeholder until S7): a stack with `approval: none` and without credential slots needs no
     approval, so its plan is armed at once (`approval.met`, `credentials.met`) and an `auto` job queues its apply
     phase. Such stacks are refused at submission (below); one whose entry gained them later stays `PLANNED`.
   Every step is idempotent under the engines' retries.
@@ -1101,8 +1104,6 @@ to destroy its table, its KMS keys and the audit bucket.
 ## Open questions
 
 
-- Until S7, the placeholder gate arms the plans of a stack that sets no `approval` policy at once (anyone with
-  `apply:create` can then apply it). Should such stacks instead be refused until S7, or keep that meaning later?
 - Human approval channel: Seifert's API, CLI and dashboard only, or also GitHub reviews and Slack actions mirrored in?
 - Should AI reviewers start in advisory mode only (shown, never counted)?
 - Who counts as the requester for separation of duties: the token's actor, the commit author, or the PR author?

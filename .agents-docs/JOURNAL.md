@@ -697,3 +697,9 @@ Found wrong or underspecified in ARCHITECTURE.md:
 - Canonical IDs are not valid `SourceIdentity` values.
 - The 1m minimum `backstopMargin` is below what an ECS stop needs (exit grace, 120 s `stopTimeout`, Finalize).
 - The components diagram's Enqueue step happens at submission in the API, not in the workflow.
+
+## 2026-12-24 — approval is required
+
+The user chose fail-closed for stacks without an approval policy: `approval` is required in every registry entry,
+either `none` (apply without approval) or a policy; an entry with neither is refused at `stacks.<name>.approval`. A
+missing setting never means "no approval needed". Implemented in S6c.
