@@ -1,4 +1,9 @@
 import { parseArgs } from "node:util";
+import {
+  type AwsCredentialSources,
+  AwsCredentialsError,
+  resolveAwsCredentials,
+} from "./aws-credentials.js";
 import { ApiClientError, resolveToken, SeifertClient } from "./client.js";
 import {
   build,
@@ -25,7 +30,8 @@ export const USAGE = `usage:
   seifert cancel <jobId> [--reason <text>]
   seifert unlock <stack> [--reason <text>]
   seifert approval <planId>
-  seifert approve <planId> [--obligation <id>]... [--comment <text>] [--idempotency-key <key>]
+  seifert approve <planId> [--obligation <id>]... [--comment <text>] [--idempotency-key <key>] [--with-credentials [--slot <id>]... [--profile <aws profile>]]
+  seifert lend <planId> [--slot <id>]... [--profile <aws profile>]
   seifert reject <planId> [--obligation <id>]... [--comment <text>]
   seifert withdraw <planId> --obligation <id>... [--comment <text>]
 client options: --url <api> (SEIFERT_URL), --token <jws> | --token-file <file> (SEIFERT_TOKEN, SEIFERT_TOKEN_FILE)`;
@@ -35,6 +41,8 @@ export interface Io {
   err(line: string): void;
   environment: Readonly<Record<string, string | undefined>>;
   fetch?: typeof fetch;
+  /** Overrides of where the AWS credential chain reads (tests). */
+  awsCredentials?: Omit<AwsCredentialSources, "environment" | "profile">;
 }
 
 function variables(pairs: readonly string[] | undefined) {
@@ -122,8 +130,19 @@ async function client(command: string, args: string[], io: Io) {
       comment: { type: "string" },
       "carry-over-from": { type: "string" },
       tag: { type: "string", multiple: true },
+      "with-credentials": { type: "boolean" },
+      slot: { type: "string", multiple: true },
+      profile: { type: "string" },
     },
   });
+  if (
+    (values.slot?.length || values.profile !== undefined) &&
+    command !== "lend" &&
+    !(command === "approve" && values["with-credentials"])
+  )
+    throw new CliError(
+      "--slot and --profile go with lend or approve --with-credentials",
+    );
   const target = positionals[0];
   if (!target || positionals.length !== 1)
     throw new CliError(`${command} takes exactly one argument`);
@@ -180,11 +199,27 @@ async function client(command: string, args: string[], io: Io) {
     case "withdraw":
       if (command === "withdraw" && !values.obligation?.length)
         throw new CliError("withdraw needs --obligation <id>");
+      if (values["with-credentials"] && command !== "approve")
+        throw new CliError("--with-credentials goes with approve");
       result = await api.decideShown(target, command, {
         ...(values.obligation ? { obligations: values.obligation } : {}),
         ...(values.comment === undefined ? {} : { comment: values.comment }),
         ...(key ? { idempotencyKey: key } : {}),
       });
+      if (values["with-credentials"])
+        result = {
+          status: result.status,
+          body: {
+            ...(result.body as object),
+            credentials: await lendTo(api, target, values, io),
+          },
+        };
+      break;
+    case "lend":
+      result = {
+        status: 201,
+        body: { credentials: await lendTo(api, target, values, io) },
+      };
       break;
     case "apply":
       if (!values.plan) throw new CliError("apply needs --plan <planId>");
@@ -211,6 +246,43 @@ async function client(command: string, args: string[], io: Io) {
   io.out(JSON.stringify(result.body, null, 2));
 }
 
+/**
+ * Lend the approver's own temporary AWS credentials (`aws-credentials.ts`) to slots of a plan:
+ * the `--slot`s named, else the one slot still unfilled. The credentials go to the API over
+ * TLS, which validates and encrypts them; they are never written anywhere by the CLI.
+ */
+async function lendTo(
+  api: SeifertClient,
+  planId: string,
+  values: { slot?: string[]; profile?: string },
+  io: Io,
+) {
+  let slots = values.slot ?? [];
+  if (!slots.length) {
+    const { body: view } = await api.approval(planId);
+    const open = view.credentials.filter((s) => !s.supplied).map((s) => s.slot);
+    if (open.length !== 1)
+      throw new CliError(
+        open.length
+          ? `plan ${planId} has several unfilled slots (${open.join(", ")}); name them with --slot`
+          : `plan ${planId} has no unfilled credential slot`,
+      );
+    slots = open;
+  }
+  const { credentials, source } = await resolveAwsCredentials({
+    environment: io.environment,
+    ...(values.profile === undefined ? {} : { profile: values.profile }),
+    ...(io.fetch ? { fetch: io.fetch } : {}),
+    ...(io.awsCredentials ?? {}),
+  });
+  const lent = [];
+  for (const slot of slots) {
+    const { body } = await api.supplyCredentials(planId, { slot, credentials });
+    lent.push({ ...body.credential, source });
+  }
+  return lent;
+}
+
 /** Run one command; the exit code is 0, 1 (refused or failed) or 2 (usage). */
 export async function main(argv: readonly string[], io: Io): Promise<number> {
   const [command, ...rest] = argv;
@@ -235,6 +307,7 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
         "approve",
         "reject",
         "withdraw",
+        "lend",
       ].includes(command)
     ) {
       await client(command, rest, io);
@@ -243,6 +316,10 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
     io.err(USAGE);
     return 2;
   } catch (error) {
+    if (error instanceof AwsCredentialsError) {
+      io.err(`seifert: ${error.message}`);
+      return 1;
+    }
     if (error instanceof CliError) {
       io.err(`seifert: ${error.message}`);
       for (const issue of error.issues)

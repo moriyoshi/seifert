@@ -167,18 +167,140 @@ describe("stack registry", () => {
     expect(paths({ Prod: entry() })).toEqual(["stacks.Prod"]);
   });
 
-  it("refuses more than one credential slot, naming the setting", () => {
+  it("parses credential slots, several per stack, with path-named issues", () => {
+    const slot = (overrides: Record<string, unknown> = {}) => ({
+      id: "prod",
+      accountId: "111111111111",
+      mode: "assume",
+      roleArn: "arn:aws:iam::111111111111:role/seifert-apply-prod",
+      principalBinding: "identity-center",
+      ...overrides,
+    });
+    const parsed = parseStackRegistry(
+      {
+        net: entry({
+          credentials: {
+            slots: [
+              slot(),
+              slot({
+                id: "dns",
+                accountId: "222222222222",
+                mode: "direct",
+                roleArn: undefined,
+                planRoleArn: "arn:aws:iam::222222222222:role/seifert/x/plan",
+                principalBinding: {
+                  type: "mapping",
+                  principals: {
+                    "email:alice@example.com": [
+                      "arn:aws:sts::222222222222:assumed-role/Approver/alice",
+                    ],
+                  },
+                },
+                minRemaining: "1h",
+              }),
+            ],
+          },
+        }),
+      },
+      options,
+    );
+    expect(parsed.ok).toBe(true);
+    const credentials = parsed.ok
+      ? parsed.registry.get("net")?.credentials
+      : undefined;
+    expect(credentials).toMatchObject({
+      timeoutMs: 24 * 3_600_000,
+      slots: [
+        {
+          id: "prod",
+          mode: "assume",
+          actor: "human",
+          minRemainingMs: 30 * 60_000,
+          principalBinding: {
+            type: "identity-center",
+            canonicalId: { type: "email" },
+          },
+        },
+        { id: "dns", mode: "direct", minRemainingMs: 3_600_000 },
+      ],
+    });
+    const one = (s: Record<string, unknown>, extra = {}) =>
+      paths({ net: entry({ credentials: { slots: [slot(s)] }, ...extra }) });
+    expect(one({ id: "Bad#" })).toEqual(["stacks.net.credentials.slots.0.id"]);
+    expect(one({ principalBinding: undefined })).toEqual([
+      "stacks.net.credentials.slots.0.principalBinding",
+    ]);
+    expect(one({ roleArn: undefined })).toEqual([
+      "stacks.net.credentials.slots.0.roleArn",
+    ]);
     expect(
-      paths({ net: entry({ credentials: { slots: [{ id: "prod" }] } }) }),
+      one({ roleArn: "arn:aws:iam::999999999999:role/seifert-apply" }),
+    ).toEqual(["stacks.net.credentials.slots.0.roleArn"]);
+    expect(one({ mode: "direct" })).toEqual([
+      "stacks.net.credentials.slots.0.roleArn",
+    ]);
+    expect(one({ actor: "ai" })).toEqual([
+      "stacks.net.credentials.slots.0.actor",
+    ]);
+    expect(one({ minRemaining: "5m" })).toEqual([
+      "stacks.net.credentials.slots.0.minRemaining",
+    ]);
+    // Another account needs its own read-only plan role.
+    expect(
+      one({
+        accountId: "222222222222",
+        roleArn: "arn:aws:iam::222222222222:role/seifert-apply",
+      }),
+    ).toEqual(["stacks.net.credentials.slots.0.planRoleArn"]);
+    // Role chaining caps assume mode at an hour: refused, not clamped.
+    expect(one({}, { maxTimeout: "2h" })).toEqual([
+      "stacks.net.credentials.slots.0.mode",
+    ]);
+    expect(
+      one({ mode: "direct", roleArn: undefined }, { maxTimeout: "2h" }),
     ).toEqual([]);
     expect(
+      one({
+        principalBinding: {
+          type: "mapping",
+          principals: {
+            "email:a@example.com": ["arn:aws:iam::999999999999:user/a"],
+          },
+        },
+      }),
+    ).toEqual([
+      "stacks.net.credentials.slots.0.principalBinding.principals.email:a@example.com.0",
+    ]);
+    expect(
       paths({
-        net: entry({ credentials: { slots: [{ id: "a" }, { id: "b" }] } }),
+        net: entry({
+          credentials: { slots: [slot(), slot({ id: "prod" })] },
+        }),
       }),
     ).toEqual(["stacks.net.credentials.slots"]);
+    // suppliedBy: refused without obligations, required with a policy, checked against it.
+    expect(one({ suppliedBy: { obligations: ["platform"] } })).toEqual([
+      "stacks.net.credentials.slots.0.suppliedBy",
+    ]);
+    const approval = {
+      stages: [
+        {
+          name: "owners",
+          obligations: [
+            { id: "platform", scope: "all", require: { human: 1 } },
+          ],
+        },
+      ],
+    };
+    expect(one({}, { approval })).toEqual([
+      "stacks.net.credentials.slots.0.suppliedBy",
+    ]);
+    expect(one({ suppliedBy: { obligations: ["dba"] } }, { approval })).toEqual(
+      ["stacks.net.credentials.slots.0.suppliedBy.obligations.0"],
+    );
     expect(
-      paths({ net: entry({ credentials: { slots: [{ id: "Bad#" }] } }) }),
-    ).toEqual(["stacks.net.credentials.slots.0.id"]);
+      one({ suppliedBy: { obligations: ["platform"] } }, { approval }),
+    ).toEqual([]);
   });
 
   it("checks the Terraform constraint against the runner image", () => {

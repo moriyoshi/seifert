@@ -13,7 +13,10 @@ import {
   type ReasonRequest,
   reasonRequestSchema,
   type SubmitJobRequest,
+  type SupplyCredentialsRequest,
   submitJobRequestSchema,
+  supplyCredentialsRequestSchema,
+  supplyCredentialsResponseSchema,
 } from "@moriyoshi/seifert-http";
 import type { z } from "zod";
 
@@ -237,6 +240,16 @@ export class SeifertClient {
         ...(options.comment === undefined ? {} : { comment: options.comment }),
       },
       options.idempotencyKey,
+    );
+  }
+
+  /** Lend temporary credentials to one of a plan's slots (`credentials:supply`). */
+  supplyCredentials(planId: string, request: SupplyCredentialsRequest) {
+    return this.call(
+      "POST",
+      `v1/plans/${encodeURIComponent(planId)}/credentials`,
+      supplyCredentialsResponseSchema,
+      supplyCredentialsRequestSchema.parse(request),
     );
   }
 

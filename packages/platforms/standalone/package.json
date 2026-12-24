@@ -18,6 +18,7 @@
     "node": "^22.18.0 || >=23.6.0"
   },
   "dependencies": {
+    "@moriyoshi/seifert-aws-signing": "workspace:*",
     "@moriyoshi/seifert-core": "workspace:*",
     "@moriyoshi/seifert-executor-local": "workspace:*",
     "@moriyoshi/seifert-http": "workspace:*",

@@ -4,7 +4,7 @@
  * limits, `plans` mode, `terraform.version`, declared `variables`, credential slots) and validates
  * them with path-named issues; S5 adds `source` and `generator` (`sources.ts`). `approval` is
  * required (`none` or a policy, `approval-policy.ts`, S7). Parts owned by later slices are kept
- * opaque and marked: the slot fields beyond `id` (TODO(S8)).
+ * opaque and marked. S8 parses credential slots (`credentialSlotSchema`, `credential-slots.ts`).
  */
 import { z } from "zod";
 import {
@@ -12,6 +12,12 @@ import {
   approvalPolicySchema,
   policyObligations,
 } from "./approval-policy.js";
+import {
+  ASSUME_MODE_MAX_SESSION_MS,
+  type CredentialSlot,
+  MIN_MIN_REMAINING_MS,
+  principalBindingSchema,
+} from "./credential-slots.js";
 import type { DeploymentConfig } from "./deployment-model.js";
 import { preconditionsSchema } from "./preconditions.js";
 import {
@@ -42,8 +48,8 @@ import {
 export const STACK_NAME_RULE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
 /**
- * Credential slot IDs: they appear in store keys (`CRED#<planId>#<slot>`) and, in S8, in the
- * runner's AWS profile names (`seifert-slot-<id>`).
+ * Credential slot IDs: they appear in store keys (`CRED#<planId>#<slot>`) and in the runner's AWS
+ * profile names (`seifert-slot-<id>`), which provider aliases name.
  */
 export const SLOT_ID = /^[a-z][a-z0-9-]{0,31}$/;
 
@@ -125,6 +131,29 @@ const REGION = /^[a-z]{2}(?:-[a-z]+)+-\d$/;
 const ROLE_ARN =
   /^arn:aws(?:-cn|-us-gov)?:iam::[0-9]{12}:role\/[\w+=,.@/-]{1,512}$/;
 
+/**
+ * A credential slot (ARCHITECTURE.md, "Approver-supplied credentials"). Cross-field rules (the
+ * role in the slot's account, `assume` mode and `maxTimeout`, `suppliedBy` against the policy)
+ * are checked in `parseStackRegistry`.
+ */
+export const credentialSlotSchema = z.strictObject({
+  id: z.string().regex(SLOT_ID),
+  accountId: z.string().regex(ACCOUNT_ID),
+  mode: z.enum(["assume", "direct"]),
+  roleArn: z.string().regex(ROLE_ARN).optional(),
+  planRoleArn: z.string().regex(ROLE_ARN).optional(),
+  suppliedBy: z
+    .strictObject({
+      obligations: z.array(z.string().min(1)).min(1).max(32),
+    })
+    .optional(),
+  actor: z.enum(["human", "workload"]).default("human"),
+  principalBinding: principalBindingSchema,
+  minRemaining: duration.default("30m"),
+});
+/** Slots per stack; each is a provider alias with its own loopback endpoint in the runner. */
+export const MAX_CREDENTIAL_SLOTS = 8;
+
 export const PLANS_MODES = ["serialize", "parallel", "coalesce"] as const;
 export type PlansMode = (typeof PLANS_MODES)[number];
 
@@ -171,12 +200,14 @@ export const stackEntrySchema = z.strictObject({
   }),
   credentials: z
     .strictObject({
-      /** TODO(S8): slot modes, principal binding and suppliers. */
       slots: z
-        .array(z.looseObject({ id: z.string().regex(SLOT_ID) }))
+        .array(credentialSlotSchema)
+        .max(MAX_CREDENTIAL_SLOTS)
         .default([]),
+      /** How long an approved plan waits for its slots to be filled (from approval). */
+      timeout: duration.default("24h"),
     })
-    .default({ slots: [] }),
+    .default({ slots: [], timeout: "24h" }),
   plans: z.enum(PLANS_MODES).default("serialize"),
   requireSourceShaClaim: z.boolean().optional(),
 });
@@ -184,8 +215,12 @@ export type StackEntry = z.output<typeof stackEntrySchema>;
 export type StackEntryInput = z.input<typeof stackEntrySchema>;
 
 export interface StackEntryView
-  extends Omit<StackEntry, "source" | "generator" | "approval"> {
+  extends Omit<
+    StackEntry,
+    "source" | "generator" | "approval" | "credentials"
+  > {
   name: string;
+  credentials: { slots: CredentialSlot[]; timeoutMs: number };
   approval: "none" | ApprovalPolicy;
   source: StackSource;
   generator: GeneratorSpec | null;
@@ -354,13 +389,6 @@ export function parseStackRegistry(
         path: `${at}.terraform.version`,
         message: `the runner image's Terraform ${options.terraformVersion} does not satisfy ${JSON.stringify(entry.terraform.version)}`,
       });
-    // TODO(S8): several slots need the per-slot IMDS endpoints (ARCHITECTURE.md, "Runner").
-    if (entry.credentials.slots.length > 1)
-      issues.push({
-        path: `${at}.credentials.slots`,
-        message:
-          "at most one credential slot is supported until the multi-slot mechanism is verified (S8)",
-      });
     const slotIds = entry.credentials.slots.map((slot) => slot.id);
     if (new Set(slotIds).size !== slotIds.length)
       issues.push({
@@ -368,6 +396,82 @@ export function parseStackRegistry(
         message: "slot ids must be distinct",
       });
     const maxTimeoutMs = parseDuration(entry.maxTimeout) as number;
+    const slots: CredentialSlot[] = [];
+    for (const [i, slot] of entry.credentials.slots.entries()) {
+      const slotAt = `${at}.credentials.slots.${i}`;
+      const accountOf = (arn: string) => arn.split(":")[4];
+      if (slot.mode === "assume") {
+        if (!slot.roleArn)
+          issues.push({
+            path: `${slotAt}.roleArn`,
+            message: "assume mode names the slot role to assume",
+          });
+        else if (accountOf(slot.roleArn) !== slot.accountId)
+          issues.push({
+            path: `${slotAt}.roleArn`,
+            message: `is not in the slot's account ${slot.accountId}`,
+          });
+        // Role chaining caps the slot session at an hour (decided in S8: refused, not clamped).
+        if (maxTimeoutMs > ASSUME_MODE_MAX_SESSION_MS)
+          issues.push({
+            path: `${slotAt}.mode`,
+            message: `an assume mode session lasts at most 1h (role chaining), less than the stack's maxTimeout ${entry.maxTimeout}; use direct mode or lower maxTimeout`,
+          });
+      } else if (slot.roleArn)
+        issues.push({
+          path: `${slotAt}.roleArn`,
+          message:
+            "direct mode uses the lent credentials as they are and assumes no role",
+        });
+      if (slot.planRoleArn && accountOf(slot.planRoleArn) !== slot.accountId)
+        issues.push({
+          path: `${slotAt}.planRoleArn`,
+          message: `is not in the slot's account ${slot.accountId}`,
+        });
+      if (!slot.planRoleArn && slot.accountId !== entry.target.accountId)
+        issues.push({
+          path: `${slotAt}.planRoleArn`,
+          message: `is required for a slot outside the stack's account ${entry.target.accountId}: plans read the slot's account with it`,
+        });
+      if (slot.principalBinding.type === "mapping")
+        for (const [principal, arns] of Object.entries(
+          slot.principalBinding.principals,
+        ))
+          for (const [j, arn] of arns.entries())
+            if (accountOf(arn) !== slot.accountId)
+              issues.push({
+                path: `${slotAt}.principalBinding.principals.${principal}.${j}`,
+                message: `is not in the slot's account ${slot.accountId}`,
+              });
+      const minRemainingMs = parseDuration(slot.minRemaining) as number;
+      if (minRemainingMs < MIN_MIN_REMAINING_MS)
+        issues.push({
+          path: `${slotAt}.minRemaining`,
+          message: `must be at least ${MIN_MIN_REMAINING_MS / 60_000}m`,
+        });
+      if (approval === "none") {
+        if (slot.suppliedBy)
+          issues.push({
+            path: `${slotAt}.suppliedBy`,
+            message:
+              "a stack with approval: none has no obligations; any principal with credentials:supply and the slot's actor supplies",
+          });
+      } else if (!slot.suppliedBy)
+        issues.push({
+          path: `${slotAt}.suppliedBy`,
+          message:
+            "is required with an approval policy: the obligations whose eligible approvers may supply",
+        });
+      else
+        for (const [j, id] of slot.suppliedBy.obligations.entries())
+          if (!obligationIds.has(id))
+            issues.push({
+              path: `${slotAt}.suppliedBy.obligations.${j}`,
+              message: `unknown obligation ${id}`,
+            });
+      const { minRemaining: _m, ...rest } = slot;
+      slots.push({ ...rest, minRemainingMs });
+    }
     const queueTimeoutMs = parseDuration(entry.queueTimeout) as number;
     const backstopMarginMs =
       entry.backstopMargin === undefined
@@ -412,6 +516,10 @@ export function parseStackRegistry(
         approval,
         source: source.source,
         generator: generator.generator,
+        credentials: {
+          slots,
+          timeoutMs: parseDuration(entry.credentials.timeout) as number,
+        },
         name,
         maxTimeoutMs,
         queueTimeoutMs,

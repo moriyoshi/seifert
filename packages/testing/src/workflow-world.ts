@@ -282,13 +282,15 @@ export function workflowWorld(
   const store = new MemoryStore({ clock, pause: async () => {} });
   const ids = new SequentialIds("id");
   const source = mintingSource();
+  const registry = registryOf(options.stacks ?? { net: stackEntry() });
   const scheduler = new Scheduler({
     store,
     clock,
     ids,
     sources: { github: source },
+    credentialSlots: (name) =>
+      registry.get(name)?.credentials.slots.map((slot) => slot.id) ?? [],
   });
-  const registry = registryOf(options.stacks ?? { net: stackEntry() });
   const vault = new ContextVault();
   const executor = new ScriptedExecutor(
     (jobId) => store.runnerJournal(jobId),

@@ -497,7 +497,10 @@ export function storeContract(
           const credential: CredentialRecord = {
             planId,
             slot: "prod",
+            planJobId: "job-1",
             ciphertext: "AQID",
+            mode: "assume",
+            accountId: "111111111111",
             principal: ALICE,
             callerArn: "arn:aws:sts::111111111111:assumed-role/admin/alice",
             suppliedAt: base - 60_000,

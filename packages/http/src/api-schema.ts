@@ -3,6 +3,7 @@
  * "Authorization"), in one place for the server (`api.ts`) and the CLI (`packages/cli/src/client.ts`). Requests are
  * strict: an unknown field is an error, never ignored.
  */
+import { lentCredentialsSchema } from "@moriyoshi/seifert-core";
 import { z } from "zod";
 
 /** `Idempotency-Key`: a client-chosen key that makes a submission safe to retry. */
@@ -102,8 +103,48 @@ export const jobViewSchema = z.strictObject({
     .optional(),
   carryOverFrom: z.string().optional(),
   tags: z.record(z.string(), z.string()).optional(),
+  /** Credential slots: when the plan began waiting for them, and once armed their deadline. */
+  credentials: z
+    .strictObject({
+      since: z.number().optional(),
+      deadline: z.number().optional(),
+      expiresAt: z.number().optional(),
+    })
+    .optional(),
 });
 export type JobView = z.output<typeof jobViewSchema>;
+
+/**
+ * `POST /v1/plans/{planId}/credentials` (`credentials:supply`, S8): temporary credentials for one
+ * of the plan's slots. They are validated (STS caller identity in the slot's account, the
+ * principal binding, a trial `AssumeRole` in assume mode, the expiry against `minRemaining`) and
+ * encrypted by the vault; the API never returns them.
+ */
+export const supplyCredentialsRequestSchema = z.strictObject({
+  slot: z.string().regex(/^[a-z][a-z0-9-]{0,31}$/),
+  credentials: lentCredentialsSchema,
+});
+export type SupplyCredentialsRequest = z.input<
+  typeof supplyCredentialsRequestSchema
+>;
+
+/** A slot of a plan as the API shows it: never the credentials, only who lent them and until when. */
+export const credentialSlotViewSchema = z.strictObject({
+  slot: z.string(),
+  mode: z.enum(["assume", "direct"]),
+  accountId: z.string(),
+  minRemainingMs: z.number(),
+  supplied: z.boolean(),
+  principal: principalViewSchema.optional(),
+  callerArn: z.string().optional(),
+  suppliedAt: z.number().optional(),
+  expiresAt: z.number().optional(),
+});
+export type CredentialSlotView = z.output<typeof credentialSlotViewSchema>;
+
+export const supplyCredentialsResponseSchema = z.strictObject({
+  credential: credentialSlotViewSchema,
+});
 
 /**
  * `POST /v1/plans/{planId}/decisions` (`plan:approve`). The decision is bound to what the approver
@@ -216,6 +257,8 @@ export const approvalResponseSchema = z.strictObject({
   /** Absent for a stack with `approval: none`. */
   evaluation: evaluationViewSchema.optional(),
   decisions: z.array(decisionViewSchema),
+  /** The stack's credential slots and what each holds (none without slots). */
+  credentials: z.array(credentialSlotViewSchema),
 });
 export type ApprovalResponse = z.output<typeof approvalResponseSchema>;
 

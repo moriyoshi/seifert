@@ -13,6 +13,11 @@
 import type { ApprovalPolicy } from "./approval-policy.js";
 import { evaluateApproval } from "./approvals.js";
 import {
+  type CredentialSlot,
+  credentialTimeoutMs,
+  slotsStatus,
+} from "./credential-slots.js";
+import {
   FENCED_EVENTS,
   type JobEvent,
   type JobStatus,
@@ -45,6 +50,7 @@ import {
 import {
   type Attention,
   type AuditEvent,
+  type CredentialRecord,
   type DecisionRecord,
   type GateRecord,
   type JobRecord,
@@ -85,6 +91,12 @@ export interface SchedulerStack {
    * `ARMED`.
    */
   approval?: "none" | ApprovalPolicy;
+  /**
+   * The stack's credential slots (S8). An apply of a stack with slots is accepted only while
+   * every slot holds credentials that last `minRemaining`, and waits for the lease only until
+   * the first slot's deadline.
+   */
+  credentials?: { slots: readonly CredentialSlot[] };
 }
 
 export interface SchedulerOptions {
@@ -102,6 +114,13 @@ export interface SchedulerOptions {
   maxAttempts?: number;
   /** The deployment's `Source` ports by `sources` key, for `submit` to pin sources. */
   sources?: Readonly<Record<string, Source>>;
+  /**
+   * The credential slot IDs of a stack (the registry's), so the plan's credential records can be
+   * deleted when it is done with them (staleness, completion, rejection, withdrawal,
+   * cancellation). Platforms always pass it; without it nothing is deleted before the records'
+   * TTL (scheduler tests only).
+   */
+  credentialSlots?: (stack: string) => readonly string[];
 }
 
 export interface SubmitRequest {
@@ -162,6 +181,7 @@ export type SubmitOutcome =
       | "plan-not-current"
       | "plan-not-armed"
       | "plan-not-approved"
+      | "credentials-missing"
       | "source"
       | "contended"
     >;
@@ -175,6 +195,7 @@ export type AcquireOutcome =
     }
   | { outcome: "timed-out"; job: JobRecord }
   | { outcome: "stale"; job: JobRecord }
+  | { outcome: "credentials-expired"; job: JobRecord }
   | { outcome: "cancelled"; job: JobRecord }
   | { outcome: "not-waiting"; job: JobRecord }
   | { outcome: "missing" };
@@ -374,9 +395,11 @@ export class Scheduler {
   private readonly margin: number;
   private readonly attempts: number;
   private readonly sources: Readonly<Record<string, Source>>;
+  private readonly credentialSlots: (stack: string) => readonly string[];
 
   constructor(options: SchedulerOptions) {
     this.store = options.store;
+    this.credentialSlots = options.credentialSlots ?? (() => []);
     this.sources = options.sources ?? {};
     this.clock = options.clock;
     this.ids = options.ids;
@@ -405,6 +428,22 @@ export class Scheduler {
         ...rest,
       },
     };
+  }
+
+  /**
+   * Deleting a plan's credential records (ARCHITECTURE.md, "Storage": on completion, rejection,
+   * withdrawal, staleness or cancellation). Unconditional and idempotent, in the transaction of
+   * the event that ends their use. `only` keeps the slots of one supplier (a withdrawal).
+   */
+  private credentialDeletes(
+    stack: string,
+    planId: string | undefined,
+    only?: ReadonlySet<string>,
+  ): StoreOp[] {
+    if (!planId) return [];
+    return this.credentialSlots(stack)
+      .filter((slot) => !only || only.has(slot))
+      .map((slot) => ({ op: "deleteCredential" as const, planId, slot }));
   }
 
   /** Apply a job event to a stored job; the record's `version` and `status` come from it. */
@@ -582,6 +621,7 @@ export class Scheduler {
       const ops: StoreOp[] = [];
       let sha = pinned ? pinnedVersion(pinned) : request.sha;
       let source = pinned;
+      let credentials: JobRecord["credentials"];
       if (kind !== "plan") {
         if (state?.attention)
           return {
@@ -627,6 +667,34 @@ export class Scheduler {
               reason: "plan-not-approved",
               message: `plan ${plan.id}'s approvals no longer hold (${evaluation.state}${evaluation.humanRequired ? ", a human approval is required" : ""})`,
             };
+        }
+        if (stack.credentials?.slots.length) {
+          const records = new Map(
+            await Promise.all(
+              stack.credentials.slots.map(
+                async (slot) =>
+                  [
+                    slot.id,
+                    await this.store.getCredential(plan.id, slot.id, now),
+                  ] as const,
+              ),
+            ),
+          );
+          const status = slotsStatus(stack.credentials.slots, records, now);
+          if (
+            !status.met ||
+            status.expiresAt === undefined ||
+            status.deadline === undefined
+          )
+            return {
+              ok: false,
+              reason: "credentials-missing",
+              message: `plan ${plan.id}'s credential slots are not filled with credentials that last their minRemaining: ${status.missing.join(", ")}`,
+            };
+          credentials = {
+            deadline: status.deadline,
+            expiresAt: status.expiresAt,
+          };
         }
         if (sha !== undefined && plan.sha !== undefined && sha !== plan.sha)
           return {
@@ -675,6 +743,7 @@ export class Scheduler {
         ...(request.tags && Object.keys(request.tags).length
           ? { tags: { ...request.tags } }
           : {}),
+        ...(credentials ? { credentials } : {}),
       };
       const replaced: string[] = [];
       let position = now;
@@ -770,6 +839,26 @@ export class Scheduler {
           },
         );
         if (timedOut) return { outcome: "timed-out", job: timedOut };
+        continue;
+      }
+      // Armed applies wait for the lease only until their credentials' deadline.
+      if (
+        job.phase === "apply" &&
+        job.credentials?.expiresAt !== undefined &&
+        (now > (job.credentials.deadline ?? job.credentials.expiresAt) ||
+          credentialTimeoutMs(job.credentials.expiresAt, now) <= 0)
+      ) {
+        const expiredCredentials = await this.endWaiting(
+          job,
+          { type: "credentials.expired" },
+          {
+            reason: "credentials-expired",
+            message:
+              "the lent credentials would not last minRemaining by the time the lease was free",
+          },
+        );
+        if (expiredCredentials)
+          return { outcome: "credentials-expired", job: expiredCredentials };
         continue;
       }
       const state = await this.store.getStackState(job.stack);
@@ -879,7 +968,15 @@ export class Scheduler {
           }),
         );
       const fencingToken = (lease?.fencingToken ?? 0) + 1;
-      const deadline = now + job.timeoutMs;
+      // effectiveTimeout includes minOverSlots(credentialExpiry) - now - margin ("Timeouts").
+      const deadline =
+        now +
+        (job.phase === "apply" && job.credentials?.expiresAt !== undefined
+          ? Math.min(
+              job.timeoutMs,
+              credentialTimeoutMs(job.credentials.expiresAt, now),
+            )
+          : job.timeoutMs);
       const acquired = this.step(
         job,
         { type: "lease.acquired", fencingToken },
@@ -987,6 +1084,8 @@ export class Scheduler {
     const ops: StoreOp[] = [ended.op];
     if (job.queueKey)
       ops.push({ op: "dequeue", stack: job.stack, key: job.queueKey });
+    if (job.phase === "apply" && job.kind !== "unlock")
+      ops.push(...this.credentialDeletes(job.stack, job.planId));
     ops.push(
       this.audit(job.stack, `job.${ended.next.status.toLowerCase()}`, {
         jobId: job.id,
@@ -1085,6 +1184,9 @@ export class Scheduler {
       );
       if (!finished.ok) return finished;
       const ops: StoreOp[] = [finished.op];
+      // An apply is done with the lent credentials however it ended: one apply per lending.
+      if (job.phase === "apply" && job.kind !== "unlock")
+        ops.push(...this.credentialDeletes(job.stack, job.planId));
       const leased = takesLease(job);
       if (leased && release)
         ops.push({
@@ -1275,7 +1377,7 @@ export class Scheduler {
         ops.push(
           this.audit(stack, "plan.stale", { planId, jobId: plan.jobId }),
         );
-        // TODO(S8): delete the plan's credential records (the slots come from the registry).
+        ops.push(...this.credentialDeletes(stack, planId));
         if ((await this.store.transact(ops)).ok) {
           marked.push(planId);
           break;
@@ -1297,6 +1399,8 @@ export class Scheduler {
       outcome?: { reason: string; message?: string };
       /** Only from this status (the gate's compare-and-set). */
       from?: JobStatus;
+      /** For `credentials.met`: the slots' deadline and earliest expiry. */
+      credentials?: { deadline: number; expiresAt: number };
     } = {},
   ): Promise<StepOutcome> {
     for (let attempt = 0; attempt < this.attempts; attempt++) {
@@ -1323,9 +1427,18 @@ export class Scheduler {
       if (
         event.type === "approval.rejected" ||
         event.type === "approval.expired" ||
-        event.type === "approval.met"
+        event.type === "approval.met" ||
+        event.type === "credentials.met" ||
+        event.type === "credentials.expired"
       )
-        if (job.gate?.token) patch.gate = { ...job.gate, token: undefined };
+        if (job.gate?.token) {
+          const { token: _token, ...gate } = job.gate;
+          patch.gate = gate;
+        }
+      // The approved plan waits for its slots from now (`credentials.timeout`).
+      if (event.type === "approval.met") patch.credentials = { since: now };
+      if (event.type === "credentials.met" && extras.credentials)
+        patch.credentials = { ...job.credentials, ...extras.credentials };
       if (WAITING.has(job.status)) patch.queueKey = undefined;
       if (event.type === "apply.queued") {
         patch.queuedAt = now;
@@ -1336,6 +1449,8 @@ export class Scheduler {
       const ops: StoreOp[] = [stepped.op];
       if (WAITING.has(job.status) && job.queueKey)
         ops.push({ op: "dequeue", stack: job.stack, key: job.queueKey });
+      if (TERMINAL_STATUSES.has(stepped.next.status) && job.kind !== "unlock")
+        ops.push(...this.credentialDeletes(job.stack, job.planId));
       if (event.type === "apply.queued")
         ops.push({
           op: "enqueue",
@@ -1527,19 +1642,27 @@ export class Scheduler {
    */
   async updateGate(
     jobId: string,
-    status: JobStatus,
+    status: JobStatus | readonly JobStatus[],
     update: (gate: GateRecord) => GateRecord | null,
   ): Promise<StepOutcome> {
+    const statuses: readonly JobStatus[] =
+      typeof status === "string" ? [status] : status;
     for (let attempt = 0; attempt < this.attempts; attempt++) {
       const job = await this.store.getJob(jobId);
       if (!job) return { ok: false, reason: "missing", message: jobId };
-      if (job.status !== status || !job.gate)
+      // A stack with `approval: none` has no gate record until it waits for credential slots.
+      const current =
+        job.gate ??
+        (job.status === "AWAITING_APPROVAL"
+          ? undefined
+          : { openedAt: job.updatedAt, stages: {} });
+      if (!statuses.includes(job.status) || !current)
         return {
           ok: false,
           reason: "conflict",
-          message: `job ${jobId} is ${job.status}, not ${status} with a gate`,
+          message: `job ${jobId} is ${job.status}, not ${statuses.join(" or ")} with a gate`,
         };
-      const gate = update(structuredClone(job.gate));
+      const gate = update(structuredClone(current));
       if (gate === null) return { ok: true, job };
       if (gate.token === undefined) delete gate.token;
       const next: JobRecord = {
@@ -1581,7 +1704,18 @@ export class Scheduler {
         message: `decision ${decision.id} exists`,
         decision: existing,
       };
+    // A withdrawal also takes back the credentials the principal lent the plan.
+    const lent = new Set<string>();
+    if (decision.decision === "withdraw")
+      for (const slot of this.credentialSlots(decision.stack)) {
+        const record = await this.store.getCredential(decision.planId, slot, 0);
+        if (record?.principal.canonicalId === decision.principal.canonicalId)
+          lent.add(slot);
+      }
     const result = await this.store.transact([
+      ...(lent.size
+        ? this.credentialDeletes(decision.stack, decision.planId, lent)
+        : []),
       { op: "putDecision", decision },
       { op: "checkPlan", planId: decision.planId, version: planVersion },
       this.audit(decision.stack, `decision.${decision.decision}`, {
@@ -1618,6 +1752,79 @@ export class Scheduler {
   }
 
   /** Whether a plan can still be applied. */
+  /**
+   * Store a slot's validated credentials (the API validated, bound and encrypted them). Accepted
+   * while the plan job waits for approval or credentials and the plan is current, in one
+   * transaction that also moves the plan job's version, so a concurrent rejection, staleness or
+   * cancellation (which deletes the records) cannot leave this one behind. A new supply replaces
+   * the slot's record.
+   */
+  async supplyCredentials(
+    credential: CredentialRecord,
+  ): Promise<
+    | { ok: true; job: JobRecord }
+    | Refusal<"missing" | "not-accepting" | "plan-not-current" | "contended">
+  > {
+    for (let attempt = 0; attempt < this.attempts; attempt++) {
+      const plan = await this.store.getPlan(credential.planId);
+      const job = plan ? await this.store.getJob(plan.jobId) : null;
+      if (!plan || !job || job.id !== credential.planJobId)
+        return {
+          ok: false,
+          reason: "missing",
+          message: `plan ${credential.planId} has no plan job ${credential.planJobId}`,
+        };
+      if (
+        job.status !== "AWAITING_APPROVAL" &&
+        job.status !== "AWAITING_CREDENTIALS"
+      )
+        return {
+          ok: false,
+          reason: "not-accepting",
+          message: `plan ${plan.id}'s job is ${job.status}; credentials are accepted while it awaits approval or credentials`,
+        };
+      const state = await this.store.getStackState(plan.stack);
+      if (!planIsCurrent(plan, state))
+        return {
+          ok: false,
+          reason: "plan-not-current",
+          message: `plan ${plan.id} is not a current plan of stack ${plan.stack}`,
+        };
+      const now = this.clock.now();
+      const touched: JobRecord = {
+        ...job,
+        version: job.version + 1,
+        updatedAt: now,
+      };
+      const result = await this.store.transact([
+        {
+          op: "updateJob",
+          job: touched,
+          expected: { status: job.status, version: job.version },
+        },
+        { op: "checkPlan", planId: plan.id, version: plan.version },
+        { op: "putCredential", credential },
+        this.audit(plan.stack, "credentials.supplied", {
+          jobId: job.id,
+          planId: plan.id,
+          principal: credential.principal,
+          data: {
+            slot: credential.slot,
+            callerArn: credential.callerArn,
+            mode: credential.mode,
+            expiresAt: credential.expiresAt,
+          },
+        }),
+      ]);
+      if (result.ok) return { ok: true, job: touched };
+    }
+    return {
+      ok: false,
+      reason: "contended",
+      message: `plan ${credential.planId} is contended; retry`,
+    };
+  }
+
   async planCurrent(planId: string): Promise<boolean> {
     const plan = await this.store.getPlan(planId);
     return plan

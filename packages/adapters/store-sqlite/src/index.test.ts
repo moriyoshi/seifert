@@ -140,6 +140,9 @@ describe("store-sqlite", () => {
       credential: {
         planId,
         slot: "prod",
+        planJobId: "j",
+        mode: "direct" as const,
+        accountId: "111111111111",
         ciphertext: "AQ",
         principal,
         callerArn: "arn",

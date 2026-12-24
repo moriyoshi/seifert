@@ -37,6 +37,7 @@ import {
   evaluateApproval,
 } from "./approvals.js";
 import type { AuditExporter } from "./audit-export.js";
+import { slotsStatus } from "./credential-slots.js";
 import {
   type Executor,
   type ExecutorHandle,
@@ -70,6 +71,7 @@ import {
   type ObligationScope,
   type PlanRecord,
   RECORD_ID,
+  type RunCredential,
   type StackSnapshot,
   type Store,
 } from "./store.js";
@@ -411,7 +413,13 @@ export class JobWorkflow {
     if (LEASED_STATUSES.has(job.status)) return "finalize";
     if (job.status === "QUEUED" || job.status === "WAITING_LEASE")
       return "lease";
-    if (job.status === "ARMED" && job.kind === "plan") return "done";
+    // An armed plan of a stack with credential slots waits for their deadline in the gate.
+    if (
+      job.status === "ARMED" &&
+      job.kind === "plan" &&
+      job.credentials?.deadline === undefined
+    )
+      return "done";
     return "gate";
   }
 
@@ -544,6 +552,28 @@ export class JobWorkflow {
       };
       // An auto job's own record has no digest; its apply phase takes the plan record's.
       if (job.kind === "auto" && plan.source) source = plan.source;
+      if (stack.credentials.slots.length) {
+        const now = this.options.clock.now();
+        const credentials: RunCredential[] = [];
+        for (const slot of stack.credentials.slots) {
+          const record = await this.options.store.getCredential(
+            plan.id,
+            slot.id,
+            now,
+          );
+          if (record)
+            credentials.push({
+              slot: record.slot,
+              planJobId: record.planJobId,
+              principal: record.principal.canonicalId,
+              ciphertext: record.ciphertext,
+              mode: record.mode,
+              accountId: record.accountId,
+              expiresAt: record.expiresAt,
+            });
+        }
+        run.credentials = credentials;
+      }
     }
     if (source) {
       const port = Object.hasOwn(this.options.sources ?? {}, source.type)
@@ -904,8 +934,11 @@ export class JobWorkflow {
    * the carry-over links from `carryOverFrom`, opens the stages in order as the evaluator asks and
    * ends the gate as the evaluator decides: `approval.met` (then, without credential slots,
    * `credentials.met`: `ARMED`, and an `auto` job queues its apply), `approval.rejected` or
-   * `approval.expired`. While it is pending the workflow waits in GateWait. A stack with credential
-   * slots stays `AWAITING_CREDENTIALS` (TODO(S8)).
+   * `approval.expired`. While it is pending the workflow waits in GateWait. Then the credential
+   * slots (S8): the plan waits in `AWAITING_CREDENTIALS` (GateWait again) until every slot holds
+   * lasting credentials (`credentials.met`: `ARMED`) or the stack's `credentials.timeout` passes
+   * (`credentials.expired`); an armed plan job of a stack with slots waits until their deadline
+   * and then ends `CREDENTIALS_EXPIRED` unless an apply applied it.
    */
   async gate(state: WorkflowState): Promise<WorkflowState> {
     const { scheduler } = this.options;
@@ -1065,20 +1098,65 @@ export class JobWorkflow {
         continue;
       }
       if (job.status === "AWAITING_CREDENTIALS") {
-        // TODO(S8): credential slots; until then a stack with slots stays here (its applies are
-        // refused at submission).
-        if (stack.credentials.slots.length > 0) return finish("done");
-        check(
-          await scheduler.advance(
-            job.id,
-            { type: "credentials.met" },
-            undefined,
-            {
-              from: "AWAITING_CREDENTIALS",
-            },
-          ),
-        );
-        continue;
+        const action = await this.credentialsAction(job, stack);
+        if (action.kind === "met") {
+          check(
+            await scheduler.advance(
+              job.id,
+              { type: "credentials.met" },
+              undefined,
+              {
+                from: "AWAITING_CREDENTIALS",
+                ...(action.credentials
+                  ? { credentials: action.credentials }
+                  : {}),
+              },
+            ),
+          );
+          continue;
+        }
+        if (action.kind === "stale" || action.kind === "expired") {
+          check(
+            await scheduler.advance(
+              job.id,
+              action.kind === "stale"
+                ? { type: "stale" }
+                : { type: "credentials.expired" },
+              undefined,
+              { from: "AWAITING_CREDENTIALS", outcome: action.outcome },
+            ),
+          );
+          continue;
+        }
+        if (action.kind === "wait")
+          return finish("gateWait", {
+            gate: { timeoutSeconds: this.waitSeconds(action.wakeAt) },
+          });
+        return finish(this.resting(job));
+      }
+      if (
+        job.status === "ARMED" &&
+        job.kind === "plan" &&
+        job.credentials?.deadline !== undefined
+      ) {
+        // The plan stays armed until its credentials would no longer last minRemaining.
+        const action = await this.credentialsAction(job, stack);
+        if (action.kind === "expired") {
+          check(
+            await scheduler.advance(
+              job.id,
+              { type: "credentials.expired" },
+              undefined,
+              { from: "ARMED", outcome: action.outcome },
+            ),
+          );
+          continue;
+        }
+        if (action.kind === "wait")
+          return finish("gateWait", {
+            gate: { timeoutSeconds: this.waitSeconds(action.wakeAt) },
+          });
+        return finish("done");
       }
       if (job.status === "ARMED" && job.kind === "auto") {
         check(
@@ -1094,6 +1172,105 @@ export class JobWorkflow {
     }
     const job = await this.job(state.jobId);
     return finish(job ? this.resting(job) : "done");
+  }
+
+  private waitSeconds(wakeAt: number): number {
+    const now = this.options.clock.now();
+    return Math.min(
+      MAX_GATE_WAIT_SECONDS,
+      Math.max(1, Math.ceil((wakeAt - now) / 1000)),
+    );
+  }
+
+  /**
+   * What the gate does for a plan job's credential slots (S8). Waiting for credentials
+   * (`AWAITING_CREDENTIALS`): `met` once every slot holds credentials of its mode and account
+   * that last `minRemaining` (a stack without slots at once), `stale`, `expired` after the
+   * stack's `credentials.timeout` from approval, else `wait`. Armed (`ARMED`): `expired` once the
+   * slots' deadline has passed, else `wait` until it.
+   */
+  private async credentialsAction(
+    job: JobRecord,
+    stack: StackEntryView,
+  ): Promise<
+    | { kind: "met"; credentials?: { deadline: number; expiresAt: number } }
+    | { kind: "wait"; wakeAt: number }
+    | {
+        kind: "stale" | "expired";
+        outcome: { reason: string; message: string };
+      }
+    | { kind: "none" }
+  > {
+    const now = this.options.clock.now();
+    const slots = stack.credentials.slots;
+    if (job.status === "ARMED") {
+      const deadline = job.credentials?.deadline;
+      if (deadline === undefined) return { kind: "none" };
+      if (now >= deadline)
+        return {
+          kind: "expired",
+          outcome: {
+            reason: "credentials-expired",
+            message:
+              "the lent credentials no longer last minRemaining; supply them again with a new plan",
+          },
+        };
+      return { kind: "wait", wakeAt: deadline };
+    }
+    if (slots.length === 0) return { kind: "met" };
+    const plan = job.planId
+      ? await this.options.store.getPlan(job.planId)
+      : null;
+    if (!plan) throw new WorkflowError(`job ${job.id}'s plan is missing`);
+    if (!planIsCurrent(plan, await this.options.store.getStackState(job.stack)))
+      return {
+        kind: "stale",
+        outcome: {
+          reason: "plan-stale",
+          message: "another apply changed the stack",
+        },
+      };
+    const records = new Map(
+      await Promise.all(
+        slots.map(async (slot) => {
+          const record = await this.options.store.getCredential(
+            plan.id,
+            slot.id,
+            now,
+          );
+          // A record of another mode, account or plan job (the registry changed) does not count.
+          const usable =
+            record &&
+            record.mode === slot.mode &&
+            record.accountId === slot.accountId &&
+            record.planJobId === job.id
+              ? record
+              : null;
+          return [slot.id, usable] as const;
+        }),
+      ),
+    );
+    const status = slotsStatus(slots, records, now);
+    if (
+      status.met &&
+      status.deadline !== undefined &&
+      status.expiresAt !== undefined
+    )
+      return {
+        kind: "met",
+        credentials: { deadline: status.deadline, expiresAt: status.expiresAt },
+      };
+    const timeoutAt =
+      (job.credentials?.since ?? job.updatedAt) + stack.credentials.timeoutMs;
+    if (now >= timeoutAt)
+      return {
+        kind: "expired",
+        outcome: {
+          reason: "credentials-timeout",
+          message: `no credentials for slot ${status.missing.join(", ")} within the stack's credentials.timeout`,
+        },
+      };
+    return { kind: "wait", wakeAt: timeoutAt };
   }
 
   private gateEnding(evaluation: ApprovalEvaluation): {
@@ -1241,7 +1418,7 @@ export class JobWorkflow {
     if (!token) throw new WorkflowError("GateWait needs a task token");
     const stored = await this.options.scheduler.updateGate(
       state.jobId,
-      "AWAITING_APPROVAL",
+      ["AWAITING_APPROVAL", "AWAITING_CREDENTIALS", "ARMED"],
       (gate) => ({ ...gate, token }),
     );
     const resume = async (reason: string) => {
@@ -1264,6 +1441,12 @@ export class JobWorkflow {
     }
     const job = stored.job;
     const stack = this.options.stacks(job.stack);
+    if (stack && job.status !== "AWAITING_APPROVAL") {
+      // Credential slots: resume when the gate would act now (a supply landed before the token).
+      const action = await this.credentialsAction(job, stack);
+      if (action.kind !== "wait") await resume("credentials");
+      return state;
+    }
     const plan = job.planId
       ? await this.options.store.getPlan(job.planId)
       : null;

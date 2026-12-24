@@ -584,3 +584,12 @@ export {
   credentialProvider,
   type ProvidedCredentials,
 } from "./credentials.js";
+export {
+  type AssumeRoleRequest,
+  assumeRole,
+  callerIdentity,
+  type StsCredentials,
+  StsError,
+  type StsOptions,
+  stsVerifier,
+} from "./sts.js";

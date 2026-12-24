@@ -7,6 +7,7 @@ export * from "./blob.js";
 export * from "./change-windows.js";
 export * from "./claims.js";
 export * from "./config-graph.js";
+export * from "./credential-slots.js";
 export * from "./deployment.js";
 export * from "./executor.js";
 export * from "./job-state.js";

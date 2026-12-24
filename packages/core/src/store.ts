@@ -113,6 +113,13 @@ export interface JobRecord extends Job {
   carryOverFrom?: string;
   /** The request's job tags (`preconditions.requiredJobTags` names the ones a stack requires). */
   tags?: Record<string, string>;
+  /**
+   * Credential slots (S8). On a plan or auto job: when it started waiting for them (`since`,
+   * at `approval.met`) and, once armed, the slots' deadline (the first `expiresAt -
+   * minRemaining`) and earliest expiry. An apply job copies the latter two at submission. Armed
+   * applies wait for the lease until `deadline`; the hard deadline stays before `expiresAt`.
+   */
+  credentials?: { since?: number; deadline?: number; expiresAt?: number };
 }
 
 export interface GateRecord {
@@ -155,6 +162,23 @@ export interface JobRunInputs {
   };
   /** For a plan phase: the obligations of the stack's policy, for the runner to fingerprint. */
   obligations?: ObligationScope[];
+  /**
+   * For an apply phase of a stack with credential slots (S8): each slot's record as BeforeRun
+   * read it. The runner decrypts the ciphertext under `credentialsContext` (the plan job's ID,
+   * the plan, the slot, the supplier) and refuses a slot without one.
+   */
+  credentials?: RunCredential[];
+}
+
+export interface RunCredential {
+  slot: string;
+  planJobId: string;
+  /** The supplier's canonical ID: part of the vault context and the slot session's `SourceIdentity`. */
+  principal: string;
+  ciphertext: string;
+  mode: "assume" | "direct";
+  accountId: string;
+  expiresAt: number;
 }
 
 /** An obligation's id and change scope (`ChangeScope`), as the runner fingerprints it. */
@@ -267,14 +291,24 @@ export interface DecisionRecord {
   idempotency?: { request: string };
 }
 
-/** TODO(S8): validation results and the principal binding. */
+/**
+ * A slot's lent credentials (ARCHITECTURE.md, "Approver-supplied credentials"), written by the
+ * API after validation and deleted when the plan is done with them. The ciphertext opens under
+ * `credentialsContext({ planJobId, planId, slot, principal: principal.canonicalId })`.
+ */
 export interface CredentialRecord {
   planId: string;
   slot: string;
-  /** Vault ciphertext, base64. */
+  /** The plan (or auto) job: the vault context's `jobId`. */
+  planJobId: string;
+  /** Vault ciphertext of the `LentCredentials` JSON. */
   ciphertext: string;
   principal: PrincipalSnapshot;
+  /** `GetCallerIdentity` of the lent credentials, bound to `principal` by the slot's binding. */
   callerArn: string;
+  /** The slot's mode and account when validated (an `assume` trial succeeded). */
+  mode: "assume" | "direct";
+  accountId: string;
   suppliedAt: number;
   /** Epoch ms; the record is absent for reads after it, and the backend's TTL deletes it. */
   expiresAt: number;

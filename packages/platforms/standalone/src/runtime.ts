@@ -1,7 +1,10 @@
 import { chmod, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { StsError, stsVerifier } from "@moriyoshi/seifert-aws-signing";
 import {
   type Clock,
+  CredentialVerificationError,
+  type CredentialVerifier,
   type DeploymentConfig,
   deploymentRegistryOptions,
   type Executor,
@@ -28,6 +31,28 @@ import { configSchema, LOCAL_EVENTS_ID } from "./deployment.js";
 import { localEventsFile } from "./local-events.js";
 import { type Served, serve } from "./serve.js";
 import { servicesApp } from "./services.js";
+
+/** Lent credentials validated against the configured STS endpoint (S8). */
+function stsCredentialVerifier(options: {
+  endpoint: string;
+}): CredentialVerifier {
+  const sts = stsVerifier(options);
+  const mapped = async <T>(call: () => Promise<T>): Promise<T> => {
+    try {
+      return await call();
+    } catch (error) {
+      if (error instanceof StsError)
+        throw new CredentialVerificationError(error.code, error.message);
+      throw error;
+    }
+  };
+  return {
+    callerIdentity: (credentials, region) =>
+      mapped(() => sts.callerIdentity(credentials, region)),
+    assumeRole: (credentials, request) =>
+      mapped(() => sts.assumeRole(credentials, request)),
+  };
+}
 
 /**
  * The standalone process: the API on a loopback port, the workflow in process, the runner as the
@@ -180,6 +205,8 @@ export async function startStandalone(
       clock,
       ids: randomIds,
       sources,
+      credentialSlots: (name) =>
+        registry.get(name)?.credentials.slots.map((slot) => slot.id) ?? [],
     });
     const runnerSettings: Record<string, string> = {
       SEIFERT_BACKEND: "local",
@@ -262,6 +289,10 @@ export async function startStandalone(
       stacks,
       orchestrator,
       clock,
+      vault,
+      ...(config.sts
+        ? { verifier: stsCredentialVerifier({ endpoint: config.sts.endpoint }) }
+        : {}),
       ...(options.logger ? { logger: options.logger } : {}),
     });
     const api = await serve(app.fetch, config.port);

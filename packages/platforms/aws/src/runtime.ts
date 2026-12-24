@@ -2,10 +2,14 @@ import { create as auditS3 } from "@moriyoshi/seifert-audit-s3";
 import {
   type AwsCredentials,
   awsRequest,
+  StsError,
+  stsVerifier,
 } from "@moriyoshi/seifert-aws-signing";
 import {
   AuditExporter,
   type Clock,
+  CredentialVerificationError,
+  type CredentialVerifier,
   type Executor,
   JobWorkflow,
   type Logger,
@@ -134,6 +138,8 @@ export function parseRuntimeEnvironment(
   need("SEIFERT_STATE_MACHINE_ARN", "steps");
   need(ENV.issuers, "api");
   need("SEIFERT_VAULT_KEY_ID", "steps");
+  // The API encrypts lent credentials (S8).
+  need("SEIFERT_VAULT_KEY_ID", "api");
   need(ENV.executors, "steps");
   need(ENV.proxyAuth, "dashboard");
   if (
@@ -145,6 +151,31 @@ export function parseRuntimeEnvironment(
       "seifert: refusing to start: SEIFERT_NOTIFIER_EVENT_BUS: required by notifier-eventbridge",
     );
   return env;
+}
+
+/**
+ * The API's validation of lent credentials (S8): STS in the stack's region over fetch and SigV4,
+ * with STS's refusals as `CredentialVerificationError` (their code only).
+ */
+export function stsCredentialVerifier(
+  options: { endpoint?: string; fetch?: typeof fetch } = {},
+): CredentialVerifier {
+  const sts = stsVerifier(options);
+  const mapped = async <T>(call: () => Promise<T>): Promise<T> => {
+    try {
+      return await call();
+    } catch (error) {
+      if (error instanceof StsError)
+        throw new CredentialVerificationError(error.code, error.message);
+      throw error;
+    }
+  };
+  return {
+    callerIdentity: (credentials, region) =>
+      mapped(() => sts.callerIdentity(credentials, region)),
+    assumeRole: (credentials, request) =>
+      mapped(() => sts.assumeRole(credentials, request)),
+  };
 }
 
 export interface RuntimeDependencies {
@@ -304,6 +335,8 @@ export async function deployedRuntime(
     ...(env.SEIFERT_BACKSTOP_MARGIN_MS === undefined
       ? {}
       : { backstopMarginMs: env.SEIFERT_BACKSTOP_MARGIN_MS }),
+    credentialSlots: (name) =>
+      registry.get(name)?.credentials.slots.map((slot) => slot.id) ?? [],
   });
   const runtime: DeployedRuntime = { roles: env.SEIFERT_ROLES };
   if (env.SEIFERT_ROLES.includes("api")) {
@@ -327,6 +360,11 @@ export async function deployedRuntime(
         { ...aws, environment },
       ),
       clock,
+      vault: kmsVault(
+        { keyId: env.SEIFERT_VAULT_KEY_ID as string },
+        { ...aws, environment },
+      ),
+      verifier: stsCredentialVerifier(fetchImpl ? { fetch: fetchImpl } : {}),
       ...(dependencies.logger ? { logger: dependencies.logger } : {}),
     });
   }

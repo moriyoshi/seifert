@@ -25,6 +25,11 @@
  *   eligibility, separation of duties and stage rules are the evaluator's (`decisionIssues`). The
  *   decision is written conditionally on the plan record, and its gate's wait is resumed.
  *   Approvals are given here (and through the CLI) only: notifications are outbound.
+ * - `POST /v1/plans/{planId}/credentials` (`credentials:supply`, S8): lend temporary credentials
+ *   to one of the plan's slots, while its job awaits approval or credentials. They are validated
+ *   (`CredentialVerifier`: the caller identity in the slot's account, the principal binding, a
+ *   trial `AssumeRole` in assume mode, the expiry), encrypted (`credentialsContext`: the API can
+ *   encrypt, never decrypt) and stored; the gate's wait is resumed.
  *
  * Errors name the reason (`errorResponseSchema`); `403` when no grant allows the request.
  */
@@ -32,10 +37,17 @@ import {
   type AdvanceEvent,
   type ApprovalEvaluation,
   authorize,
+  boundPrincipal,
   type Clock,
+  type CredentialRecord,
+  type CredentialSlot,
+  CredentialVerificationError,
+  type CredentialVerifier,
+  credentialsContext,
   type DecisionRecord,
   decisionIssues,
   evaluateApproval,
+  expiryIssue,
   type JobRecord,
   type JsonValue,
   LEASED_STATUSES,
@@ -49,13 +61,19 @@ import {
   type Scope,
   type StackEntryView,
   type Store,
+  sessionTags,
+  sourceIdentityFor,
   sourceShaAllowed,
+  stsSessionName,
+  supplierIssues,
   TERMINAL_STATUSES,
+  type Vault,
 } from "@moriyoshi/seifert-core";
 import { type Context, Hono } from "hono";
 import type { z } from "zod";
 import {
   type ApiErrorCode,
+  type CredentialSlotView,
   type DecisionView,
   decisionRequestSchema,
   IDEMPOTENCY_HEADER,
@@ -63,6 +81,7 @@ import {
   type JobView,
   reasonRequestSchema,
   submitJobRequestSchema,
+  supplyCredentialsRequestSchema,
 } from "./api-schema.js";
 import type { Authentication, AuthResult } from "./auth.js";
 
@@ -77,6 +96,10 @@ export interface ApiOptions {
   clock: Clock;
   /** The force-unlock job's timeout, at most the stack's `maxTimeout`. Default 15 minutes. */
   unlockTimeoutMs?: number;
+  /** Encrypts lent credentials (S8); the API's vault grant is encrypt only. */
+  vault?: Vault;
+  /** Validates lent credentials through STS (S8). Without it (and a vault) supplies are refused. */
+  verifier?: CredentialVerifier;
   logger?: Pick<Logger, "warn" | "error">;
 }
 
@@ -159,6 +182,33 @@ export function jobView(job: JobRecord): JobView {
       : {}),
     ...(job.carryOverFrom ? { carryOverFrom: job.carryOverFrom } : {}),
     ...(job.tags ? { tags: { ...job.tags } } : {}),
+    ...(job.credentials ? { credentials: { ...job.credentials } } : {}),
+  };
+}
+
+/** A slot and its record, without the ciphertext. */
+export function credentialSlotView(
+  slot: CredentialSlot,
+  record: CredentialRecord | null,
+): CredentialSlotView {
+  return {
+    slot: slot.id,
+    mode: slot.mode,
+    accountId: slot.accountId,
+    minRemainingMs: slot.minRemainingMs,
+    supplied: record !== null,
+    ...(record
+      ? {
+          principal: {
+            canonicalId: record.principal.canonicalId,
+            issuer: record.principal.issuer,
+            actor: record.principal.actor,
+          },
+          callerArn: record.callerArn,
+          suppliedAt: record.suppliedAt,
+          expiresAt: record.expiresAt,
+        }
+      : {}),
   };
 }
 
@@ -270,6 +320,7 @@ const SUBMIT_REFUSALS: Record<string, ApiErrorCode> = {
   "plan-not-current": "conflict",
   "plan-not-armed": "conflict",
   "plan-not-approved": "conflict",
+  "credentials-missing": "conflict",
   contended: "unavailable",
 };
 
@@ -333,19 +384,6 @@ export function createApiApp(options: ApiOptions): Hono {
     const request = await readJson(c, submitJobRequestSchema);
     allow(auth, name, request.kind === "plan" ? "plan:create" : "apply:create");
     const stack = stackOf(name);
-    const at = `stacks.${name}`;
-    // TODO(S8): credential slots. Refused, never ignored.
-    if (request.kind !== "plan" && stack.credentials.slots.length > 0)
-      throw new ApiFailure(
-        "unsupported",
-        "approver-lent credentials are not supported until S8",
-        [
-          {
-            path: `${at}.credentials.slots`,
-            message: "not supported until S8",
-          },
-        ],
-      );
     let timeoutMs = stack.maxTimeoutMs;
     if (request.timeout !== undefined) {
       const asked = parseDuration(request.timeout);
@@ -645,7 +683,188 @@ export function createApiApp(options: ApiOptions): Hono {
         ? { evaluation: evaluationView(evaluated.evaluation) }
         : {}),
       decisions: decisions.map(decisionView),
+      credentials: await slotViews(plan, stack),
     });
+  });
+
+  async function slotViews(
+    plan: PlanRecord,
+    stack: StackEntryView,
+  ): Promise<CredentialSlotView[]> {
+    const now = options.clock.now();
+    return Promise.all(
+      stack.credentials.slots.map(async (slot) =>
+        credentialSlotView(
+          slot,
+          await store.getCredential(plan.id, slot.id, now),
+        ),
+      ),
+    );
+  }
+
+  /** Resume a gate's stored wait so it evaluates again (a used or unknown token is ignored). */
+  async function resumeGate(jobId: string, outcome: Record<string, string>) {
+    const current = await store.getJob(jobId);
+    if (current?.gate?.token)
+      try {
+        await orchestrator.resume({
+          jobId,
+          token: current.gate.token,
+          outcome,
+        });
+      } catch (error) {
+        options.logger?.warn("gate resume failed", {
+          jobId,
+          class: error instanceof Error ? error.name : "unknown",
+        });
+      }
+    return current;
+  }
+
+  app.post("/v1/plans/:planId/credentials", async (c) => {
+    const auth = await authenticated(c);
+    const { plan, job } = await planOf(
+      auth,
+      c.req.param("planId"),
+      "credentials:supply",
+    );
+    const request = await readJson(c, supplyCredentialsRequestSchema);
+    const stack = stackOf(plan.stack);
+    const slot = stack.credentials.slots.find((s) => s.id === request.slot);
+    if (!slot)
+      throw new ApiFailure("invalid", `stack ${plan.stack} has no such slot`, [
+        { path: "slot", message: `not a slot of stack ${plan.stack}` },
+      ]);
+    if (!options.verifier || !options.vault)
+      throw new ApiFailure(
+        "unsupported",
+        "this deployment cannot verify lent credentials (no STS verifier)",
+        [{ path: "slot", message: "credential supply is not configured" }],
+      );
+    if (
+      job.status !== "AWAITING_APPROVAL" &&
+      job.status !== "AWAITING_CREDENTIALS"
+    )
+      throw new ApiFailure(
+        "conflict",
+        `plan ${plan.id} takes no credentials: its job is ${job.status}`,
+      );
+    if (!planIsCurrent(plan, await store.getStackState(plan.stack)))
+      throw new ApiFailure("conflict", `plan ${plan.id} is stale`);
+    const principal = snapshotOf(auth);
+    const ineligible = supplierIssues({
+      slot,
+      policy: stack.approval,
+      principal,
+      requester: job.requester.canonicalId,
+    });
+    if (ineligible.length)
+      throw new ApiFailure(
+        "forbidden",
+        "the principal may not supply this slot",
+        ineligible.map((message) => ({ path: "slot", message })),
+      );
+    const now = options.clock.now();
+    const expiresAt = Date.parse(request.credentials.expiration);
+    const expiry = expiryIssue(slot, expiresAt, now);
+    if (expiry)
+      throw new ApiFailure("invalid", "the credentials do not last", [
+        { path: "credentials.expiration", message: expiry },
+      ]);
+    const region = stack.target.region;
+    const refused = (what: string, error: unknown): never => {
+      if (error instanceof CredentialVerificationError)
+        throw new ApiFailure(
+          "invalid",
+          `the credentials were refused: ${what} (${error.code})`,
+          [{ path: "credentials", message: `${what} failed: ${error.code}` }],
+        );
+      throw error;
+    };
+    let identity: { account: string; arn: string };
+    try {
+      identity = await options.verifier.callerIdentity(
+        request.credentials,
+        region,
+      );
+    } catch (error) {
+      return refused("sts:GetCallerIdentity", error);
+    }
+    if (identity.account !== slot.accountId)
+      throw new ApiFailure(
+        "invalid",
+        "the credentials are of another account",
+        [
+          {
+            path: "credentials",
+            message: `the caller is in account ${identity.account}, not slot ${slot.id}'s ${slot.accountId}`,
+          },
+        ],
+      );
+    const bound = boundPrincipal(slot.principalBinding, identity.arn);
+    if (!bound.ok || bound.canonicalId !== principal.canonicalId)
+      throw new ApiFailure(
+        "forbidden",
+        "the credentials are not the approver's own",
+        [
+          {
+            path: "credentials",
+            message: bound.ok
+              ? `the caller ${identity.arn} is ${bound.canonicalId}, not ${principal.canonicalId}`
+              : bound.reason,
+          },
+        ],
+      );
+    if (slot.mode === "assume")
+      try {
+        await options.verifier.assumeRole(request.credentials, {
+          region,
+          roleArn: slot.roleArn as string,
+          sessionName: stsSessionName(`seifert-check-${plan.id}`),
+          sourceIdentity: await sourceIdentityFor(principal.canonicalId),
+          tags: sessionTags({
+            jobId: plan.jobId,
+            stack: plan.stack,
+            planId: plan.id,
+          }),
+          durationSeconds: 900,
+        });
+      } catch (error) {
+        return refused(`sts:AssumeRole into ${slot.roleArn}`, error);
+      }
+    const context = credentialsContext({
+      planJobId: plan.jobId,
+      planId: plan.id,
+      slot: slot.id,
+      principal: principal.canonicalId,
+    });
+    const record: CredentialRecord = {
+      planId: plan.id,
+      slot: slot.id,
+      planJobId: plan.jobId,
+      ciphertext: await options.vault.encrypt(
+        new TextEncoder().encode(JSON.stringify(request.credentials)),
+        context,
+      ),
+      principal,
+      callerArn: identity.arn,
+      mode: slot.mode,
+      accountId: slot.accountId,
+      suppliedAt: now,
+      expiresAt,
+    };
+    const stored = await scheduler.supplyCredentials(record);
+    if (!stored.ok)
+      throw new ApiFailure(
+        stored.reason === "contended"
+          ? "unavailable"
+          : stored.reason === "missing"
+            ? "not-found"
+            : "conflict",
+        stored.message,
+      );
+    await resumeGate(job.id, { credentials: slot.id });
+    return c.json({ credential: credentialSlotView(slot, record) }, 201);
   });
 
   app.post("/v1/plans/:planId/decisions", async (c) => {
@@ -769,20 +988,7 @@ export function createApiApp(options: ApiOptions): Hono {
     }
     // The gate re-evaluates when resumed; one that moved on already answers conflict or
     // not-found, and one whose token is not stored yet finds the decision itself (GateWait).
-    const current = await store.getJob(job.id);
-    if (current?.gate?.token)
-      try {
-        await orchestrator.resume({
-          jobId: job.id,
-          token: current.gate.token,
-          outcome: { decision: result.id },
-        });
-      } catch (error) {
-        options.logger?.warn("gate resume failed", {
-          jobId: job.id,
-          class: error instanceof Error ? error.name : "unknown",
-        });
-      }
+    const current = await resumeGate(job.id, { decision: result.id });
     const after = await evaluate(plan, current ?? job, stack);
     return c.json(
       {

@@ -45,6 +45,11 @@ export const configSchema = z.strictObject({
   port: z.number().int().min(0).max(65535).default(8080),
   /** The archive and state server's loopback port (0: any free port). */
   servicesPort: z.number().int().min(0).max(65535).default(0),
+  /**
+   * An STS-compatible endpoint the API validates lent credentials against (S8): an emulator, or
+   * a regional STS URL. Without it the standalone API refuses credential supplies.
+   */
+  sts: z.strictObject({ endpoint: z.url() }).optional(),
 });
 export type Config = z.input<typeof configSchema>;
 

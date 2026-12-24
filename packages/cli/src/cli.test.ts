@@ -171,17 +171,17 @@ describe("seifert client commands", () => {
       return new Response(
         JSON.stringify({
           error: {
-            code: "unsupported",
-            message: "approver-lent credentials are not supported until S8",
+            code: "invalid",
+            message: "the request does not match its schema",
             issues: [
               {
-                path: "stacks.net.credentials.slots",
-                message: "not supported until S8",
+                path: "variables.image_tag",
+                message: "does not match the pattern",
               },
             ],
           },
         }),
-        { status: 422 },
+        { status: 400 },
       );
     }) as typeof fetch;
     const t = io(
@@ -214,8 +214,8 @@ describe("seifert client commands", () => {
     expect(headers?.authorization).toBe(`Bearer ${TOKEN}`);
     expect(headers?.["idempotency-key"]).toBe("k1");
     expect(t.err).toEqual([
-      "seifert: 422 unsupported: approver-lent credentials are not supported until S8",
-      "  stacks.net.credentials.slots: not supported until S8",
+      "seifert: 400 invalid: the request does not match its schema",
+      "  variables.image_tag: does not match the pattern",
     ]);
   });
 
@@ -280,8 +280,32 @@ describe("seifert client commands", () => {
             job,
             evaluation,
             decisions: [],
+            credentials: [
+              {
+                slot: "prod",
+                mode: "assume",
+                accountId: "111111111111",
+                minRemainingMs: 1_800_000,
+                supplied: false,
+              },
+            ],
           }),
           { status: 200 },
+        );
+      if (String(url).endsWith("/credentials"))
+        return new Response(
+          JSON.stringify({
+            credential: {
+              slot: "prod",
+              mode: "assume",
+              accountId: "111111111111",
+              minRemainingMs: 1_800_000,
+              supplied: true,
+              callerArn: "arn:aws:sts::111111111111:assumed-role/A/b",
+              expiresAt: 9,
+            },
+          }),
+          { status: 201 },
         );
       return new Response(
         JSON.stringify({
@@ -319,6 +343,53 @@ describe("seifert client commands", () => {
       comment: "lgtm",
     });
     expect(await main(["withdraw", "p1"], t.io)).toBe(1);
+    // With credentials: the one unfilled slot gets the environment's temporary credentials.
+    calls.length = 0;
+    const lent = io(
+      {
+        SEIFERT_URL: "https://api.example/",
+        SEIFERT_TOKEN: TOKEN,
+        AWS_ACCESS_KEY_ID: "ASIAEXAMPLEEXAMPLE00",
+        AWS_SECRET_ACCESS_KEY: "s".repeat(40),
+        AWS_SESSION_TOKEN: "t".repeat(100),
+        AWS_CREDENTIAL_EXPIRATION: "2026-12-25T12:00:00Z",
+      },
+      fetchImpl,
+    );
+    expect(await main(["approve", "p1", "--with-credentials"], lent.io)).toBe(
+      0,
+    );
+    expect(calls.map((c) => c.url)).toEqual([
+      "https://api.example/v1/plans/p1/approval",
+      "https://api.example/v1/plans/p1/decisions",
+      "https://api.example/v1/plans/p1/approval",
+      "https://api.example/v1/plans/p1/credentials",
+    ]);
+    expect(JSON.parse(String(calls[3]?.init.body))).toEqual({
+      slot: "prod",
+      credentials: {
+        accessKeyId: "ASIAEXAMPLEEXAMPLE00",
+        secretAccessKey: "s".repeat(40),
+        sessionToken: "t".repeat(100),
+        expiration: "2026-12-25T12:00:00.000Z",
+      },
+    });
+    // The output names the slot and the source, never the secret.
+    expect(lent.out.join("\n")).not.toContain("s".repeat(40));
+    expect(lent.out.join("\n")).toContain('"source": "environment"');
+    // Long-lived keys are never lent.
+    const static_ = io(
+      {
+        SEIFERT_URL: "https://api.example/",
+        SEIFERT_TOKEN: TOKEN,
+        AWS_ACCESS_KEY_ID: "AKIAEXAMPLEEXAMPLE00",
+        AWS_SECRET_ACCESS_KEY: "s".repeat(40),
+      },
+      fetchImpl,
+    );
+    expect(await main(["lend", "p1", "--slot", "prod"], static_.io)).toBe(1);
+    expect(static_.err[0]).toMatch(/AWS_SESSION_TOKEN/);
+    expect(await main(["reject", "p1", "--slot", "prod"], static_.io)).toBe(1);
   });
 
   it("refuses an answer that does not match the schema", async () => {

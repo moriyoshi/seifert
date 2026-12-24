@@ -1,4 +1,10 @@
-import { type JobRecord, parseAuthSettings } from "@moriyoshi/seifert-core";
+import {
+  CredentialVerificationError,
+  type CredentialVerifier,
+  credentialsContext,
+  type JobRecord,
+  parseAuthSettings,
+} from "@moriyoshi/seifert-core";
 import {
   approvalResponseSchema,
   cancelResponseSchema,
@@ -9,6 +15,7 @@ import {
   jobDetailResponseSchema,
   jobResponseSchema,
   queueResponseSchema,
+  supplyCredentialsResponseSchema,
 } from "@moriyoshi/seifert-http";
 import { beforeAll, describe, expect, it } from "vitest";
 import { MemoryOrchestrator } from "./orchestrator-contract.js";
@@ -57,10 +64,44 @@ async function token(claims: Record<string, unknown>): Promise<string> {
   return `${input}.${b64url(new Uint8Array(signature))}`;
 }
 
+/** A fake STS: caller identities by access key ID, roles that may be assumed. */
+function fakeVerifier(
+  identities: Record<string, { account: string; arn: string }>,
+  assumable: string[] = [],
+) {
+  const calls: { action: string; accessKeyId: string; detail?: unknown }[] = [];
+  const verifier: CredentialVerifier = {
+    async callerIdentity(credentials) {
+      calls.push({
+        action: "GetCallerIdentity",
+        accessKeyId: credentials.accessKeyId,
+      });
+      const identity = identities[credentials.accessKeyId];
+      if (!identity)
+        throw new CredentialVerificationError(
+          "InvalidClientTokenId",
+          "unknown",
+        );
+      return identity;
+    },
+    async assumeRole(credentials, request) {
+      calls.push({
+        action: "AssumeRole",
+        accessKeyId: credentials.accessKeyId,
+        detail: request,
+      });
+      if (!assumable.includes(request.roleArn))
+        throw new CredentialVerificationError("AccessDenied", "no");
+    },
+  };
+  return { verifier, calls };
+}
+
 function api(
   options: {
     stacks?: NonNullable<Parameters<typeof workflowWorld>[0]>["stacks"];
     failStart?: boolean;
+    verifier?: CredentialVerifier;
   } = {},
 ) {
   const w = workflowWorld(
@@ -101,6 +142,18 @@ function api(
             },
             {
               claim: "repository_id",
+              value: "555",
+              stacks: ["strict"],
+              scopes: ["credentials:supply", "stack:read"],
+            },
+            {
+              claim: "repository_id",
+              value: "556",
+              stacks: ["strict"],
+              scopes: ["credentials:supply"],
+            },
+            {
+              claim: "repository_id",
               value: "123",
               stacks: ["net", "strict", "gated"],
               scopes: ["plan:create", "apply:create", "job:cancel"],
@@ -129,6 +182,8 @@ function api(
     stacks: (name) => w.registry.get(name),
     orchestrator,
     clock: w.clock,
+    vault: w.vault,
+    ...(options.verifier ? { verifier: options.verifier } : {}),
   });
   const call = async (
     method: string,
@@ -261,22 +316,226 @@ describe("the API", () => {
     });
   });
 
-  it("refuses applies of stacks with credential slots until S8", async () => {
+  it("takes validated credentials for a slot, arms the plan with them and copies them onto the apply", async () => {
+    const approverArn = "arn:aws:sts::111111111111:assumed-role/Approver/alice";
+    const sts = fakeVerifier(
+      {
+        ASIAALICEALICEALICE0: { account: "111111111111", arn: approverArn },
+        ASIAOTHERACCOUNT0000: {
+          account: "222222222222",
+          arn: "arn:aws:sts::222222222222:assumed-role/Approver/alice",
+        },
+      },
+      ["arn:aws:iam::111111111111:role/seifert-apply-prod"],
+    );
     const a = api({
+      verifier: sts.verifier,
       stacks: {
         net: stackEntry(),
         strict: stackEntry({
-          credentials: { slots: [{ id: "prod" }] },
+          credentials: {
+            slots: [
+              {
+                id: "prod",
+                accountId: "111111111111",
+                mode: "assume",
+                roleArn: "arn:aws:iam::111111111111:role/seifert-apply-prod",
+                principalBinding: {
+                  type: "mapping",
+                  principals: { "gha:repo/555": [approverArn] },
+                },
+              },
+            ],
+          },
         }),
       },
     });
-    const slots = await a.call("POST", "/v1/stacks/strict/jobs", {
-      kind: "auto",
+    const submitted = await a.call("POST", "/v1/stacks/strict/jobs", {
+      kind: "plan",
+      ref: "refs/heads/main",
     });
-    expect(slots.status).toBe(422);
-    expect(errorOf(slots.body).issues?.[0]?.path).toBe(
-      "stacks.strict.credentials.slots",
+    expect(submitted.status).toBe(201);
+    const jobId = jobResponseSchema.parse(submitted.body).job.id;
+    let state = await a.workflow.prepare({ jobId });
+    state = await a.workflow.waitForLease(state);
+    state = await a.workflow.beforeRun(state);
+    state = await a.workflow.launch(state);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    state = await a.workflow.finalize({
+      ...state,
+      failure: { error: "Seifert.RunnerStopped" },
+    });
+    // approval: none, so the plan waits for its slot at once.
+    state = await a.workflow.gate(state);
+    expect(state.next).toBe("gateWait");
+    expect((await a.store.getJob(jobId))?.status).toBe("AWAITING_CREDENTIALS");
+    const token = await a.orchestrator.openGate(jobId);
+    await a.workflow.gateWait(state, { taskToken: token });
+    const planId = (await a.store.getJob(jobId))?.planId as string;
+
+    const early = await a.call("POST", "/v1/stacks/strict/jobs", {
+      kind: "apply",
+      planId,
+    });
+    expect(early.status).toBe(409);
+
+    const now = a.clock.now();
+    const lent = (accessKeyId: string, lastsMs = 2 * 3_600_000) => ({
+      accessKeyId,
+      secretAccessKey: "s".repeat(40),
+      sessionToken: "t".repeat(200),
+      expiration: new Date(now + lastsMs).toISOString(),
+    });
+    const human = { actor_type: "human" };
+    const supply = (claims: Record<string, unknown>, body: unknown) =>
+      a.call("POST", `/v1/plans/${planId}/credentials`, body, {}, claims);
+    const alice = { repository_id: "555", ...human };
+    // No scope; a workload; another account; another principal's credentials; too short.
+    expect(
+      (
+        await supply(
+          {},
+          { slot: "prod", credentials: lent("ASIAALICEALICEALICE0") },
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await supply(
+          { repository_id: "555" },
+          { slot: "prod", credentials: lent("ASIAALICEALICEALICE0") },
+        )
+      ).status,
+    ).toBe(403);
+    const other = await supply(alice, {
+      slot: "prod",
+      credentials: lent("ASIAOTHERACCOUNT0000"),
+    });
+    expect(other.status).toBe(400);
+    expect(errorOf(other.body).issues?.[0]?.message).toMatch(/222222222222/);
+    const notMine = await supply(
+      { repository_id: "556", ...human },
+      { slot: "prod", credentials: lent("ASIAALICEALICEALICE0") },
     );
+    expect(notMine.status).toBe(403);
+    expect(errorOf(notMine.body).message).toMatch(/approver's own/);
+    const short = await supply(alice, {
+      slot: "prod",
+      credentials: lent("ASIAALICEALICEALICE0", 10 * 60_000),
+    });
+    expect(short.status).toBe(400);
+    expect(errorOf(short.body).issues?.[0]?.path).toBe(
+      "credentials.expiration",
+    );
+    expect(
+      (
+        await supply(alice, {
+          slot: "nope",
+          credentials: lent("ASIAALICEALICEALICE0"),
+        })
+      ).status,
+    ).toBe(400);
+    const supplied = await supply(alice, {
+      slot: "prod",
+      credentials: lent("ASIAALICEALICEALICE0"),
+    });
+    expect(supplied.status).toBe(201);
+    expect(
+      supplyCredentialsResponseSchema.parse(supplied.body).credential,
+    ).toMatchObject({
+      slot: "prod",
+      supplied: true,
+      callerArn: approverArn,
+      principal: { canonicalId: "gha:repo/555" },
+    });
+    // The trial AssumeRole carried the approver's SourceIdentity and Seifert's tags.
+    expect(sts.calls.at(-1)).toMatchObject({
+      action: "AssumeRole",
+      detail: {
+        roleArn: "arn:aws:iam::111111111111:role/seifert-apply-prod",
+        sourceIdentity: expect.stringMatching(/^gha_repo_555_[0-9a-f]{8}$/),
+        tags: { "seifert:plan": planId, "seifert:job": jobId },
+        durationSeconds: 900,
+      },
+    });
+    // Encrypted under the plan job's ID; the API never shows the secret.
+    const record = await a.store.getCredential(planId, "prod", now);
+    expect(record?.planJobId).toBe(jobId);
+    const opened = JSON.parse(
+      new TextDecoder().decode(
+        await a.vault.decrypt(
+          record?.ciphertext as string,
+          credentialsContext({
+            planJobId: jobId,
+            planId,
+            slot: "prod",
+            principal: "gha:repo/555",
+          }),
+        ),
+      ),
+    );
+    expect(opened.accessKeyId).toBe("ASIAALICEALICEALICE0");
+    expect(JSON.stringify(supplied.body)).not.toContain("s".repeat(40));
+    expect(a.orchestrator.workflows.get(jobId)?.outcomes).toEqual([
+      { credentials: "prod" },
+    ]);
+    const shown = approvalResponseSchema.parse(
+      (
+        await a.call(
+          "GET",
+          `/v1/plans/${planId}/approval`,
+          undefined,
+          {},
+          alice,
+        )
+      ).body,
+    );
+    expect(shown.credentials).toMatchObject([
+      { slot: "prod", supplied: true, mode: "assume" },
+    ]);
+    // The gate arms the plan with the slot's deadline; the apply copies it.
+    await a.workflow.gate({ ...state, next: "gate" });
+    const armed = await a.store.getJob(jobId);
+    expect(armed?.status).toBe("ARMED");
+    expect(armed?.credentials).toMatchObject({
+      deadline: now + 2 * 3_600_000 - 30 * 60_000,
+      expiresAt: now + 2 * 3_600_000,
+    });
+    const late = await supply(alice, {
+      slot: "prod",
+      credentials: lent("ASIAALICEALICEALICE0"),
+    });
+    expect(late.status).toBe(409);
+    const apply = await a.call("POST", "/v1/stacks/strict/jobs", {
+      kind: "apply",
+      planId,
+    });
+    expect(apply.status).toBe(201);
+    const applyJob = jobResponseSchema.parse(apply.body).job;
+    expect(applyJob.credentials).toMatchObject({
+      expiresAt: now + 2 * 3_600_000,
+    });
+    // BeforeRun copies the record for the runner; the deadline stays before the expiry.
+    let run = await a.workflow.prepare({ jobId: applyJob.id });
+    run = await a.workflow.waitForLease(run);
+    run = await a.workflow.beforeRun(run);
+    const started = await a.store.getJob(applyJob.id);
+    expect(started?.run?.credentials).toMatchObject([
+      { slot: "prod", planJobId: jobId, principal: "gha:repo/555" },
+    ]);
+    expect(started?.deadline).toBeLessThanOrEqual(
+      now + 2 * 3_600_000 - 5 * 60_000,
+    );
+    run = await a.workflow.launch(run);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await a.workflow.finalize({
+      ...run,
+      failure: { error: "Seifert.RunnerStopped" },
+    });
+    // The apply is done with the lent credentials: the record is gone.
+    expect(
+      await a.store.getCredential(planId, "prod", a.clock.now()),
+    ).toBeNull();
   });
 
   it("records approvals bound to the plan, refuses the requester and stale bindings, and arms the plan", async () => {
