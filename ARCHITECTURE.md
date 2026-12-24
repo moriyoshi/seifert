@@ -54,7 +54,7 @@ Rules, as in errtraq:
 
 - `core` and `http` use only Web-standard APIs (fetch, WebCrypto, streams, URL, TextEncoder): no `node:*` imports, no
   Node globals, no cloud SDKs. This keeps them portable and free of cloud dependencies.
-- Adapters depend on `core`, never on each other. Platforms compose adapters; nothing imports from a platform.
+- Adapters depend on `core`, never on each other. Platforms compose adapters; only the CLI imports a platform.
 - Every adapter package exports exactly `manifest`, `create(config, bindings)` and `infra`. An adapter is not done until
   the matching contract suite in `packages/testing` passes against it.
 - No silent degradation: a combination an adapter or platform cannot support is rejected at validation with a message
