@@ -241,6 +241,7 @@ describe("Seifert ports and roles", () => {
       "blob:read",
       "executor-ecs:control",
       "executor-lambda:control",
+      "orchestrator:signal",
       "source-github:mint",
       "store:read",
       "store:write",

@@ -15,9 +15,14 @@
  * - `finalize`: make sure the executor has stopped, turn the runner's report into the job's
  *   outcome and release the lease; `stopWait`: the executor is still stopping, wait, then
  *   Finalize again;
- * - `gate`: the approval gate; `gateWait`: the gate stored the task token it was called with and
- *   waits for `Orchestrator.resume`, after which the gate runs again (TODO(S7): the gate's
- *   stages; S6b's placeholder gate never waits); `done`: the workflow ends.
+ * - `gate`: the approval gate (S7): it opens the gate and its stages, records carry-over links and
+ *   turns the evaluator's result into `approval.met`, `approval.rejected` or `approval.expired`;
+ * - `gateWait`: wait for a decision. The engine calls the GateWait step with a task token (Step
+ *   Functions `lambda:invoke.waitForTaskToken`), which stores it on the job; the API resumes it
+ *   (`Orchestrator.resume`) when a decision is recorded, or the wait times out at the evaluator's
+ *   `wakeAt`; either way the gate runs again;
+ * - `notify`: deliver the state's `outbox` through the `Notifier` (at least once: the engine
+ *   retries the step), then go on with `after`; `done`: the workflow ends.
  *
  * Steps are idempotent under the engines' retries: each reads the job, acts only from the status
  * it expects, and a step that finds its work already done returns the same next state. Any error
@@ -25,6 +30,12 @@
  * always released, and released only once the executor has stopped.
  */
 import { z } from "zod";
+import type { ApprovalPolicy } from "./approval-policy.js";
+import {
+  type ApprovalEvaluation,
+  carriedApprovals,
+  evaluateApproval,
+} from "./approvals.js";
 import {
   type Executor,
   type ExecutorHandle,
@@ -32,20 +43,31 @@ import {
   NO_PLAN_ID,
 } from "./executor.js";
 import { LEASED_STATUSES, TERMINAL_STATUSES } from "./job-state.js";
+import {
+  type NotificationEvent,
+  type Notifier,
+  notificationSource,
+} from "./notifier.js";
+import type { GateResumption } from "./orchestrator.js";
 import type { Clock, Logger } from "./ports.js";
 import {
   type FinishEvent,
   type FinishExtras,
   type PlanResult,
+  planIsCurrent,
   type Scheduler,
+  type StepOutcome,
   takesLease,
 } from "./scheduler.js";
 import { type PinnedSource, type Source, TREE_DIGEST } from "./sources.js";
 import type { StackEntryView } from "./stack-registry.js";
 import {
+  type DecisionRecord,
   type JobRecord,
   type JobRunInputs,
   type JsonValue,
+  type ObligationScope,
+  type PlanRecord,
   RECORD_ID,
   type StackSnapshot,
   type Store,
@@ -83,6 +105,7 @@ export const WORKFLOW_NEXT = [
   "stopWait",
   "gate",
   "gateWait",
+  "notify",
   "done",
 ] as const;
 export type WorkflowNext = (typeof WORKFLOW_NEXT)[number];
@@ -135,6 +158,18 @@ export const workflowStateSchema = z.strictObject({
     .optional(),
   /** Finalize's checks of an executor that is still stopping. */
   stopChecks: z.number().int().nonnegative().optional(),
+  /** GateWait's timeout: the evaluator's next `wakeAt` (or a minute after a failed check). */
+  gate: z
+    .strictObject({ timeoutSeconds: z.number().int().positive() })
+    .optional(),
+  /** The decisions the gate has announced, by ID. */
+  announced: z.array(z.string().regex(RECORD_ID)).max(512).optional(),
+  /** Events the Notify step delivers, then `after` is where the workflow goes. */
+  outbox: z
+    .array(z.looseObject({ id: z.string() }))
+    .max(64)
+    .optional(),
+  after: z.enum(WORKFLOW_NEXT).optional(),
 });
 export type WorkflowState = z.output<typeof workflowStateSchema>;
 export type WorkflowStateInput = z.input<typeof workflowStateSchema>;
@@ -146,6 +181,8 @@ export const WORKFLOW_STEPS = [
   "watch",
   "finalize",
   "gate",
+  "gateWait",
+  "notify",
   "launch",
   "poll",
 ] as const;
@@ -155,6 +192,8 @@ export type WorkflowStep = (typeof WORKFLOW_STEPS)[number];
 export const stepEventSchema = z.strictObject({
   step: z.enum(WORKFLOW_STEPS),
   state: workflowStateSchema,
+  /** GateWait's task token (Step Functions `$states.context.Task.Token`). */
+  taskToken: z.string().min(1).max(4096).optional(),
 });
 
 export interface WorkflowOptions {
@@ -175,6 +214,13 @@ export interface WorkflowOptions {
   exitGraceMs?: number;
   /** Finalize's checks of a stopping executor before it gives up on it. Default 20. */
   maxStopChecks?: number;
+  /** Approval and job events (optional: without one, nothing is announced). */
+  notifier?: Notifier;
+  /**
+   * For GateWait to resume its own wait when a decision landed while it stored its token (the
+   * API resumes the waits it sees). Required for stacks with an approval policy.
+   */
+  orchestrator?: { resume(gate: GateResumption): Promise<void> };
   logger?: Pick<Logger, "warn" | "info">;
 }
 
@@ -211,6 +257,10 @@ const runnerReportSchema = z.looseObject({
       jsonSha256: z.string().regex(/^[0-9a-f]{64}$/),
       fingerprint: z.string().min(1),
       obligationFingerprints: z.record(z.string(), z.string()),
+      obligationChanges: z
+        .record(z.string(), z.array(z.string()).max(10_000))
+        .optional(),
+      requiredObligations: z.array(z.string()).max(256).optional(),
       summary: z.unknown().optional(),
       sourceDigest: z.string().regex(TREE_DIGEST).optional(),
       generator: z
@@ -243,6 +293,37 @@ function snapshot(stack: StackEntryView): StackSnapshot {
   return structuredClone(rest);
 }
 
+/** The obligation scopes of a policy, for the runner to fingerprint. */
+export function policyScopes(
+  approval: "none" | ApprovalPolicy,
+): ObligationScope[] {
+  if (approval === "none") return [];
+  return approval.stages.flatMap((stage) =>
+    stage.obligations.map((o) => ({
+      id: o.id,
+      scope: structuredClone(o.scope) as JsonValue,
+    })),
+  );
+}
+
+/** A deterministic decision ID for a carry-over link (`c` and 40 hex digits). */
+async function linkId(planId: string, decisionId: string): Promise<string> {
+  const digest = new Uint8Array(
+    await crypto.subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode(`seifert-carry-v1\0${planId}\0${decisionId}`),
+    ),
+  );
+  return `c${[...digest]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("")
+    .slice(0, 40)}`;
+}
+
+/** At most this long between gate checks, so a missed resumption costs little. */
+const MAX_GATE_WAIT_SECONDS = 6 * 3600;
+const MAX_ANNOUNCED = 512;
+
 export class JobWorkflow {
   private readonly exitGraceMs: number;
   private readonly maxStopChecks: number;
@@ -259,7 +340,7 @@ export class JobWorkflow {
   async step(
     step: WorkflowStep,
     input: WorkflowStateInput,
-    _context: StepContext = {},
+    context: StepContext = {},
   ) {
     const state = workflowStateSchema.parse(input);
     switch (step) {
@@ -275,6 +356,10 @@ export class JobWorkflow {
         return this.finalize(state);
       case "gate":
         return this.gate(state);
+      case "gateWait":
+        return this.gateWait(state, context);
+      case "notify":
+        return this.notify(state);
       case "launch":
         return this.launch(state);
       case "poll":
@@ -419,6 +504,7 @@ export class JobWorkflow {
         `stacks.${job.stack}.executor: no executor ${JSON.stringify(stack.executor)}`,
       );
     const run: JobRunInputs = { stack: snapshot(stack) };
+    if (job.phase === "plan") run.obligations = policyScopes(stack.approval);
     let source: PinnedSource | undefined = job.source;
     if (job.kind === "unlock") source = await this.unlockSource(job);
     else if (job.phase === "apply") {
@@ -431,6 +517,7 @@ export class JobWorkflow {
         jsonSha256: plan.jsonSha256,
         fingerprint: plan.fingerprint,
         obligationFingerprints: plan.obligationFingerprints,
+        obligations: plan.obligationScopes ?? [],
         ...(plan.generator ? { generator: plan.generator } : {}),
       };
       // An auto job's own record has no digest; its apply phase takes the plan record's.
@@ -652,6 +739,13 @@ export class JobWorkflow {
             ...(report.plan.generator
               ? { generator: report.plan.generator }
               : {}),
+            ...(report.plan.obligationChanges
+              ? { obligationChanges: report.plan.obligationChanges }
+              : {}),
+            ...(report.plan.requiredObligations
+              ? { requiredObligations: report.plan.requiredObligations }
+              : {}),
+            obligationScopes: job.run?.obligations ?? [],
           } satisfies PlanResult;
       }
     } else {
@@ -712,41 +806,466 @@ export class JobWorkflow {
         return { jobId: state.jobId, next: "done" };
       throw new WorkflowError(`finish: ${finished.message}`);
     }
-    return { jobId: state.jobId, next: this.resting(finished.job) };
+    const next = this.resting(finished.job);
+    if (TERMINAL_STATUSES.has(finished.job.status))
+      return this.announce(
+        { jobId: state.jobId },
+        [this.finishedEvent(finished.job)],
+        next,
+      );
+    return { jobId: state.jobId, next };
+  }
+
+  private event(
+    job: JobRecord,
+    type: NotificationEvent["type"],
+    suffix: string,
+    summary: string,
+    extra: Partial<NotificationEvent> = {},
+  ): NotificationEvent {
+    const source = notificationSource(job.source);
+    return {
+      id: `${job.id}:${suffix}`,
+      type,
+      at: this.options.clock.now(),
+      stack: job.stack,
+      jobId: job.id,
+      kind: job.kind,
+      phase: job.phase,
+      status: job.status,
+      ...(job.planId ? { planId: job.planId } : {}),
+      ...(source ? { source } : {}),
+      summary,
+      ...extra,
+    };
+  }
+
+  private finishedEvent(job: JobRecord): NotificationEvent {
+    return this.event(
+      job,
+      "job.finished",
+      `finished:${job.phase}:${job.status}`,
+      `${job.kind} job ${job.id} on stack ${job.stack} ended ${job.status}${job.outcome ? ` (${job.outcome.reason})` : ""}`,
+    );
+  }
+
+  /** Go through Notify with these events when there is a notifier, else straight on. */
+  private announce(
+    state: WorkflowState,
+    events: NotificationEvent[],
+    next: WorkflowNext,
+  ): WorkflowState {
+    const { outbox: _o, after: _a, ...rest } = state;
+    if (!this.options.notifier || events.length === 0) return { ...rest, next };
+    return {
+      ...rest,
+      next: "notify",
+      after: next,
+      outbox: events.slice(0, 64) as unknown as WorkflowState["outbox"],
+    };
+  }
+
+  /** Deliver the outbox; a failure throws, and the engine retries the step. */
+  async notify(state: WorkflowState): Promise<WorkflowState> {
+    const { outbox, after, ...rest } = state;
+    if (this.options.notifier)
+      for (const event of outbox ?? [])
+        await this.options.notifier.deliver(
+          event as unknown as NotificationEvent,
+        );
+    return { ...rest, next: after ?? "done" };
   }
 
   /**
-   * The approval gate. TODO(S7): the stages as `waitForTaskToken` states, the evaluator and
-   * `Orchestrator.resume`. Until then only a stack with `approval: none` and without credential
-   * slots is armed at once (its plan, and an auto job continues into its apply phase); a stack
-   * with a policy or slots is refused at submission (`stacks.<name>.approval`,
-   * `stacks.<name>.credentials.slots`); one whose registry entry gained them since stays
-   * `PLANNED`.
+   * The approval gate (ARCHITECTURE.md, "Approvals" and "The gate in Step Functions"). A stack
+   * with `approval: none` arms its plan at once. Otherwise the gate opens (`gate.opened`), records
+   * the carry-over links from `carryOverFrom`, opens the stages in order as the evaluator asks and
+   * ends the gate as the evaluator decides: `approval.met` (then, without credential slots,
+   * `credentials.met`: `ARMED`, and an `auto` job queues its apply), `approval.rejected` or
+   * `approval.expired`. While it is pending the workflow waits in GateWait. A stack with credential
+   * slots stays `AWAITING_CREDENTIALS` (TODO(S8)).
    */
   async gate(state: WorkflowState): Promise<WorkflowState> {
     const { scheduler } = this.options;
-    for (let round = 0; round < 4; round++) {
-      const job = await this.job(state.jobId);
-      if (!job) return { jobId: state.jobId, next: "done" };
-      const stack = this.options.stacks(job.stack);
-      const gated = !(
-        stack?.approval === "none" && stack.credentials.slots.length === 0
+    const events: NotificationEvent[] = [];
+    const announced = new Set(state.announced ?? []);
+    const base: WorkflowState = {
+      jobId: state.jobId,
+      ...(state.announced ? { announced: state.announced } : {}),
+    };
+    const finish = (next: WorkflowNext, extra: Partial<WorkflowState> = {}) =>
+      this.announce(
+        {
+          ...base,
+          ...extra,
+          ...(announced.size
+            ? { announced: [...announced].slice(-MAX_ANNOUNCED) }
+            : {}),
+        },
+        events,
+        next,
       );
-      let result: Awaited<ReturnType<Scheduler["advance"]>> | undefined;
-      if (job.status === "PLANNED") {
-        if (gated) return { jobId: state.jobId, next: "done" };
-        result = await scheduler.advance(job.id, { type: "approval.met" });
-      } else if (job.status === "AWAITING_CREDENTIALS") {
-        if (gated) return { jobId: state.jobId, next: "done" };
-        result = await scheduler.advance(job.id, { type: "credentials.met" });
-      } else if (job.status === "ARMED" && job.kind === "auto")
-        result = await scheduler.advance(job.id, { type: "apply.queued" });
-      else return { jobId: state.jobId, next: this.resting(job) };
+    const check = (result: StepOutcome) => {
       if (!result.ok && result.reason !== "conflict")
         throw new WorkflowError(`gate: ${result.message}`);
+    };
+    for (let round = 0; round < 24; round++) {
+      const job = await this.job(state.jobId);
+      if (!job) return finish("done");
+      const stack = this.options.stacks(job.stack);
+      if (job.kind !== "plan" && job.kind !== "auto")
+        return finish(this.resting(job));
+      if (!stack) return finish("done");
+      const policy = stack.approval;
+      if (job.status === "PLANNED") {
+        if (policy === "none")
+          check(
+            await scheduler.advance(
+              job.id,
+              { type: "approval.met" },
+              undefined,
+              {
+                from: "PLANNED",
+              },
+            ),
+          );
+        else {
+          if (!this.options.orchestrator)
+            throw new WorkflowError(
+              "the gate of an approval policy needs the orchestrator to resume its wait",
+            );
+          check(
+            await scheduler.advance(
+              job.id,
+              { type: "gate.opened" },
+              undefined,
+              {
+                from: "PLANNED",
+              },
+            ),
+          );
+        }
+        continue;
+      }
+      if (job.status === "AWAITING_APPROVAL") {
+        const plan = job.planId
+          ? await this.options.store.getPlan(job.planId)
+          : null;
+        if (!plan) throw new WorkflowError(`job ${job.id}'s plan is missing`);
+        if (policy === "none") {
+          check(
+            await scheduler.advance(
+              job.id,
+              { type: "approval.met" },
+              undefined,
+              {
+                from: "AWAITING_APPROVAL",
+              },
+            ),
+          );
+          continue;
+        }
+        const stackState = await this.options.store.getStackState(job.stack);
+        if (!planIsCurrent(plan, stackState)) {
+          // Another apply made it stale: the sweep marks it; the gate ends here.
+          check(
+            await scheduler.advance(job.id, { type: "stale" }, undefined, {
+              from: "AWAITING_APPROVAL",
+              outcome: {
+                reason: "plan-stale",
+                message: "another apply changed the stack",
+              },
+            }),
+          );
+          continue;
+        }
+        if (job.gate && !job.gate.linked) {
+          await this.linkCarriedApprovals(job, plan, policy);
+          check(
+            await scheduler.updateGate(job.id, "AWAITING_APPROVAL", (gate) =>
+              gate.linked ? null : { ...gate, linked: true },
+            ),
+          );
+          continue;
+        }
+        const decisions = await this.options.store.listDecisions(plan.id);
+        for (const decision of decisions)
+          if (!announced.has(decision.id)) {
+            announced.add(decision.id);
+            events.push(this.decisionEvent(job, decision));
+          }
+        const now = this.options.clock.now();
+        const evaluation = evaluateApproval({
+          policy,
+          plan,
+          decisions,
+          requester: job.requester.canonicalId,
+          ...(job.gate ? { gate: job.gate } : {}),
+          now,
+        });
+        if (evaluation.state === "pending" && evaluation.openNext) {
+          const stage = evaluation.openNext;
+          check(
+            await scheduler.updateGate(job.id, "AWAITING_APPROVAL", (gate) =>
+              gate.stages[stage] !== undefined
+                ? null
+                : { ...gate, stages: { ...gate.stages, [stage]: now } },
+            ),
+          );
+          events.push(this.stageEvent(job, evaluation, stage));
+          continue;
+        }
+        if (evaluation.state === "pending") {
+          const wake = evaluation.wakeAt ?? now + MAX_GATE_WAIT_SECONDS * 1000;
+          const seconds = Math.min(
+            MAX_GATE_WAIT_SECONDS,
+            Math.max(1, Math.ceil((wake - now) / 1000)),
+          );
+          return finish("gateWait", { gate: { timeoutSeconds: seconds } });
+        }
+        const ending = this.gateEnding(evaluation);
+        check(
+          await scheduler.advance(job.id, ending.event, undefined, {
+            from: "AWAITING_APPROVAL",
+            outcome: ending.outcome,
+          }),
+        );
+        const after = await this.job(job.id);
+        if (after && after.status !== job.status)
+          events.push(
+            this.event(
+              after,
+              ending.type,
+              `gate:${evaluation.state}`,
+              `the approval gate of plan ${job.planId} on stack ${job.stack} ended: ${evaluation.state}`,
+            ),
+          );
+        continue;
+      }
+      if (job.status === "AWAITING_CREDENTIALS") {
+        // TODO(S8): credential slots; until then a stack with slots stays here (its applies are
+        // refused at submission).
+        if (stack.credentials.slots.length > 0) return finish("done");
+        check(
+          await scheduler.advance(
+            job.id,
+            { type: "credentials.met" },
+            undefined,
+            {
+              from: "AWAITING_CREDENTIALS",
+            },
+          ),
+        );
+        continue;
+      }
+      if (job.status === "ARMED" && job.kind === "auto") {
+        check(
+          await scheduler.advance(job.id, { type: "apply.queued" }, undefined, {
+            from: "ARMED",
+          }),
+        );
+        continue;
+      }
+      if (TERMINAL_STATUSES.has(job.status))
+        events.push(this.finishedEvent(job));
+      return finish(this.resting(job));
     }
     const job = await this.job(state.jobId);
-    return { jobId: state.jobId, next: job ? this.resting(job) : "done" };
+    return finish(job ? this.resting(job) : "done");
+  }
+
+  private gateEnding(evaluation: ApprovalEvaluation): {
+    event:
+      | { type: "approval.met" }
+      | { type: "approval.rejected" }
+      | { type: "approval.expired" }
+      | { type: "failed" };
+    type: NotificationEvent["type"];
+    outcome?: { reason: string; message?: string };
+  } {
+    switch (evaluation.state) {
+      case "met":
+        return { event: { type: "approval.met" }, type: "gate.approved" };
+      case "rejected":
+        return {
+          event: { type: "approval.rejected" },
+          type: "gate.rejected",
+          outcome: {
+            reason: "rejected",
+            message: `rejected by ${evaluation.rejectedBy?.canonicalId} for obligation ${evaluation.rejectedBy?.obligation}`,
+          },
+        };
+      case "expired":
+        return {
+          event: { type: "approval.expired" },
+          type: "gate.expired",
+          outcome: {
+            reason: "approval-expired",
+            message: `the ${evaluation.expiredBy === "timeout" ? "approval timeout" : `${evaluation.expiredBy} timeout`} passed`,
+          },
+        };
+      default:
+        return {
+          event: { type: "failed" },
+          type: "gate.rejected",
+          outcome: {
+            reason: "approval-blocked",
+            message: `the plan requires obligations the policy does not define: ${(evaluation.unknownRequired ?? []).join(", ")}`,
+          },
+        };
+    }
+  }
+
+  private decisionEvent(
+    job: JobRecord,
+    decision: DecisionRecord,
+  ): NotificationEvent {
+    return this.event(
+      job,
+      "decision.recorded",
+      `decision:${decision.id}`,
+      `${decision.principal.canonicalId} ${decision.decision === "approve" ? "approved" : decision.decision === "reject" ? "rejected" : "withdrew"} ${decision.obligationIds.join(", ")} of plan ${decision.planId}${decision.carriedFrom ? " (carried over)" : ""}`,
+      {
+        obligations: [...decision.obligationIds],
+        decision: {
+          id: decision.id,
+          decision: decision.decision,
+          canonicalId: decision.principal.canonicalId,
+          actor: decision.principal.actor,
+          ...(decision.carriedFrom ? { carried: true } : {}),
+        },
+      },
+    );
+  }
+
+  private stageEvent(
+    job: JobRecord,
+    evaluation: ApprovalEvaluation,
+    stage: string,
+  ): NotificationEvent {
+    const obligations =
+      evaluation.stages
+        .find((s) => s.name === stage)
+        ?.obligations.filter((o) => o.applies)
+        .map((o) => o.id) ?? [];
+    return this.event(
+      job,
+      "stage.opened",
+      `stage:${stage}`,
+      `stage ${stage} of plan ${job.planId} on stack ${job.stack} is open: ${obligations.join(", ")}`,
+      { stage, obligations },
+    );
+  }
+
+  /** Record the approvals of `carryOverFrom` that carry over, as new decision records. */
+  private async linkCarriedApprovals(
+    job: JobRecord,
+    plan: PlanRecord,
+    policy: ApprovalPolicy,
+  ): Promise<void> {
+    if (!job.carryOverFrom) return;
+    const from = await this.options.store.getPlan(job.carryOverFrom);
+    if (!from || from.stack !== job.stack) return;
+    const now = this.options.clock.now();
+    const carried = carriedApprovals({
+      policy,
+      plan,
+      from,
+      decisions: await this.options.store.listDecisions(from.id),
+      now,
+    });
+    for (const entry of carried) {
+      const link: DecisionRecord = {
+        id: await linkId(plan.id, entry.decision.id),
+        planId: plan.id,
+        stack: plan.stack,
+        at: now,
+        decision: "approve",
+        obligationIds: entry.obligationIds,
+        principal: entry.decision.principal,
+        planSha256: plan.sha256,
+        fingerprints: Object.fromEntries(
+          entry.obligationIds.map((id) => [
+            id,
+            plan.obligationFingerprints[id] as string,
+          ]),
+        ),
+        carriedFrom: {
+          planId: from.id,
+          decisionId:
+            entry.decision.carriedFrom?.decisionId ?? entry.decision.id,
+          givenAt: entry.givenAt,
+        },
+      };
+      const recorded = await this.options.scheduler.recordDecision(
+        link,
+        plan.version,
+      );
+      if (!recorded.ok && recorded.reason !== "exists")
+        throw new WorkflowError(`carry-over: ${recorded.message}`);
+    }
+  }
+
+  /**
+   * GateWait: store the task token the engine waits on, so the API can resume it, then make sure
+   * nothing was missed while it was not stored yet: a decision the gate has not seen, or a result
+   * the gate would act on now, resumes the wait at once.
+   */
+  async gateWait(
+    state: WorkflowState,
+    context: StepContext,
+  ): Promise<WorkflowState> {
+    const token = context.taskToken;
+    if (!token) throw new WorkflowError("GateWait needs a task token");
+    const stored = await this.options.scheduler.updateGate(
+      state.jobId,
+      "AWAITING_APPROVAL",
+      (gate) => ({ ...gate, token }),
+    );
+    const resume = async (reason: string) => {
+      try {
+        await this.options.orchestrator?.resume({
+          jobId: state.jobId,
+          token,
+          outcome: { reason },
+        });
+      } catch (error) {
+        this.options.logger?.warn("gate self-resume failed", {
+          jobId: state.jobId,
+          class: error instanceof Error ? error.name : "unknown",
+        });
+      }
+    };
+    if (!stored.ok) {
+      await resume("job-changed");
+      return state;
+    }
+    const job = stored.job;
+    const stack = this.options.stacks(job.stack);
+    const plan = job.planId
+      ? await this.options.store.getPlan(job.planId)
+      : null;
+    if (!stack || stack.approval === "none" || !plan) {
+      await resume("changed");
+      return state;
+    }
+    const decisions = await this.options.store.listDecisions(plan.id);
+    const seen = new Set(state.announced ?? []);
+    if (decisions.some((d) => !seen.has(d.id))) {
+      await resume("decision");
+      return state;
+    }
+    const evaluation = evaluateApproval({
+      policy: stack.approval,
+      plan,
+      decisions,
+      requester: job.requester.canonicalId,
+      ...(job.gate ? { gate: job.gate } : {}),
+      now: this.options.clock.now(),
+    });
+    if (evaluation.state !== "pending" || evaluation.openNext)
+      await resume("decided");
+    return state;
   }
 }
 
@@ -760,5 +1279,9 @@ export async function handleStepEvent(
     throw new WorkflowError(
       `not a step event: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`,
     );
-  return workflow.step(parsed.data.step, parsed.data.state);
+  return workflow.step(
+    parsed.data.step,
+    parsed.data.state,
+    parsed.data.taskToken ? { taskToken: parsed.data.taskToken } : {},
+  );
 }

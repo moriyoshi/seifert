@@ -1,6 +1,10 @@
 import { readFile } from "node:fs/promises";
 import {
+  approvalResponseSchema,
   cancelResponseSchema,
+  type DecisionRequest,
+  decisionRequestSchema,
+  decisionResponseSchema,
   errorResponseSchema,
   IDEMPOTENCY_HEADER,
   idempotencyKeySchema,
@@ -167,6 +171,72 @@ export class SeifertClient {
       `v1/jobs/${encodeURIComponent(jobId)}/cancel`,
       cancelResponseSchema,
       reasonRequestSchema.parse(request),
+    );
+  }
+
+  approval(planId: string) {
+    return this.call(
+      "GET",
+      `v1/plans/${encodeURIComponent(planId)}/approval`,
+      approvalResponseSchema,
+    );
+  }
+
+  decide(planId: string, request: DecisionRequest, idempotencyKey?: string) {
+    const headers: Record<string, string> = idempotencyKey
+      ? { [IDEMPOTENCY_HEADER]: idempotencyKeySchema.parse(idempotencyKey) }
+      : {};
+    return this.call(
+      "POST",
+      `v1/plans/${encodeURIComponent(planId)}/decisions`,
+      decisionResponseSchema,
+      decisionRequestSchema.parse(request),
+      headers,
+    );
+  }
+
+  /**
+   * Decide on obligations of a plan, bound to the hash and fingerprints the API shows now: the
+   * approval view is read first, and the decision names exactly what it showed. Without
+   * `obligations`, an approval covers every obligation of an open stage the plan still needs.
+   */
+  async decideShown(
+    planId: string,
+    decision: DecisionRequest["decision"],
+    options: {
+      obligations?: string[];
+      comment?: string;
+      idempotencyKey?: string;
+    } = {},
+  ) {
+    const { body: view } = await this.approval(planId);
+    const open = (view.evaluation?.stages ?? [])
+      .filter((s) => s.openedAt !== undefined || s.acceptEarly)
+      .flatMap((s) => s.obligations)
+      .filter((o) => o.applies && !o.met)
+      .map((o) => o.id);
+    const obligations = options.obligations?.length
+      ? options.obligations
+      : open;
+    if (!obligations.length)
+      throw new Error(
+        `plan ${planId} has no open obligation to ${decision}; name one with --obligation`,
+      );
+    return this.decide(
+      planId,
+      {
+        decision,
+        obligations,
+        planSha256: view.plan.sha256,
+        fingerprints: Object.fromEntries(
+          obligations.map((id) => [
+            id,
+            view.plan.obligationFingerprints[id] ?? null,
+          ]),
+        ),
+        ...(options.comment === undefined ? {} : { comment: options.comment }),
+      },
+      options.idempotencyKey,
     );
   }
 

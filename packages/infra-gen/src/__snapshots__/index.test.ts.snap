@@ -92,6 +92,7 @@ exports[`Terraform generator > renders the example deployment deterministically 
             "SEIFERT_BUCKET": "\${module.blob.name}",
             "SEIFERT_ECS_CLUSTER": "\${module.executor-ecs.name}",
             "SEIFERT_GITHUB_APP": "\${module.source-github.name}",
+            "SEIFERT_STATE_MACHINE": "\${module.orchestrator.name}",
             "SEIFERT_TABLE": "\${module.store.name}",
             "SEIFERT_VAULT_KEY": "\${module.vault.name}"
           },
@@ -99,6 +100,7 @@ exports[`Terraform generator > renders the example deployment deterministically 
           "policies": [
             "\${module.store.policies[\\"read\\"][\\"primary\\"]}",
             "\${module.store.policies[\\"write\\"][\\"primary\\"]}",
+            "\${module.orchestrator.policies[\\"signal\\"][\\"primary\\"]}",
             "\${module.executor-ecs.policies[\\"control\\"][\\"primary\\"]}",
             "\${module.source-github.policies[\\"mint\\"][\\"primary\\"]}",
             "\${module.blob.policies[\\"read\\"][\\"primary\\"]}",

@@ -119,6 +119,7 @@ export function parseRuntimeEnvironment(
       );
   };
   need("SEIFERT_STATE_MACHINE_ARN", "api");
+  need("SEIFERT_STATE_MACHINE_ARN", "steps");
   need(ENV.issuers, "api");
   need("SEIFERT_VAULT_KEY_ID", "steps");
   need(ENV.executors, "steps");
@@ -321,6 +322,11 @@ export async function deployedRuntime(
       scheduler,
       stacks,
       sources,
+      // GateWait resumes its own wait through Step Functions (`SendTaskSuccess`).
+      orchestrator: sfnOrchestrator(
+        { stateMachineArn: env.SEIFERT_STATE_MACHINE_ARN as string },
+        { ...aws, environment },
+      ),
       vault: kmsVault(
         { keyId: env.SEIFERT_VAULT_KEY_ID as string },
         { ...aws, environment },

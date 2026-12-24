@@ -605,6 +605,13 @@ export function evaluateApproval(input: EvaluationInput): ApprovalEvaluation {
 
 export type DecisionKind = DecisionRecord["decision"];
 
+/** `ineligible`: the principal may not decide on it (separation of duties, grants, actor). */
+export interface DecisionIssue {
+  path: string;
+  message: string;
+  ineligible?: boolean;
+}
+
 /**
  * Whether a principal may record a decision on obligations of a plan now, as issues at
  * `obligations.<i>` (empty when it may). The API checks the plan's state, its hash and
@@ -616,9 +623,9 @@ export function decisionIssues(
     decision: DecisionKind;
     obligations: readonly string[];
   },
-): { path: string; message: string }[] {
+): DecisionIssue[] {
   const { policy, principal, decision } = input;
-  const issues: { path: string; message: string }[] = [];
+  const issues: DecisionIssue[] = [];
   const evaluation = evaluateApproval(input);
   const byId = new Map(
     policyObligations(policy).map((e) => [e.obligation.id, e]),
@@ -656,7 +663,7 @@ export function decisionIssues(
       input.requester,
     );
     if (!eligible.ok) {
-      issues.push({ path: at, message: eligible.reason });
+      issues.push({ path: at, message: eligible.reason, ineligible: true });
       continue;
     }
     if (decision === "approve") {

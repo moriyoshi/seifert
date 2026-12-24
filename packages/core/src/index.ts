@@ -10,6 +10,7 @@ export * from "./deployment.js";
 export * from "./executor.js";
 export * from "./job-state.js";
 export * from "./lock-file.js";
+export * from "./notifier.js";
 export * from "./orchestrator.js";
 export * from "./plan-analysis.js";
 export * from "./plan-schema.js";

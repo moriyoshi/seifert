@@ -7,6 +7,7 @@ import {
   ALICE,
   cancellableRunner,
   exampleDeployment,
+  MemoryNotifier,
   reportingRunner,
   runOrchestratorContract,
   stackEntry,
@@ -64,22 +65,54 @@ runOrchestratorContract("orchestrator-inprocess", () => {
   };
 });
 
-/** An engine over the whole workflow, with virtual time: every sleep advances the clock. */
+/**
+ * An engine over the whole workflow, with virtual time: every sleep advances the clock, except a
+ * gate wait (over a minute), which lasts until it is resumed or `w.passGate()` lets it time out.
+ */
 function engine(options: Parameters<typeof workflowWorld>[0] = {}) {
   const w = workflowWorld(options);
+  const waits: (() => void)[] = [];
   const orchestrator = create(
     { leasePollMs: 5000, runPollMs: 1000, stopWaitMs: 15_000 },
     {
       steps: w.workflow,
       clock: w.clock,
-      sleep: async (ms) => {
+      sleep: async (ms, signal) => {
+        if (ms > 60_000)
+          return new Promise<void>((resolve) => {
+            const done = () => {
+              w.clock.advance(ms);
+              resolve();
+            };
+            if (signal.aborted) return resolve();
+            signal.addEventListener("abort", () => resolve(), { once: true });
+            waits.push(done);
+          });
         w.clock.advance(ms);
         await tick();
       },
     },
   );
-  return { ...w, orchestrator };
+  w.resumer.target = orchestrator;
+  return {
+    ...w,
+    orchestrator,
+    /** Let the pending gate waits time out (the clock moves past them). */
+    passGate: () => {
+      for (const done of waits.splice(0)) done();
+    },
+  };
 }
+
+const APPROVAL = {
+  timeout: "2h",
+  stages: [
+    {
+      name: "owners",
+      obligations: [{ id: "platform", scope: "all", require: { human: 1 } }],
+    },
+  ],
+} as const;
 
 async function submit(
   w: ReturnType<typeof engine>,
@@ -206,12 +239,93 @@ describe("orchestrator-inprocess", () => {
     expect((await w.store.getStackState("net"))?.attention).toBeUndefined();
   });
 
-  it("leaves a plan of a stack with an approval policy PLANNED (TODO(S7))", async () => {
+  it("waits at the approval gate until a decision resumes it, then arms and applies (auto)", async () => {
+    const notifier = new MemoryNotifier();
     const w = engine({
-      stacks: { net: stackEntry({ approval: { stages: [] } }) },
+      stacks: { net: stackEntry({ approval: structuredClone(APPROVAL) }) },
+      notifier,
     });
-    const job = await submit(w, "plan");
-    expect(job.status).toBe("PLANNED");
+    const entry = w.registry.get("net");
+    if (!entry) throw new Error("net");
+    const submitted = await w.scheduler.submit({
+      stack: entry,
+      kind: "auto",
+      requester: ALICE,
+      timeoutMs: 600_000,
+      ref: "refs/heads/main",
+    });
+    if (!submitted.ok) throw new Error(submitted.message);
+    const jobId = submitted.job.id;
+    await w.orchestrator.start({ jobId });
+    let job: JobRecord | null = null;
+    for (let i = 0; i < 200; i++) {
+      job = await w.store.getJob(jobId);
+      if (job?.gate?.token) break;
+      await tick();
+    }
+    expect(job?.status).toBe("AWAITING_APPROVAL");
+    expect(job?.gate?.stages.owners).toBeDefined();
+    expect(notifier.events.map((e) => e.type)).toEqual(["stage.opened"]);
+    const plan = await w.store.getPlan(job?.planId as string);
+    if (!plan || !job) throw new Error("plan");
+    const recorded = await w.scheduler.recordDecision(
+      {
+        id: "dec-1",
+        planId: plan.id,
+        stack: "net",
+        at: w.clock.now(),
+        decision: "approve",
+        obligationIds: ["platform"],
+        principal: {
+          ...ALICE,
+          canonicalId: "email:bob@example.com",
+          actor: "human",
+        },
+        planSha256: plan.sha256,
+        fingerprints: {},
+      },
+      plan.version,
+    );
+    expect(recorded.ok).toBe(true);
+    await w.orchestrator.resume({
+      jobId,
+      token: job.gate?.token as string,
+      outcome: { decision: "dec-1" },
+    });
+    await w.orchestrator.settled(jobId);
+    expect((await w.store.getJob(jobId))?.status).toBe("SUCCEEDED");
+    expect(notifier.events.map((e) => e.type)).toEqual([
+      "stage.opened",
+      "decision.recorded",
+      "gate.approved",
+      "job.finished",
+    ]);
+  });
+
+  it("ends a plan whose gate times out APPROVAL_EXPIRED", async () => {
+    const w = engine({
+      stacks: { net: stackEntry({ approval: structuredClone(APPROVAL) }) },
+    });
+    const entry = w.registry.get("net");
+    if (!entry) throw new Error("net");
+    const submitted = await w.scheduler.submit({
+      stack: entry,
+      kind: "plan",
+      requester: ALICE,
+      timeoutMs: 600_000,
+      ref: "refs/heads/main",
+    });
+    if (!submitted.ok) throw new Error(submitted.message);
+    await w.orchestrator.start({ jobId: submitted.job.id });
+    for (let i = 0; i < 200; i++) {
+      if ((await w.store.getJob(submitted.job.id))?.gate?.token) break;
+      await tick();
+    }
+    w.passGate();
+    await w.orchestrator.settled(submitted.job.id);
+    const job = await w.store.getJob(submitted.job.id);
+    expect(job?.status).toBe("APPROVAL_EXPIRED");
+    expect(job?.outcome?.reason).toBe("approval-expired");
   });
 
   it("validates as a long-lived, process-sharing orchestrator", () => {

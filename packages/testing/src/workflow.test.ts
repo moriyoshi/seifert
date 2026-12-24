@@ -97,21 +97,177 @@ describe("the job workflow's steps", () => {
     expect((await w.workflow.gate(done)).next).toBe("done");
   });
 
-  it("the placeholder gate arms only approval: none; a stack that gained a policy stays PLANNED", async () => {
-    const w = workflowWorld({ script: reportingRunner() });
+  it("the gate opens its stage, waits, and arms on an eligible approval; GateWait resumes a wait it missed a decision for", async () => {
+    const policy = {
+      stages: [
+        {
+          name: "owners",
+          obligations: [
+            { id: "platform", scope: "all", require: { human: 1 } },
+            {
+              id: "security",
+              scope: { types: ["aws_iam_role"] },
+              require: { human: 1 },
+            },
+          ],
+        },
+      ],
+    };
+    const w = workflowWorld({
+      stacks: { net: stackEntry({ approval: policy }) },
+      script: reportingRunner({
+        plan: {
+          obligationFingerprints: {
+            platform: "hmac-sha256:aa",
+            security: "hmac-sha256:bb",
+          },
+          obligationChanges: { platform: ["aws_s3_bucket.a"], security: [] },
+        },
+      }),
+    });
     const { job, state } = await running(w);
+    // The runner is given the policy's obligation scopes to fingerprint.
+    expect((await w.store.getJob(job.id))?.run?.obligations).toEqual([
+      { id: "platform", scope: "all" },
+      { id: "security", scope: { types: ["aws_iam_role"] } },
+    ]);
     const launched = await w.workflow.launch(state);
     await settle();
     const done = await w.workflow.finalize({
       ...launched,
       failure: { error: "Seifert.RunnerStopped" },
     });
-    expect((await w.store.getJob(job.id))?.status).toBe("PLANNED");
-    const registry = w.registry as Map<string, unknown>;
-    const entry = w.registry.get("net");
-    registry.set("net", { ...entry, approval: { stages: [] } });
-    expect((await w.workflow.gate(done)).next).toBe("done");
-    expect((await w.store.getJob(job.id))?.status).toBe("PLANNED");
+    const plan = await w.store.getPlan(job.planId as string);
+    expect(plan?.obligationChanges).toEqual({
+      platform: ["aws_s3_bucket.a"],
+      security: [],
+    });
+    expect(plan?.obligationScopes?.map((o) => o.id)).toEqual([
+      "platform",
+      "security",
+    ]);
+    const waiting = await w.workflow.gate(done);
+    expect(waiting.next).toBe("gateWait");
+    expect(waiting.gate?.timeoutSeconds).toBeGreaterThan(0);
+    let stored = (await w.store.getJob(job.id)) as JobRecord;
+    expect(stored.status).toBe("AWAITING_APPROVAL");
+    expect(Object.keys(stored.gate?.stages ?? {})).toEqual(["owners"]);
+    // A decision lands before GateWait stores its token: GateWait resumes itself.
+    const recorded = await w.scheduler.recordDecision(
+      {
+        id: "dec-1",
+        planId: plan?.id as string,
+        stack: "net",
+        at: w.clock.now(),
+        decision: "approve",
+        obligationIds: ["platform"],
+        principal: {
+          ...ALICE,
+          canonicalId: "email:bob@example.com",
+          actor: "human",
+        },
+        planSha256: plan?.sha256 as string,
+        fingerprints: { platform: "hmac-sha256:aa" },
+      },
+      plan?.version as number,
+    );
+    expect(recorded.ok).toBe(true);
+    await w.workflow.gateWait(waiting, { taskToken: "token-1" });
+    expect(w.resumer.resumed.map((r) => r.token)).toEqual(["token-1"]);
+    stored = (await w.store.getJob(job.id)) as JobRecord;
+    expect(stored.gate?.token).toBe("token-1");
+    const armed = await w.workflow.gate({ ...waiting, next: "gate" });
+    expect(armed.next).toBe("done");
+    stored = (await w.store.getJob(job.id)) as JobRecord;
+    expect(stored.status).toBe("ARMED");
+    expect(stored.gate?.token).toBeUndefined();
+    await expect(w.workflow.gateWait(waiting, {})).rejects.toThrow(
+      WorkflowError,
+    );
+  });
+
+  it("the gate links approvals that carry over from carryOverFrom, as new decision records", async () => {
+    const policy = {
+      stages: [
+        {
+          name: "owners",
+          obligations: [
+            { id: "platform", scope: "all", require: { human: 1 } },
+            { id: "security", scope: "all", require: { human: 1 } },
+          ],
+        },
+      ],
+    };
+    const prints = { platform: "hmac-sha256:aa", security: "hmac-sha256:bb" };
+    const w = workflowWorld({
+      stacks: { net: stackEntry({ approval: policy }) },
+      script: reportingRunner({ plan: { obligationFingerprints: prints } }),
+    });
+    const first = await running(w);
+    await w.workflow.launch(first.state);
+    await settle();
+    await w.workflow.finalize({
+      ...first.state,
+      failure: { error: "Seifert.RunnerStopped" },
+    });
+    await w.workflow.gate({ jobId: first.job.id });
+    const old = await w.store.getPlan(first.job.planId as string);
+    const bob = {
+      ...ALICE,
+      canonicalId: "email:bob@example.com",
+      actor: "human" as const,
+    };
+    await w.scheduler.recordDecision(
+      {
+        id: "dec-old",
+        planId: old?.id as string,
+        stack: "net",
+        at: w.clock.now(),
+        decision: "approve",
+        obligationIds: ["platform", "security"],
+        principal: bob,
+        planSha256: old?.sha256 as string,
+        fingerprints: prints,
+      },
+      old?.version as number,
+    );
+    // A second plan of the same changes, except security's fingerprint, names the first.
+    w.executor.script = reportingRunner({
+      plan: {
+        sha256: "9".repeat(64),
+        obligationFingerprints: { ...prints, security: "hmac-sha256:cc" },
+      },
+    });
+    const stack = w.registry.get("net");
+    if (!stack) throw new Error("net");
+    const second = await w.scheduler.submit({
+      stack,
+      kind: "plan",
+      requester: ALICE,
+      timeoutMs: 600_000,
+      ref: "refs/heads/main",
+      carryOverFrom: old?.id as string,
+    });
+    if (!second.ok) throw new Error(second.message);
+    let st = await w.workflow.prepare({ jobId: second.job.id });
+    st = await w.workflow.waitForLease(st);
+    st = await w.workflow.beforeRun(st);
+    st = await w.workflow.launch(st);
+    await settle();
+    st = await w.workflow.finalize({
+      ...st,
+      failure: { error: "Seifert.RunnerStopped" },
+    });
+    const waiting = await w.workflow.gate(st);
+    expect(waiting.next).toBe("gateWait");
+    const decisions = await w.store.listDecisions(second.job.planId as string);
+    expect(decisions).toHaveLength(1);
+    expect(decisions[0]).toMatchObject({
+      obligationIds: ["platform"],
+      planSha256: "9".repeat(64),
+      carriedFrom: { planId: old?.id, decisionId: "dec-old" },
+      principal: { canonicalId: "email:bob@example.com" },
+    });
   });
 
   it("Finalize waits for a stopping executor before it releases the lease", async () => {

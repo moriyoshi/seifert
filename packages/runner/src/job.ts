@@ -27,7 +27,9 @@ import {
   extendExclusion,
   type FingerprintKey,
   type GeneratorRecord,
+  isChanging,
   type LockedProvider,
+  matchesScope,
   mergePreconditions,
   mergeProvisionerMode,
   type Plan,
@@ -106,6 +108,8 @@ export interface PlanRecord {
   jsonSha256: string;
   fingerprint: string;
   obligationFingerprints: Record<string, string>;
+  /** The changing instances each obligation's scope matched (the evaluator drops empty ones). */
+  obligationChanges: Record<string, string[]>;
   summary: ChangeSummary;
   terraformVersion: string;
   /** `treeDigest` of the fetched source (the scope), for the plan record and the apply's check. */
@@ -746,17 +750,28 @@ async function fingerprints(
 ): Promise<{
   fingerprint: string;
   obligationFingerprints: Record<string, string>;
+  obligationChanges: Record<string, string[]>;
 }> {
   const obligationFingerprints: Record<string, string> = {};
-  for (const obligation of obligations)
+  const obligationChanges: Record<string, string[]> = {};
+  for (const obligation of obligations) {
     obligationFingerprints[obligation.id] = await planFingerprint(
       plan,
       key,
       obligation.scope,
     );
+    obligationChanges[obligation.id] = plan.resource_changes
+      .filter(
+        (change) =>
+          isChanging(change) && matchesScope(change, obligation.scope),
+      )
+      .map((change) => change.address)
+      .sort();
+  }
   return {
     fingerprint: await planFingerprint(plan, key, "all"),
     obligationFingerprints,
+    obligationChanges,
   };
 }
 
@@ -909,7 +924,7 @@ export function runApplyJob(
         },
       ]);
     preconditionChecks(prepared, plan);
-    const prints = await fingerprints(
+    const { obligationChanges: _changes, ...prints } = await fingerprints(
       plan,
       context.fingerprintKey,
       job.plan.obligations,

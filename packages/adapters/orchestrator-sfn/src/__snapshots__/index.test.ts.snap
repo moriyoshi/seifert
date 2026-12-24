@@ -140,6 +140,52 @@ exports[`orchestrator-sfn > generates the job workflow's state machine 1`] = `
       ],
       "Type": "Task",
     },
+    "GateWait": {
+      "Arguments": {
+        "FunctionName": "arn:aws:lambda:ap-northeast-1:111111111111:function:seifert-steps",
+        "Payload": {
+          "state": "{% $states.input %}",
+          "step": "gateWait",
+          "taskToken": "{% $states.context.Task.Token %}",
+        },
+      },
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.Timeout",
+          ],
+          "Next": "Gate",
+          "Output": "{% $merge([$states.input, {'next': 'gate'}]) %}",
+        },
+        {
+          "ErrorEquals": [
+            "States.ALL",
+          ],
+          "Next": "Finalize",
+          "Output": "{% $merge([$states.input, {'next': 'finalize', 'failure': {'error': $states.errorOutput.Error, 'cause': $states.errorOutput.Cause}}]) %}",
+        },
+      ],
+      "Next": "Gate",
+      "Output": "{% $merge([$states.input, {'next': 'gate'}]) %}",
+      "Resource": "arn:aws:states:::lambda:invoke.waitForTaskToken",
+      "Retry": [
+        {
+          "BackoffRate": 2,
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException",
+            "Lambda.ClientExecutionTimeoutException",
+          ],
+          "IntervalSeconds": 2,
+          "JitterStrategy": "FULL",
+          "MaxAttempts": 6,
+        },
+      ],
+      "TimeoutSeconds": "{% $states.input.gate.timeoutSeconds %}",
+      "Type": "Task",
+    },
     "Init": {
       "Next": "Prepare",
       "Output": "{% {'jobId': $states.input.jobId} %}",
@@ -149,6 +195,40 @@ exports[`orchestrator-sfn > generates the job workflow's state machine 1`] = `
       "Next": "WaitForLease",
       "Seconds": 15,
       "Type": "Wait",
+    },
+    "Notify": {
+      "Arguments": {
+        "FunctionName": "arn:aws:lambda:ap-northeast-1:111111111111:function:seifert-steps",
+        "Payload": {
+          "state": "{% $states.input %}",
+          "step": "notify",
+        },
+      },
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL",
+          ],
+          "Next": "Route",
+          "Output": "{% $merge([$sift($states.input, function($v, $k) { $k != 'outbox' and $k != 'after' }), {'next': $exists($states.input.after) ? $states.input.after : 'done'}]) %}",
+        },
+      ],
+      "Next": "Route",
+      "Output": "{% $states.result.Payload %}",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Retry": [
+        {
+          "BackoffRate": 2,
+          "ErrorEquals": [
+            "States.ALL",
+          ],
+          "IntervalSeconds": 5,
+          "JitterStrategy": "FULL",
+          "MaxAttempts": 12,
+          "MaxDelaySeconds": 600,
+        },
+      ],
+      "Type": "Task",
     },
     "Prepare": {
       "Arguments": {
@@ -225,6 +305,14 @@ exports[`orchestrator-sfn > generates the job workflow's state machine 1`] = `
         {
           "Condition": "{% $states.input.next = 'gate' %}",
           "Next": "Gate",
+        },
+        {
+          "Condition": "{% $states.input.next = 'gateWait' %}",
+          "Next": "GateWait",
+        },
+        {
+          "Condition": "{% $states.input.next = 'notify' %}",
+          "Next": "Notify",
         },
         {
           "Condition": "{% $states.input.next = 'done' %}",

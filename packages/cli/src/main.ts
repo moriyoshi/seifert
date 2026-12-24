@@ -19,11 +19,15 @@ export const USAGE = `usage:
   seifert validate --deployment <file> [--registry <file>]
   seifert build --deployment <file> --registry <file> --out <dir> [--lock-providers <terraform>]
   seifert infra generate --deployment <file> --registry <file> --out <dir> [--functions <dir>] [--vendor]
-  seifert plan <stack> [--ref <ref>] [--sha <sha>] [--version-id <id>] [--var name=json]... [--timeout 30m] [--idempotency-key <key>]
+  seifert plan <stack> [--ref <ref>] [--sha <sha>] [--version-id <id>] [--var name=json]... [--timeout 30m] [--carry-over-from <planId>] [--idempotency-key <key>]
   seifert apply <stack> --plan <planId> [--timeout 30m] [--idempotency-key <key>]
   seifert status <jobId>
   seifert cancel <jobId> [--reason <text>]
   seifert unlock <stack> [--reason <text>]
+  seifert approval <planId>
+  seifert approve <planId> [--obligation <id>]... [--comment <text>] [--idempotency-key <key>]
+  seifert reject <planId> [--obligation <id>]... [--comment <text>]
+  seifert withdraw <planId> --obligation <id>... [--comment <text>]
 client options: --url <api> (SEIFERT_URL), --token <jws> | --token-file <file> (SEIFERT_TOKEN, SEIFERT_TOKEN_FILE)`;
 
 export interface Io {
@@ -114,6 +118,9 @@ async function client(command: string, args: string[], io: Io) {
       timeout: { type: "string" },
       "idempotency-key": { type: "string" },
       reason: { type: "string" },
+      obligation: { type: "string", multiple: true },
+      comment: { type: "string" },
+      "carry-over-from": { type: "string" },
     },
   });
   const target = positionals[0];
@@ -146,11 +153,28 @@ async function client(command: string, args: string[], io: Io) {
           ...(values["version-id"] ? { versionId: values["version-id"] } : {}),
           ...(vars ? { variables: vars as never } : {}),
           ...(values.timeout ? { timeout: values.timeout } : {}),
+          ...(values["carry-over-from"]
+            ? { carryOverFrom: values["carry-over-from"] }
+            : {}),
         },
         key,
       );
       break;
     }
+    case "approval":
+      result = await api.approval(target);
+      break;
+    case "approve":
+    case "reject":
+    case "withdraw":
+      if (command === "withdraw" && !values.obligation?.length)
+        throw new CliError("withdraw needs --obligation <id>");
+      result = await api.decideShown(target, command, {
+        ...(values.obligation ? { obligations: values.obligation } : {}),
+        ...(values.comment === undefined ? {} : { comment: values.comment }),
+        ...(key ? { idempotencyKey: key } : {}),
+      });
+      break;
     case "apply":
       if (!values.plan) throw new CliError("apply needs --plan <planId>");
       result = await api.submit(
@@ -189,7 +213,17 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
     }
     if (
       command &&
-      ["plan", "apply", "status", "cancel", "unlock"].includes(command)
+      [
+        "plan",
+        "apply",
+        "status",
+        "cancel",
+        "unlock",
+        "approval",
+        "approve",
+        "reject",
+        "withdraw",
+      ].includes(command)
     ) {
       await client(command, rest, io);
       return 0;

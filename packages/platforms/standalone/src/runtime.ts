@@ -8,6 +8,7 @@ import {
   isEnvRef,
   JobWorkflow,
   type Logger,
+  type Orchestrator,
   parseAuthSettings,
   parseStackRegistry,
   randomIds,
@@ -213,6 +214,8 @@ export async function startStandalone(
             ),
           ]),
         );
+    // The engine drives the workflow, and GateWait resumes its own wait through the engine.
+    const engine: { current?: Orchestrator } = {};
     const workflow = new JobWorkflow({
       store,
       scheduler,
@@ -221,6 +224,11 @@ export async function startStandalone(
       vault,
       executors,
       clock,
+      orchestrator: {
+        async resume(gate) {
+          await engine.current?.resume(gate);
+        },
+      },
       ...(options.logger ? { logger: options.logger } : {}),
     });
     const orchestratorConfig = resolveEnv(
@@ -233,6 +241,7 @@ export async function startStandalone(
       clock,
       ...(options.logger ? { logger: options.logger } : {}),
     });
+    engine.current = orchestrator;
     const authenticate = createAuthenticator({
       entry: "api",
       settings: parseAuthSettings(

@@ -31,6 +31,8 @@ export interface InProcessOptions {
   stopWaitMs?: number;
   /** Attempts of a failing Finalize before the workflow gives up (Step Functions' Retry). Default 10. */
   finalizeAttempts?: number;
+  /** Attempts of a failing Notify before the workflow goes on without its events. Default 10. */
+  notifyAttempts?: number;
   logger?: Pick<Logger, "warn" | "error">;
 }
 
@@ -61,6 +63,23 @@ const defaultSleep = (ms: number, signal: AbortSignal) =>
     }
     signal.addEventListener("abort", done, { once: true });
   });
+
+const aborted = (signal: AbortSignal) =>
+  new Promise<void>((resolve) => {
+    if (signal.aborted) return resolve();
+    signal.addEventListener("abort", () => resolve(), { once: true });
+  });
+
+const STEP_OF: Partial<Record<string, WorkflowStep>> = {
+  lease: "waitForLease",
+  beforeRun: "beforeRun",
+  finalize: "finalize",
+  gate: "gate",
+  gateWait: "gateWait",
+  notify: "notify",
+};
+const nextStep = (next: string | undefined) =>
+  next === undefined ? undefined : STEP_OF[next];
 
 const failureOf = (error: unknown) => ({
   error: error instanceof Error ? error.name.slice(0, 256) || "Error" : "Error",
@@ -185,12 +204,13 @@ export class InProcessOrchestrator implements Orchestrator {
     let state: WorkflowState = { jobId: workflow.handle.jobId };
     let step: WorkflowStep = "prepare";
     let finalizeFailures = 0;
+    let notifyFailures = 0;
     const leased = () => step === "finalize";
     for (;;) {
       if (signal.aborted && !leased()) return;
       let token: string | undefined;
       let gate: Promise<JsonValue> | undefined;
-      if (step === "gate") {
+      if (step === "gateWait") {
         token = `gate-${crypto.randomUUID()}`;
         const id = token;
         gate = new Promise((resolve) =>
@@ -210,7 +230,46 @@ export class InProcessOrchestrator implements Orchestrator {
         );
         state = result;
         finalizeFailures = 0;
+        notifyFailures = 0;
+        if (step === "gateWait" && gate) {
+          // Like the state machine's GateWait: resumed, or the wait times out; the gate runs again.
+          const seconds = state.gate?.timeoutSeconds ?? 60;
+          const timer = new AbortController();
+          const timeout = this.sleep(seconds * 1000, timer.signal);
+          await Promise.race([gate, timeout, aborted(signal)]);
+          timer.abort();
+          // The token stays known (used), so a late resume is `conflict`, not `not-found`.
+          const entry = token ? this.gates.get(token) : undefined;
+          if (entry) entry.used = true;
+          if (signal.aborted) return;
+          state = { ...state, next: "gate" };
+          step = "gate";
+          continue;
+        }
       } catch (error) {
+        const entry = token ? this.gates.get(token) : undefined;
+        if (entry) entry.used = true;
+        if (step === "notify") {
+          // The state machine's Notify retries, then goes on without the events.
+          notifyFailures += 1;
+          if (notifyFailures < (this.options.notifyAttempts ?? 10)) {
+            await this.sleep(
+              Math.min(300_000, 1000 * 2 ** notifyFailures),
+              signal,
+            );
+            continue;
+          }
+          this.options.logger?.warn("notifications not delivered", {
+            jobId: state.jobId,
+            error: failureOf(error),
+          });
+          notifyFailures = 0;
+          const { outbox: _o, after, ...rest } = state;
+          state = { ...rest, next: after ?? "done" };
+          step = nextStep(state.next) ?? "finalize";
+          if (state.next === "done") return;
+          continue;
+        }
         if (step === "finalize") {
           finalizeFailures += 1;
           const attempts = this.options.finalizeAttempts ?? 10;
@@ -223,7 +282,6 @@ export class InProcessOrchestrator implements Orchestrator {
         }
         state = { ...state, failure: failureOf(error), next: "finalize" };
       }
-      if (token && state.next !== "gateWait") this.gates.delete(token);
       if (signal.aborted && step === "finalize" && state.next !== "stopWait")
         return;
       switch (state.next) {
@@ -255,9 +313,10 @@ export class InProcessOrchestrator implements Orchestrator {
           step = "gate";
           break;
         case "gateWait":
-          await gate;
-          state = { ...state, next: "gate" };
-          step = "gate";
+          step = "gateWait";
+          break;
+        case "notify":
+          step = "notify";
           break;
         default:
           return;

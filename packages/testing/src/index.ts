@@ -3,6 +3,7 @@ export * from "./deployment-example.js";
 export * from "./executor-contract.js";
 export * from "./fake-kms.js";
 export * from "./memory-store.js";
+export * from "./notifier-contract.js";
 export * from "./orchestrator-contract.js";
 export * from "./source-contract.js";
 export * from "./store-contract.js";

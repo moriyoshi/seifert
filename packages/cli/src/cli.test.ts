@@ -172,11 +172,11 @@ describe("seifert client commands", () => {
         JSON.stringify({
           error: {
             code: "unsupported",
-            message: "approval policies are not enforced until S7",
+            message: "approver-lent credentials are not supported until S8",
             issues: [
               {
-                path: "stacks.net.approval",
-                message: "not supported until S7",
+                path: "stacks.net.credentials.slots",
+                message: "not supported until S8",
               },
             ],
           },
@@ -214,9 +214,111 @@ describe("seifert client commands", () => {
     expect(headers?.authorization).toBe(`Bearer ${TOKEN}`);
     expect(headers?.["idempotency-key"]).toBe("k1");
     expect(t.err).toEqual([
-      "seifert: 422 unsupported: approval policies are not enforced until S7",
-      "  stacks.net.approval: not supported until S7",
+      "seifert: 422 unsupported: approver-lent credentials are not supported until S8",
+      "  stacks.net.credentials.slots: not supported until S8",
     ]);
+  });
+
+  it("approves the open obligations bound to the hash and fingerprints the API shows", async () => {
+    const calls: { url: string; init: RequestInit }[] = [];
+    const job = {
+      id: "j1",
+      stack: "net",
+      kind: "plan",
+      phase: "plan",
+      status: "AWAITING_APPROVAL",
+      version: 5,
+      submittedAt: 1,
+      updatedAt: 2,
+      requester: { canonicalId: "gha:repo/1", issuer: "x", actor: "workload" },
+      planId: "p1",
+      timeoutMs: 1,
+      queueTimeoutMs: 1,
+    };
+    const obligation = (id: string, met: boolean) => ({
+      id,
+      stage: "owners",
+      applies: true,
+      met,
+      approvals: [],
+      rejections: [],
+    });
+    const evaluation = {
+      state: "pending",
+      tier: "standard",
+      destructive: false,
+      humanRequired: false,
+      stages: [
+        {
+          name: "owners",
+          applies: true,
+          openedAt: 3,
+          met: false,
+          acceptEarly: false,
+          obligations: [
+            obligation("platform", false),
+            obligation("security", true),
+          ],
+        },
+      ],
+    };
+    const fetchImpl = (async (url: URL | string, init: RequestInit) => {
+      calls.push({ url: String(url), init });
+      if (init.method === "GET")
+        return new Response(
+          JSON.stringify({
+            plan: {
+              id: "p1",
+              stack: "net",
+              jobId: "j1",
+              state: "valid",
+              current: true,
+              sha256: "a".repeat(64),
+              fingerprint: "hmac-sha256:00",
+              obligationFingerprints: { platform: "hmac-sha256:01" },
+            },
+            job,
+            evaluation,
+            decisions: [],
+          }),
+          { status: 200 },
+        );
+      return new Response(
+        JSON.stringify({
+          decision: {
+            id: "d1",
+            planId: "p1",
+            at: 4,
+            decision: "approve",
+            obligations: ["platform"],
+            principal: {
+              canonicalId: "email:b@x",
+              issuer: "x",
+              actor: "human",
+            },
+          },
+          evaluation: { ...evaluation, state: "met" },
+        }),
+        { status: 201 },
+      );
+    }) as typeof fetch;
+    const t = io(
+      { SEIFERT_URL: "https://api.example/", SEIFERT_TOKEN: TOKEN },
+      fetchImpl,
+    );
+    expect(await main(["approve", "p1", "--comment", "lgtm"], t.io)).toBe(0);
+    expect(calls.map((c) => c.url)).toEqual([
+      "https://api.example/v1/plans/p1/approval",
+      "https://api.example/v1/plans/p1/decisions",
+    ]);
+    expect(JSON.parse(String(calls[1]?.init.body))).toEqual({
+      decision: "approve",
+      obligations: ["platform"],
+      planSha256: "a".repeat(64),
+      fingerprints: { platform: "hmac-sha256:01" },
+      comment: "lgtm",
+    });
+    expect(await main(["withdraw", "p1"], t.io)).toBe(1);
   });
 
   it("refuses an answer that does not match the schema", async () => {

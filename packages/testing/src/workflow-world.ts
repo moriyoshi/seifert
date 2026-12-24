@@ -10,7 +10,10 @@ import {
   type ExecutorRun,
   type ExecutorStatus,
   executorRunId,
+  type GateResumption,
   JobWorkflow,
+  type JsonValue,
+  type Notifier,
   parseStackRegistry,
   type RunnerJournal,
   Scheduler,
@@ -218,6 +221,8 @@ export const reportingRunner =
     overrides: {
       status?: string;
       lock?: { mayBeHeld: boolean; id?: string };
+      /** Extra fields of a plan phase's `plan` (fingerprints, obligation changes, summary). */
+      plan?: Record<string, JsonValue>;
     } = {},
   ): RunnerScript =>
   async (job, journal) => {
@@ -239,6 +244,7 @@ export const reportingRunner =
                 fingerprint: `hmac-sha256:${"3".repeat(64)}`,
                 obligationFingerprints: {},
                 sourceDigest: TREE,
+                ...overrides.plan,
               },
             }
           : {}),
@@ -269,6 +275,7 @@ export function workflowWorld(
     maxStopChecks?: number;
     /** The virtual clock's start (epoch ms). */
     start?: number;
+    notifier?: Notifier;
   } = {},
 ) {
   const clock = new VirtualClock(options.start);
@@ -287,6 +294,11 @@ export function workflowWorld(
     (jobId) => store.runnerJournal(jobId),
     options.script ?? reportingRunner(),
   );
+  /** The engine the workflow resumes its own gate waits through, set by the test. */
+  const resumer: {
+    target?: { resume(gate: GateResumption): Promise<void> };
+    resumed: GateResumption[];
+  } = { resumed: [] };
   const workflow = new JobWorkflow({
     store,
     scheduler,
@@ -295,6 +307,13 @@ export function workflowWorld(
     vault,
     executors: { ecs: executor },
     clock,
+    orchestrator: {
+      async resume(gate) {
+        resumer.resumed.push(gate);
+        await resumer.target?.resume(gate);
+      },
+    },
+    ...(options.notifier ? { notifier: options.notifier } : {}),
     ...(options.maxStopChecks === undefined
       ? {}
       : { maxStopChecks: options.maxStopChecks }),
@@ -309,5 +328,6 @@ export function workflowWorld(
     vault,
     executor,
     workflow,
+    resumer,
   };
 }

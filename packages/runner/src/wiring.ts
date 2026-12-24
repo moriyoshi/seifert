@@ -1,5 +1,7 @@
 import {
   type BlobStore,
+  type ChangeScope,
+  changeScopeSchema,
   type JobRecord,
   type JsonValue,
   jobBlobKey,
@@ -70,6 +72,18 @@ export interface WiredRun {
 }
 
 const MAX_PLAN_FILE_BYTES = 256 * 1024 * 1024;
+
+/** Obligation scopes from the job record, parsed again (the runner trusts no shape). */
+function obligationScopes(
+  scopes: readonly { id: string; scope: unknown }[] | undefined,
+): { id: string; scope: ChangeScope }[] {
+  return (scopes ?? []).map((entry, i) => {
+    const scope = changeScopeSchema.safeParse(entry.scope);
+    if (!scope.success || typeof entry.id !== "string" || !entry.id)
+      throw new RunnerRefusal(`the job's obligation ${i} is malformed`);
+    return { id: entry.id, scope: scope.data };
+  });
+}
 
 function runnerStack(stack: StackSnapshot): RunnerStack {
   return {
@@ -291,8 +305,8 @@ export async function wireRun(options: {
       ...base,
       kind: "plan",
       lock: job.plans !== "parallel",
-      // TODO(S7): the obligations of the stack's approval policy.
-      obligations: [],
+      // The obligations of the stack's approval policy, copied by BeforeRun (none for `approval: none`).
+      obligations: obligationScopes(job.run.obligations),
       ...(job.variables ? { variables: job.variables } : {}),
     };
   else {
@@ -305,8 +319,8 @@ export async function wireRun(options: {
         sha256: plan.sha256,
         fingerprint: plan.fingerprint,
         obligationFingerprints: plan.obligationFingerprints,
-        // TODO(S7): the obligations of the stack's approval policy.
-        obligations: [],
+        // The scopes the plan was fingerprinted with (its record's), so the check is like for like.
+        obligations: obligationScopes(plan.obligations),
         ...(plan.generator ? { generator: plan.generator } : {}),
       },
     };

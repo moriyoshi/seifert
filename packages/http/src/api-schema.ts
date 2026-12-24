@@ -45,6 +45,8 @@ export const submitJobRequestSchema = z.strictObject({
   timeout: z.string().min(2).max(16).optional(),
   /** Narrows the stack's `preconditions.allowedRefs`; may never widen it. */
   allowedRefs: z.array(z.string().min(1).max(256)).max(64).optional(),
+  /** For a plan or auto job: an earlier plan of the stack whose approvals may carry over. */
+  carryOverFrom: z.string().min(1).max(128).optional(),
 });
 export type SubmitJobRequest = z.input<typeof submitJobRequestSchema>;
 
@@ -89,8 +91,136 @@ export const jobViewSchema = z.strictObject({
       reason: z.string().optional(),
     })
     .optional(),
+  /** The approval gate: when it and each stage opened (never its task token). */
+  gate: z
+    .strictObject({
+      openedAt: z.number(),
+      stages: z.record(z.string(), z.number()),
+    })
+    .optional(),
+  carryOverFrom: z.string().optional(),
 });
 export type JobView = z.output<typeof jobViewSchema>;
+
+/**
+ * `POST /v1/plans/{planId}/decisions` (`plan:approve`). The decision is bound to what the approver
+ * saw: the plan's hash and the fingerprint of every obligation it names; a stale or different plan
+ * is refused (`409 plan-changed`).
+ */
+export const decisionRequestSchema = z.strictObject({
+  decision: z.enum(["approve", "reject", "withdraw"]),
+  obligations: z
+    .array(z.string().regex(/^[a-z][a-z0-9-]{0,63}$/))
+    .min(1)
+    .max(32),
+  planSha256: z.string().regex(/^[0-9a-f]{64}$/),
+  /** The fingerprint of each named obligation as displayed; one the plan lacks is `null`. */
+  fingerprints: z.record(z.string(), z.string().max(256).nullable()),
+  comment: z.string().max(2048).optional(),
+});
+export type DecisionRequest = z.input<typeof decisionRequestSchema>;
+
+export const decisionViewSchema = z.strictObject({
+  id: z.string(),
+  planId: z.string(),
+  at: z.number(),
+  decision: z.enum(["approve", "reject", "withdraw"]),
+  obligations: z.array(z.string()),
+  principal: principalViewSchema,
+  comment: z.string().optional(),
+  carriedFrom: z
+    .strictObject({
+      planId: z.string(),
+      decisionId: z.string(),
+      givenAt: z.number(),
+    })
+    .optional(),
+});
+export type DecisionView = z.output<typeof decisionViewSchema>;
+
+const obligationStatusSchema = z.strictObject({
+  id: z.string(),
+  stage: z.string(),
+  applies: z.boolean(),
+  dropped: z.enum(["no-changes", "stage-not-applicable"]).optional(),
+  changes: z.array(z.string()).optional(),
+  fingerprint: z.string().optional(),
+  met: z.boolean(),
+  approvals: z.array(
+    z.strictObject({
+      decisionId: z.string(),
+      canonicalId: z.string(),
+      actor: z.string(),
+      givenAt: z.number(),
+      carriedFrom: z
+        .strictObject({ planId: z.string(), decisionId: z.string() })
+        .optional(),
+    }),
+  ),
+  rejections: z.array(
+    z.strictObject({ decisionId: z.string(), canonicalId: z.string() }),
+  ),
+  minWaitUntil: z.number().optional(),
+});
+
+/** The evaluator's result as the API shows it (`ApprovalEvaluation`). */
+export const evaluationViewSchema = z.strictObject({
+  state: z.enum(["pending", "met", "rejected", "expired", "blocked"]),
+  tier: z.string(),
+  destructive: z.boolean(),
+  humanRequired: z.boolean(),
+  openNext: z.string().optional(),
+  rejectedBy: z
+    .strictObject({
+      decisionId: z.string(),
+      canonicalId: z.string(),
+      obligation: z.string(),
+    })
+    .optional(),
+  expiredBy: z.string().optional(),
+  unknownRequired: z.array(z.string()).optional(),
+  expiresAt: z.number().optional(),
+  wakeAt: z.number().optional(),
+  stages: z.array(
+    z.strictObject({
+      name: z.string(),
+      applies: z.boolean(),
+      openedAt: z.number().optional(),
+      met: z.boolean(),
+      acceptEarly: z.boolean(),
+      timeoutAt: z.number().optional(),
+      minWaitUntil: z.number().optional(),
+      obligations: z.array(obligationStatusSchema),
+    }),
+  ),
+});
+
+/** `GET /v1/plans/{planId}/approval` (`stack:read`): the obligation matrix and the decisions. */
+export const approvalResponseSchema = z.strictObject({
+  plan: z.strictObject({
+    id: z.string(),
+    stack: z.string(),
+    jobId: z.string(),
+    state: z.string(),
+    current: z.boolean(),
+    sha256: z.string(),
+    sha: z.string().optional(),
+    fingerprint: z.string(),
+    obligationFingerprints: z.record(z.string(), z.string()),
+    requiredObligations: z.array(z.string()).optional(),
+  }),
+  job: jobViewSchema,
+  /** Absent for a stack with `approval: none`. */
+  evaluation: evaluationViewSchema.optional(),
+  decisions: z.array(decisionViewSchema),
+});
+export type ApprovalResponse = z.output<typeof approvalResponseSchema>;
+
+/** `201` of a recorded decision, `200` of a replayed one. */
+export const decisionResponseSchema = z.strictObject({
+  decision: decisionViewSchema,
+  evaluation: evaluationViewSchema,
+});
 
 export const runnerRecordsViewSchema = z.strictObject({
   progress: z.array(

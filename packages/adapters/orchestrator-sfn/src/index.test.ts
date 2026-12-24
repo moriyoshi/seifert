@@ -212,9 +212,28 @@ describe("orchestrator-sfn", () => {
         ? "WatchWait_ecs"
         : name === "Finalize"
           ? "FinalizeFailed"
-          : "Finalize";
+          : name === "Notify"
+            ? "Route"
+            : "Finalize";
       expect(catchers.at(-1)?.Next, name).toBe(expected);
     }
+    // GateWait hands the step its task token and waits until resumed or its timeout (the gate
+    // then runs again); Notify gives up after its retries and goes on (`after`).
+    const wait = states.get("GateWait") as State;
+    expect(wait.Resource).toBe(
+      "arn:aws:states:::lambda:invoke.waitForTaskToken",
+    );
+    expect(
+      (wait.Arguments as { Payload: Record<string, unknown> }).Payload,
+    ).toMatchObject({
+      step: "gateWait",
+      taskToken: "{% $states.context.Task.Token %}",
+    });
+    expect(wait.TimeoutSeconds).toBe("{% $states.input.gate.timeoutSeconds %}");
+    expect(
+      (wait.Catch as { ErrorEquals: string[]; Next: string }[])[0],
+    ).toMatchObject({ ErrorEquals: ["States.Timeout"], Next: "Gate" });
+    expect(wait.Next).toBe("Gate");
     const run = states.get("RunTask_ecs") as State;
     expect(run.Resource).toBe("arn:aws:states:::ecs:runTask.sync");
     expect(run.Arguments).toEqual(RUN_TASK);

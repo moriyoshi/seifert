@@ -10,6 +10,8 @@
  * again, up to `maxAttempts` times, and reports `contended` rather than waiting. Waiting (the
  * `WaitForLease` loop, retries after contention) belongs to the job workflow (`workflow.ts`).
  */
+import type { ApprovalPolicy } from "./approval-policy.js";
+import { evaluateApproval } from "./approvals.js";
 import {
   FENCED_EVENTS,
   type JobEvent,
@@ -43,6 +45,8 @@ import {
 import {
   type Attention,
   type AuditEvent,
+  type DecisionRecord,
+  type GateRecord,
   type JobRecord,
   type JsonValue,
   type LeaseRecord,
@@ -71,6 +75,12 @@ export interface SchedulerStack {
    */
   source?: StackSource;
   preconditions?: { allowedRefs?: readonly string[] };
+  /**
+   * The stack's approval setting. With a policy, an apply is accepted only while the approvals of
+   * its plan still hold (none withdrawn or past `approvalTtl`), on top of the plan job being
+   * `ARMED`.
+   */
+  approval?: "none" | ApprovalPolicy;
 }
 
 export interface SchedulerOptions {
@@ -117,6 +127,8 @@ export interface SubmitRequest {
   jobId?: string;
   /** Recorded on the job, so a replay with the same key can be told from a different request. */
   idempotency?: { key: string; request: string };
+  /** For a plan or auto job: an earlier plan of the stack whose approvals may carry over. */
+  carryOverFrom?: string;
   /**
    * A last check of the pinned source before anything is written (the API's
    * `requireSourceShaClaim`): a message refuses the submission as `not-allowed`.
@@ -143,6 +155,7 @@ export type SubmitOutcome =
       | "needs-attention"
       | "plan-not-current"
       | "plan-not-armed"
+      | "plan-not-approved"
       | "source"
       | "contended"
     >;
@@ -183,6 +196,12 @@ export interface PlanResult {
   sourceDigest?: string;
   /** The generator step, when the stack has one. */
   generator?: GeneratorRecord;
+  /** The changing instances each obligation's scope matched. */
+  obligationChanges?: Record<string, string[]>;
+  /** Obligations the plan requires by id (providers, provisioner exceptions). */
+  requiredObligations?: string[];
+  /** The scopes the runner fingerprinted (the job's `run.obligations`). */
+  obligationScopes?: { id: string; scope: JsonValue }[];
 }
 
 export interface FinishExtras {
@@ -480,6 +499,24 @@ export class Scheduler {
         reason: "invalid",
         message: "jobId is not a record id",
       };
+    if (request.carryOverFrom !== undefined) {
+      const from = RECORD_ID.test(request.carryOverFrom)
+        ? await this.store.getPlan(request.carryOverFrom)
+        : null;
+      if (kind === "apply" || !from || from.stack !== stack.name)
+        return {
+          ok: false,
+          reason: "invalid",
+          message:
+            "carryOverFrom names a plan of the stack, for a plan or auto job",
+          issues: [
+            {
+              path: "carryOverFrom",
+              message: `not a plan of stack ${stack.name}`,
+            },
+          ],
+        };
+    }
     for (let attempt = 0; attempt < this.attempts; attempt++) {
       const now = this.clock.now();
       const id = request.jobId ?? this.ids.next();
@@ -519,13 +556,30 @@ export class Scheduler {
             message: `plan ${request.planId} is not a current plan of stack ${stack.name}`,
           };
         const planJob = await this.store.getJob(plan.jobId);
-        // TODO(S7): the approval evaluator decides; until then the plan job must be ARMED.
+        // The gate armed the plan job, and its approvals still hold now (a withdrawal or
+        // `approvalTtl` may have ended them since).
         if (planJob?.kind !== "plan" || planJob.status !== "ARMED")
           return {
             ok: false,
             reason: "plan-not-armed",
             message: `plan ${plan.id} is not armed for an apply`,
           };
+        if (stack.approval !== undefined && stack.approval !== "none") {
+          const evaluation = evaluateApproval({
+            policy: stack.approval,
+            plan,
+            decisions: await this.store.listDecisions(plan.id),
+            requester: planJob.requester.canonicalId,
+            ...(planJob.gate ? { gate: planJob.gate } : {}),
+            now,
+          });
+          if (evaluation.state !== "met")
+            return {
+              ok: false,
+              reason: "plan-not-approved",
+              message: `plan ${plan.id}'s approvals no longer hold (${evaluation.state}${evaluation.humanRequired ? ", a human approval is required" : ""})`,
+            };
+        }
         if (sha !== undefined && plan.sha !== undefined && sha !== plan.sha)
           return {
             ok: false,
@@ -567,6 +621,9 @@ export class Scheduler {
         planId: kind === "apply" ? (request.planId as string) : this.ids.next(),
         ...(request.variables ? { variables: request.variables } : {}),
         ...(request.idempotency ? { idempotency: request.idempotency } : {}),
+        ...(request.carryOverFrom
+          ? { carryOverFrom: request.carryOverFrom }
+          : {}),
       };
       const replaced: string[] = [];
       let position = now;
@@ -1185,7 +1242,11 @@ export class Scheduler {
     jobId: string,
     event: AdvanceEvent,
     principal: PrincipalSnapshot = SYSTEM_PRINCIPAL,
-    extras: { outcome?: { reason: string; message?: string } } = {},
+    extras: {
+      outcome?: { reason: string; message?: string };
+      /** Only from this status (the gate's compare-and-set). */
+      from?: JobStatus;
+    } = {},
   ): Promise<StepOutcome> {
     for (let attempt = 0; attempt < this.attempts; attempt++) {
       const job = await this.store.getJob(jobId);
@@ -1196,10 +1257,24 @@ export class Scheduler {
           reason: "leased",
           message: `job ${jobId} holds the lease; stop its executor and finish it`,
         };
+      if (extras.from !== undefined && job.status !== extras.from)
+        return {
+          ok: false,
+          reason: "conflict",
+          message: `job ${jobId} is ${job.status}, not ${extras.from}`,
+        };
       const now = this.clock.now();
       const patch: Partial<JobRecord> = extras.outcome
         ? { outcome: extras.outcome }
         : {};
+      if (event.type === "gate.opened")
+        patch.gate = { openedAt: now, stages: {} };
+      if (
+        event.type === "approval.rejected" ||
+        event.type === "approval.expired" ||
+        event.type === "approval.met"
+      )
+        if (job.gate?.token) patch.gate = { ...job.gate, token: undefined };
       if (WAITING.has(job.status)) patch.queueKey = undefined;
       if (event.type === "apply.queued") {
         patch.queuedAt = now;
@@ -1392,6 +1467,103 @@ export class Scheduler {
       if (result.ok) return { ok: true, job };
     }
     return { ok: false, reason: "contended", message: stack.name };
+  }
+
+  /**
+   * Change a gated job's gate record (stage openings, the waiting task token, carry-over links
+   * done) without changing its status. `update` sees the current record and returns the new one,
+   * or `null` when nothing is to change. The job must be in `status`.
+   */
+  async updateGate(
+    jobId: string,
+    status: JobStatus,
+    update: (gate: GateRecord) => GateRecord | null,
+  ): Promise<StepOutcome> {
+    for (let attempt = 0; attempt < this.attempts; attempt++) {
+      const job = await this.store.getJob(jobId);
+      if (!job) return { ok: false, reason: "missing", message: jobId };
+      if (job.status !== status || !job.gate)
+        return {
+          ok: false,
+          reason: "conflict",
+          message: `job ${jobId} is ${job.status}, not ${status} with a gate`,
+        };
+      const gate = update(structuredClone(job.gate));
+      if (gate === null) return { ok: true, job };
+      if (gate.token === undefined) delete gate.token;
+      const next: JobRecord = {
+        ...job,
+        gate,
+        version: job.version + 1,
+        updatedAt: this.clock.now(),
+      };
+      const result = await this.store.transact([
+        {
+          op: "updateJob",
+          job: next,
+          expected: { status: job.status, version: job.version },
+        },
+      ]);
+      if (result.ok) return { ok: true, job: next };
+    }
+    return { ok: false, reason: "contended", message: jobId };
+  }
+
+  /**
+   * Record a decision on a plan (append-only), conditioned on the plan record being unchanged
+   * since the caller evaluated it. A decision of that ID that exists already is returned as
+   * `exists` (an idempotent retry, or a carry-over link recorded before).
+   */
+  async recordDecision(
+    decision: DecisionRecord,
+    planVersion: number,
+  ): Promise<
+    | { ok: true; decision: DecisionRecord }
+    | { ok: false; reason: "exists"; message: string; decision: DecisionRecord }
+    | Refusal<"conflict" | "invalid">
+  > {
+    const existing = await this.store.getDecision(decision.id);
+    if (existing)
+      return {
+        ok: false,
+        reason: "exists",
+        message: `decision ${decision.id} exists`,
+        decision: existing,
+      };
+    const result = await this.store.transact([
+      { op: "putDecision", decision },
+      { op: "checkPlan", planId: decision.planId, version: planVersion },
+      this.audit(decision.stack, `decision.${decision.decision}`, {
+        planId: decision.planId,
+        principal: decision.principal,
+        data: {
+          decisionId: decision.id,
+          obligations: decision.obligationIds,
+          ...(decision.carriedFrom
+            ? {
+                carriedFrom: {
+                  planId: decision.carriedFrom.planId,
+                  decisionId: decision.carriedFrom.decisionId,
+                },
+              }
+            : {}),
+        },
+      }),
+    ]);
+    if (result.ok) return { ok: true, decision };
+    const raced = await this.store.getDecision(decision.id);
+    if (raced)
+      return {
+        ok: false,
+        reason: "exists",
+        message: `decision ${decision.id} exists`,
+        decision: raced,
+      };
+    return {
+      ok: false,
+      reason: "conflict",
+      message: `plan ${decision.planId} changed; evaluate it again`,
+    };
   }
 
   /** Whether a plan can still be applied. */

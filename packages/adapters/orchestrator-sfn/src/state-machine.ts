@@ -194,8 +194,15 @@ function runState(
  * Prepare -> Route -> WaitForLease -> Route -(leaseWait)-> LeaseWait -> WaitForLease ...
  *                  -> BeforeRun -> Route -> RunOn -> Run_<key> (Parallel: ecs:runTask.sync | Watch loop)
  *                  -> Finalize -> Route -(stopWait)-> StopWait -> Finalize ...
- *                  -> Gate (TODO(S7)) -> Route -> Done
+ *                  -> Gate -> Route -(gateWait)-> GateWait (lambda:invoke.waitForTaskToken) -> Gate ...
+ *                  -> Notify -> Route -> Done
  * ```
+ *
+ * GateWait calls the `gateWait` step with the task token, which stores it on the job; the API
+ * resumes it (`SendTaskSuccess`) when a decision is recorded, and its `TimeoutSeconds` (the
+ * evaluator's `wakeAt`, from the state) ends the wait otherwise. Either way the Gate step runs
+ * again. Notify delivers the state's events, retried with backoff for about an hour; when it
+ * keeps failing the workflow goes on without them (`after`).
  *
  * Each step's result names the next state (`next`), which `Route` follows. `queueTimeout` is
  * enforced by WaitForLease itself (`Scheduler.acquire` ends a job that waited too long); the Wait
@@ -253,9 +260,11 @@ export function stateMachineDefinition(
           route("finalize", "Finalize"),
           route("stopWait", "StopWait"),
           route("gate", "Gate"),
+          route("gateWait", "GateWait"),
+          route("notify", "Notify"),
           route("done", "Done"),
         ],
-        // A state without a known `next` (S7's gateWait) is settled by Finalize, which routes on.
+        // A state without a known `next` is settled by Finalize, which routes on.
         Default: "Finalize",
       },
       WaitForLease: stepTask(arn, "waitForLease", "Route"),
@@ -292,9 +301,65 @@ export function stateMachineDefinition(
         Seconds: options.stopWaitSeconds ?? 15,
         Next: "Finalize",
       },
-      // TODO(S7): the approval stages as `lambda:invoke.waitForTaskToken` states, resumed by
-      // `Orchestrator.resume`. Until then the gate arms a plan of a stack without a policy.
       Gate: stepTask(arn, "gate", "Route"),
+      GateWait: {
+        Type: "Task",
+        Resource: "arn:aws:states:::lambda:invoke.waitForTaskToken",
+        Arguments: {
+          FunctionName: arn,
+          Payload: {
+            step: "gateWait",
+            state: "{% $states.input %}",
+            taskToken: "{% $states.context.Task.Token %}",
+          },
+        },
+        TimeoutSeconds: "{% $states.input.gate.timeoutSeconds %}",
+        Output: "{% $merge([$states.input, {'next': 'gate'}]) %}",
+        Retry: [
+          {
+            ErrorEquals: LAMBDA_TRANSIENT,
+            IntervalSeconds: 2,
+            MaxAttempts: 6,
+            BackoffRate: 2,
+            JitterStrategy: "FULL",
+          },
+        ],
+        Catch: [
+          {
+            ErrorEquals: ["States.Timeout"],
+            Next: "Gate",
+            Output: "{% $merge([$states.input, {'next': 'gate'}]) %}",
+          },
+          {
+            ErrorEquals: ["States.ALL"],
+            Next: "Finalize",
+            Output: TO_FINALIZE,
+          },
+        ],
+        Next: "Gate",
+      },
+      Notify: {
+        ...stepTask(arn, "notify", "Route", {
+          retry: [
+            {
+              ErrorEquals: ["States.ALL"],
+              IntervalSeconds: 5,
+              MaxAttempts: 12,
+              BackoffRate: 2,
+              MaxDelaySeconds: 600,
+              JitterStrategy: "FULL",
+            },
+          ],
+        }),
+        Catch: [
+          {
+            ErrorEquals: ["States.ALL"],
+            Next: "Route",
+            Output:
+              "{% $merge([$sift($states.input, function($v, $k) { $k != 'outbox' and $k != 'after' }), {'next': $exists($states.input.after) ? $states.input.after : 'done'}]) %}",
+          },
+        ],
+      },
       // Finalize kept failing: the lease expires on its own and its next holder marks the stack.
       FinalizeFailed: {
         Type: "Fail",

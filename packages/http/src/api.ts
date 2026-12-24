@@ -18,20 +18,33 @@
  *   (`Scheduler.requestCancel`, `202`): its workflow stops the executor through the runner's
  *   graceful stop and records the runner's outcome, which releases the lease.
  * - `POST /v1/stacks/{stack}/unlock` (`stack:unlock`): the force-unlock job.
+ * - `GET /v1/plans/{planId}/approval` (`stack:read`): the plan's obligation matrix (the
+ *   evaluator's result) and its decisions.
+ * - `POST /v1/plans/{planId}/decisions` (`plan:approve`): approve, reject or withdraw obligations
+ *   of a plan waiting for approval, bound to the plan hash and fingerprints the approver saw;
+ *   eligibility, separation of duties and stage rules are the evaluator's (`decisionIssues`). The
+ *   decision is written conditionally on the plan record, and its gate's wait is resumed.
+ *   Approvals are given here (and through the CLI) only: notifications are outbound.
  *
  * Errors name the reason (`errorResponseSchema`); `403` when no grant allows the request.
  */
 import {
   type AdvanceEvent,
+  type ApprovalEvaluation,
   authorize,
   type Clock,
+  type DecisionRecord,
+  decisionIssues,
+  evaluateApproval,
   type JobRecord,
   type JsonValue,
   LEASED_STATUSES,
   type Logger,
   type Orchestrator,
+  type PlanRecord,
   type PrincipalSnapshot,
   parseDuration,
+  planIsCurrent,
   type Scheduler,
   type Scope,
   type StackEntryView,
@@ -43,6 +56,8 @@ import { type Context, Hono } from "hono";
 import type { z } from "zod";
 import {
   type ApiErrorCode,
+  type DecisionView,
+  decisionRequestSchema,
   IDEMPOTENCY_HEADER,
   idempotencyKeySchema,
   type JobView,
@@ -137,7 +152,37 @@ export function jobView(job: JobRecord): JobView {
     ...(job.cancelRequested
       ? { cancelRequested: { ...job.cancelRequested } }
       : {}),
+    ...(job.gate
+      ? {
+          gate: { openedAt: job.gate.openedAt, stages: { ...job.gate.stages } },
+        }
+      : {}),
+    ...(job.carryOverFrom ? { carryOverFrom: job.carryOverFrom } : {}),
   };
+}
+
+export function decisionView(decision: DecisionRecord): DecisionView {
+  return {
+    id: decision.id,
+    planId: decision.planId,
+    at: decision.at,
+    decision: decision.decision,
+    obligations: [...decision.obligationIds],
+    principal: {
+      canonicalId: decision.principal.canonicalId,
+      issuer: decision.principal.issuer,
+      actor: decision.principal.actor,
+    },
+    ...(decision.comment === undefined ? {} : { comment: decision.comment }),
+    ...(decision.carriedFrom
+      ? { carriedFrom: { ...decision.carriedFrom } }
+      : {}),
+  };
+}
+
+/** The evaluator's result without `undefined` fields (JSON-ready). */
+function evaluationView(evaluation: ApprovalEvaluation) {
+  return JSON.parse(JSON.stringify(evaluation)) as ApprovalEvaluation;
 }
 
 function snapshotOf(auth: Authentication): PrincipalSnapshot {
@@ -223,6 +268,7 @@ const SUBMIT_REFUSALS: Record<string, ApiErrorCode> = {
   "needs-attention": "needs-attention",
   "plan-not-current": "conflict",
   "plan-not-armed": "conflict",
+  "plan-not-approved": "conflict",
   contended: "unavailable",
 };
 
@@ -287,14 +333,7 @@ export function createApiApp(options: ApiOptions): Hono {
     allow(auth, name, request.kind === "plan" ? "plan:create" : "apply:create");
     const stack = stackOf(name);
     const at = `stacks.${name}`;
-    // TODO(S7): approval policies; TODO(S8): credential slots. Refused, never ignored.
-    // Fail-closed: only `approval: none` runs before S7 (the registry requires the setting).
-    if (stack.approval !== "none")
-      throw new ApiFailure(
-        "unsupported",
-        "approval policies are not enforced until S7, so this stack cannot run jobs yet",
-        [{ path: `${at}.approval`, message: "not supported until S7" }],
-      );
+    // TODO(S8): credential slots. Refused, never ignored.
     if (request.kind !== "plan" && stack.credentials.slots.length > 0)
       throw new ApiFailure(
         "unsupported",
@@ -363,6 +402,9 @@ export function createApiApp(options: ApiOptions): Hono {
         : {}),
       ...(jobId ? { jobId } : {}),
       ...(idempotency ? { idempotency } : {}),
+      ...(request.carryOverFrom
+        ? { carryOverFrom: request.carryOverFrom }
+        : {}),
       acceptSource: ({ sha }) => {
         if (request.kind === "plan" || !stack.requireSourceShaClaim)
           return undefined;
@@ -536,6 +578,219 @@ export function createApiApp(options: ApiOptions): Hono {
       );
     await startWorkflow(unlocked.job, false);
     return c.json({ job: jobView(unlocked.job) }, 201);
+  });
+
+  async function planOf(auth: Authentication, id: string, scope: Scope) {
+    const plan = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id)
+      ? await store.getPlan(id)
+      : null;
+    if (!plan) throw new ApiFailure("not-found", `no plan ${id}`);
+    allow(auth, plan.stack, scope);
+    const job = await store.getJob(plan.jobId);
+    if (!job) throw new ApiFailure("not-found", `no job for plan ${id}`);
+    return { plan, job };
+  }
+
+  async function evaluate(
+    plan: PlanRecord,
+    job: JobRecord,
+    stack: StackEntryView,
+  ) {
+    if (stack.approval === "none") return undefined;
+    const decisions = await store.listDecisions(plan.id);
+    return {
+      decisions,
+      evaluation: evaluateApproval({
+        policy: stack.approval,
+        plan,
+        decisions,
+        requester: job.requester.canonicalId,
+        ...(job.gate ? { gate: job.gate } : {}),
+        now: options.clock.now(),
+      }),
+    };
+  }
+
+  app.get("/v1/plans/:planId/approval", async (c) => {
+    const auth = await authenticated(c);
+    const { plan, job } = await planOf(
+      auth,
+      c.req.param("planId"),
+      "stack:read",
+    );
+    const stack = stackOf(plan.stack);
+    const evaluated = await evaluate(plan, job, stack);
+    const decisions =
+      evaluated?.decisions ?? (await store.listDecisions(plan.id));
+    const current = planIsCurrent(plan, await store.getStackState(plan.stack));
+    return c.json({
+      plan: {
+        id: plan.id,
+        stack: plan.stack,
+        jobId: plan.jobId,
+        state: plan.state,
+        current,
+        sha256: plan.sha256,
+        ...(plan.sha === undefined ? {} : { sha: plan.sha }),
+        fingerprint: plan.fingerprint,
+        obligationFingerprints: { ...plan.obligationFingerprints },
+        ...(plan.requiredObligations
+          ? { requiredObligations: [...plan.requiredObligations] }
+          : {}),
+      },
+      job: jobView(job),
+      ...(evaluated
+        ? { evaluation: evaluationView(evaluated.evaluation) }
+        : {}),
+      decisions: decisions.map(decisionView),
+    });
+  });
+
+  app.post("/v1/plans/:planId/decisions", async (c) => {
+    const auth = await authenticated(c);
+    const { plan, job } = await planOf(
+      auth,
+      c.req.param("planId"),
+      "plan:approve",
+    );
+    const request = await readJson(c, decisionRequestSchema);
+    const stack = stackOf(plan.stack);
+    if (stack.approval === "none")
+      throw new ApiFailure(
+        "conflict",
+        `stack ${plan.stack} has approval: none; its plans need no decisions`,
+      );
+    if (job.status !== "AWAITING_APPROVAL")
+      throw new ApiFailure(
+        "conflict",
+        job.status === "PLANNED"
+          ? `plan ${plan.id}'s approval gate has not opened yet`
+          : `plan ${plan.id} no longer takes decisions: its job is ${job.status}${request.decision === "withdraw" && job.status === "ARMED" ? " (withdrawal ends when the plan is armed)" : ""}`,
+      );
+    if (!planIsCurrent(plan, await store.getStackState(plan.stack)))
+      throw new ApiFailure("conflict", `plan ${plan.id} is stale`);
+    const mismatch: Issue[] = [];
+    if (request.planSha256 !== plan.sha256)
+      mismatch.push({
+        path: "planSha256",
+        message: "is not the plan's hash: the plan changed since it was shown",
+      });
+    for (const [i, id] of request.obligations.entries()) {
+      const shown = Object.hasOwn(request.fingerprints, id)
+        ? request.fingerprints[id]
+        : undefined;
+      if (
+        shown === undefined ||
+        shown !== (plan.obligationFingerprints[id] ?? null)
+      )
+        mismatch.push({
+          path: `fingerprints.${id}`,
+          message: `obligations.${i}: the fingerprint shown is not the plan's`,
+        });
+    }
+    if (mismatch.length)
+      throw new ApiFailure(
+        "conflict",
+        "the decision is not bound to this plan's hash and fingerprints",
+        mismatch,
+      );
+    const principal = snapshotOf(auth);
+    const evaluated = await evaluate(plan, job, stack);
+    const issues = decisionIssues({
+      policy: stack.approval,
+      plan,
+      decisions: evaluated?.decisions ?? [],
+      requester: job.requester.canonicalId,
+      ...(job.gate ? { gate: job.gate } : {}),
+      now: options.clock.now(),
+      principal,
+      decision: request.decision,
+      obligations: request.obligations,
+    });
+    if (issues.length)
+      throw new ApiFailure(
+        issues.some((i) => i.ineligible) ? "forbidden" : "conflict",
+        "the decision is not allowed",
+        issues.map(({ path, message }) => ({ path, message })),
+      );
+    const digest = await sha256Hex(
+      canonicalJson({ planId: plan.id, ...request }),
+    );
+    const keyHeader = c.req.header(IDEMPOTENCY_HEADER);
+    let decisionId = `d${crypto.randomUUID().replaceAll("-", "")}`;
+    if (keyHeader !== undefined) {
+      const key = idempotencyKeySchema.safeParse(keyHeader);
+      if (!key.success)
+        throw new ApiFailure(
+          "invalid",
+          "the Idempotency-Key header is malformed",
+        );
+      decisionId = `d${(
+        await sha256Hex(
+          `seifert-decision-v1\0${principal.canonicalId}\0${plan.id}\0${key.data}`,
+        )
+      ).slice(0, 40)}`;
+    }
+    const decision: DecisionRecord = {
+      id: decisionId,
+      planId: plan.id,
+      stack: plan.stack,
+      at: options.clock.now(),
+      decision: request.decision,
+      obligationIds: [...request.obligations],
+      principal,
+      planSha256: plan.sha256,
+      fingerprints: Object.fromEntries(
+        request.obligations
+          .filter((id) => plan.obligationFingerprints[id] !== undefined)
+          .map((id) => [id, plan.obligationFingerprints[id] as string]),
+      ),
+      ...(request.comment === undefined ? {} : { comment: request.comment }),
+      idempotency: { request: digest },
+    };
+    const recorded = await scheduler.recordDecision(decision, plan.version);
+    let status: 200 | 201 = 201;
+    let result = decision;
+    if (!recorded.ok) {
+      if (recorded.reason !== "exists")
+        throw new ApiFailure("conflict", recorded.message);
+      if (
+        recorded.decision.idempotency?.request !== digest ||
+        recorded.decision.principal.canonicalId !== principal.canonicalId
+      )
+        throw new ApiFailure(
+          "idempotency-key-reused",
+          "the Idempotency-Key was used for a different decision",
+        );
+      status = 200;
+      result = recorded.decision;
+    }
+    // The gate re-evaluates when resumed; one that moved on already answers conflict or
+    // not-found, and one whose token is not stored yet finds the decision itself (GateWait).
+    const current = await store.getJob(job.id);
+    if (current?.gate?.token)
+      try {
+        await orchestrator.resume({
+          jobId: job.id,
+          token: current.gate.token,
+          outcome: { decision: result.id },
+        });
+      } catch (error) {
+        options.logger?.warn("gate resume failed", {
+          jobId: job.id,
+          class: error instanceof Error ? error.name : "unknown",
+        });
+      }
+    const after = await evaluate(plan, current ?? job, stack);
+    return c.json(
+      {
+        decision: decisionView(result),
+        evaluation: evaluationView(
+          (after as { evaluation: ApprovalEvaluation }).evaluation,
+        ),
+      },
+      status,
+    );
   });
 
   return app;

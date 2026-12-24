@@ -35,7 +35,7 @@ const row = (
  *   (approval-gate resume) and stop job workflows, read artifacts, encrypt into the vault (approver
  *   credentials) and publish events. Only `api` resolves source references, at submit time.
  * - `steps` (the step handlers) owns status transitions in the store, finds, watches and stops
- *   the executor's runs (`control`), reads artifacts, mints source access for the runner and
+ *   the executor's runs (`control`), resumes its own approval-gate waits (`signal`), reads artifacts, mints source access for the runner and
  *   stores it in the vault, publishes events and invokes the managed reviewer.
  * - The workflow engine itself is not a function role. On AWS the state machine's execution role
  *   starts runners (`ecs:runTask.sync`) and invokes `steps`; the `step-functions` module builds it
@@ -64,6 +64,8 @@ export const PORT_REQUIREMENTS: readonly PortRequirement[] = [
   row("orchestrator", "dashboard", "start"),
   row("orchestrator", "dashboard", "signal"),
   row("orchestrator", "dashboard", "stop"),
+  // GateWait resumes its own wait when a decision landed before its task token was stored (S7).
+  row("orchestrator", "steps", "signal"),
 
   // Finalize and Watch: `Executor.find`, `status` and `cancel`. Starting a runner is the workflow
   // engine's (`run`, not a row: see above).

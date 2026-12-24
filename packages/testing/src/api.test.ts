@@ -1,8 +1,10 @@
 import { type JobRecord, parseAuthSettings } from "@moriyoshi/seifert-core";
 import {
+  approvalResponseSchema,
   cancelResponseSchema,
   createApiApp,
   createAuthenticator,
+  decisionResponseSchema,
   errorResponseSchema,
   jobDetailResponseSchema,
   jobResponseSchema,
@@ -80,7 +82,23 @@ function api(
           audience: "seifert",
           algorithms: ["ES256"],
           jwks: { keys: [jwk] },
+          actors: [
+            { claim: "actor_type", value: "human", actor: "human" },
+            { claim: "iss", value: ISS, actor: "workload" },
+          ],
           grants: [
+            {
+              claim: "repository_id",
+              value: "123",
+              stacks: ["gated"],
+              scopes: ["plan:approve"],
+            },
+            {
+              claim: "repository_id",
+              value: "555",
+              stacks: ["gated"],
+              scopes: ["plan:approve", "apply:create"],
+            },
             {
               claim: "repository_id",
               value: "123",
@@ -216,27 +234,168 @@ describe("the API", () => {
     expect(nobody.status).toBe(403);
   });
 
-  it("refuses stacks with an approval policy or credential slots until S7 and S8", async () => {
+  it("refuses applies of stacks with credential slots until S8", async () => {
     const a = api({
       stacks: {
         net: stackEntry(),
-        gated: stackEntry({ approval: { stages: [] } }),
         strict: stackEntry({
           credentials: { slots: [{ id: "prod" }] },
         }),
       },
     });
-    const gated = await a.call("POST", "/v1/stacks/gated/jobs", {
-      kind: "plan",
-    });
-    expect(gated.status).toBe(422);
-    expect(errorOf(gated.body).issues?.[0]?.path).toBe("stacks.gated.approval");
     const slots = await a.call("POST", "/v1/stacks/strict/jobs", {
       kind: "auto",
     });
+    expect(slots.status).toBe(422);
     expect(errorOf(slots.body).issues?.[0]?.path).toBe(
       "stacks.strict.credentials.slots",
     );
+  });
+
+  it("records approvals bound to the plan, refuses the requester and stale bindings, and arms the plan", async () => {
+    const a = api({
+      stacks: {
+        net: stackEntry(),
+        gated: stackEntry({
+          approval: {
+            stages: [
+              {
+                name: "owners",
+                obligations: [
+                  { id: "platform", scope: "all", require: { human: 1 } },
+                ],
+              },
+            ],
+          },
+        }),
+      },
+    });
+    const human = { actor_type: "human" };
+    const submitted = await a.call(
+      "POST",
+      "/v1/stacks/gated/jobs",
+      { kind: "plan", ref: "refs/heads/main" },
+      {},
+      human,
+    );
+    expect(submitted.status).toBe(201);
+    const jobId = jobResponseSchema.parse(submitted.body).job.id;
+    // Drive the workflow to the gate's wait (the memory orchestrator runs nothing).
+    let state = await a.workflow.prepare({ jobId });
+    state = await a.workflow.waitForLease(state);
+    state = await a.workflow.beforeRun(state);
+    state = await a.workflow.launch(state);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    state = await a.workflow.finalize({
+      ...state,
+      failure: { error: "Seifert.RunnerStopped" },
+    });
+    state = await a.workflow.gate(state);
+    expect(state.next).toBe("gateWait");
+    const token = await a.orchestrator.openGate(jobId);
+    await a.workflow.gateWait(state, { taskToken: token });
+    const planId = (await a.store.getJob(jobId))?.planId as string;
+
+    const shown = await a.call(
+      "GET",
+      `/v1/plans/${planId}/approval`,
+      undefined,
+      {},
+      human,
+    );
+    expect(shown.status).toBe(200);
+    const view = approvalResponseSchema.parse(shown.body);
+    expect(view.evaluation?.state).toBe("pending");
+    expect(view.job.status).toBe("AWAITING_APPROVAL");
+    const body = {
+      decision: "approve",
+      obligations: ["platform"],
+      planSha256: view.plan.sha256,
+      fingerprints: {
+        platform: view.plan.obligationFingerprints.platform ?? null,
+      },
+    };
+    const own = await a.call(
+      "POST",
+      `/v1/plans/${planId}/decisions`,
+      body,
+      {},
+      human,
+    );
+    expect(own.status).toBe(403);
+    expect(errorOf(own.body).issues?.[0]?.message).toMatch(
+      /separation of duties/,
+    );
+    const reader = await a.call(
+      "POST",
+      `/v1/plans/${planId}/decisions`,
+      body,
+      {},
+      {
+        repository_id: "999",
+      },
+    );
+    expect(reader.status).toBe(403);
+    const approver = { repository_id: "555", ...human };
+    const wrong = await a.call(
+      "POST",
+      `/v1/plans/${planId}/decisions`,
+      { ...body, planSha256: "0".repeat(64) },
+      {},
+      approver,
+    );
+    expect(wrong.status).toBe(409);
+    expect(errorOf(wrong.body).issues?.[0]?.path).toBe("planSha256");
+    const key = { "idempotency-key": "approve-1" };
+    const approved = await a.call(
+      "POST",
+      `/v1/plans/${planId}/decisions`,
+      body,
+      key,
+      approver,
+    );
+    expect(approved.status).toBe(201);
+    const decided = decisionResponseSchema.parse(approved.body);
+    expect(decided.evaluation.state).toBe("met");
+    expect(decided.decision.principal.canonicalId).toBe("gha:repo/555");
+    expect(a.orchestrator.workflows.get(jobId)?.outcomes).toEqual([
+      { decision: decided.decision.id },
+    ]);
+    const replay = await a.call(
+      "POST",
+      `/v1/plans/${planId}/decisions`,
+      body,
+      key,
+      approver,
+    );
+    expect(replay.status).toBe(200);
+    const reused = await a.call(
+      "POST",
+      `/v1/plans/${planId}/decisions`,
+      { ...body, comment: "other" },
+      key,
+      approver,
+    );
+    expect(reused.status).toBe(422);
+    // The gate runs again and arms the plan; its applies are accepted, decisions are not.
+    await a.workflow.gate({ ...state, next: "gate" });
+    expect((await a.store.getJob(jobId))?.status).toBe("ARMED");
+    const withdraw = await a.call(
+      "POST",
+      `/v1/plans/${planId}/decisions`,
+      { ...body, decision: "withdraw" },
+      {},
+      approver,
+    );
+    expect(withdraw.status).toBe(409);
+    const apply = await a.call(
+      "POST",
+      "/v1/stacks/gated/jobs",
+      { kind: "apply", planId },
+      {},
+      approver,
+    );
+    expect(apply.status).toBe(201);
   });
 
   it("checks requireSourceShaClaim when it accepts an apply or auto job", async () => {
