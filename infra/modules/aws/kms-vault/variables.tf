@@ -26,7 +26,7 @@ variable "deletion_window_in_days" {
 }
 variable "decrypt_role_arns" {
   type        = list(string)
-  description = "The roles that may decrypt (the runner's); when set, the key policy denies decrypt to every other principal. TODO(S6c): wired from the runner role."
+  description = "The roles that may decrypt (the runner's); when set, the key policy denies decrypt to every other principal."
   default     = []
   nullable    = false
 }
@@ -43,5 +43,15 @@ variable "protection" {
   validation {
     condition     = contains(["production", "disposable"], var.protection)
     error_message = "protection must be production or disposable."
+  }
+}
+variable "runner_role_suffixes" {
+  type        = list(string)
+  description = "The runner roles by name suffix (roles named <name>-<suffix> in this account, ecs-runner's job role is runner-job): they may decrypt and MAC, and when set the key policies deny it to every other principal."
+  default     = []
+  nullable    = false
+  validation {
+    condition     = alltrue([for suffix in var.runner_role_suffixes : can(regex("^[A-Za-z0-9+=,.@_-]{1,20}$", suffix))])
+    error_message = "runner_role_suffixes are IAM role name parts of at most 20 characters."
   }
 }

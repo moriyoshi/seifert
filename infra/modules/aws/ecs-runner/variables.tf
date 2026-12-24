@@ -101,3 +101,13 @@ variable "environment" {
     error_message = "environment keys must be SEIFERT_* names other than SEIFERT_JOB_ID, SEIFERT_STACK, SEIFERT_PLAN_ID and SEIFERT_JOB_ROLE_ARN."
   }
 }
+variable "states_run_task_template" {
+  type        = string
+  description = "The state machine's ecs:runTask.sync arguments (JSON) from the executor-ecs descriptor, with placeholders for the cluster ARN, the task definition family and the security group."
+  default     = "{}"
+  nullable    = false
+  validation {
+    condition     = can(jsondecode(var.states_run_task_template))
+    error_message = "states_run_task_template must be JSON."
+  }
+}

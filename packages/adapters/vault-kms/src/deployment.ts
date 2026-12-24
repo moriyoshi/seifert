@@ -22,6 +22,13 @@ export const selectionConfigSchema = z.strictObject({
   overallTimeoutMs: z.number().int().min(1).max(300000).optional(),
   /** Days KMS waits before deleting a key scheduled for deletion (7 to 30). */
   deletionWindowDays: z.number().int().min(7).max(30).optional(),
+  /**
+   * The runner roles the key policies allow to decrypt and MAC (and deny every other role), by
+   * name suffix: `<deployment>-<suffix>`. `executor-ecs`'s job role is `runner-job`, the default.
+   */
+  runnerRoleSuffixes: z
+    .array(z.string().regex(/^[A-Za-z0-9+=,.@_-]{1,20}$/))
+    .default(["runner-job"]),
 });
 export type SelectionConfig = z.input<typeof selectionConfigSchema>;
 
@@ -46,9 +53,10 @@ export const manifest: AdapterManifest<SelectionConfig> = {
  * - `mac` (runner): `kms:GenerateMac` on the HMAC key with `HMAC_SHA_256` only.
  *
  * The roles get the key ARNs as `SEIFERT_VAULT_KEY_ID` (encrypt and decrypt) and
- * `SEIFERT_VAULT_MAC_KEY_ID` (mac); the runner reads them as settings (S6b). TODO(S6c): the
- * api and steps roles' runtime form that builds `create`'s config from these bindings; pass the runner roles to the module's
- * `decrypt_role_arns` and `mac_role_arns`.
+ * `SEIFERT_VAULT_MAC_KEY_ID` (mac); the runner reads them as settings (S6b), and the platforms
+ * build `create`'s config from them for api and steps. The key policies name the runner's job role
+ * (`runnerRoleSuffixes`, `<deployment>-runner-job`), not its ARN: the job role holds this module's
+ * policies, so an ARN input would make the two modules depend on each other.
  */
 export const infra: InfraDescriptor<SelectionConfig> = {
   module: {
@@ -67,6 +75,9 @@ export const infra: InfraDescriptor<SelectionConfig> = {
     ...(config.deletionWindowDays === undefined
       ? {}
       : { deletion_window_in_days: config.deletionWindowDays }),
+    runner_role_suffixes: [
+      ...(selectionConfigSchema.parse(config).runnerRoleSuffixes ?? []),
+    ],
   }),
   resources: { primary: out("key_arn") },
   capabilities: {

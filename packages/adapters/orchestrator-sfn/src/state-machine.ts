@@ -2,22 +2,12 @@ import {
   RUN_FAILED_ERROR,
   RUN_TIMED_OUT_ERROR,
   RUNNER_STOPPED_ERROR,
+  STATE_MACHINE_RUN,
   type WorkflowStep,
 } from "@moriyoshi/seifert-core";
 
-/**
- * The job values the state machine's executor tasks read, as JSONata expressions over the
- * workflow state (`run`, written by the BeforeRun step). Pass them to `executor-ecs`'s
- * `runTaskRequest` and `toStatesParameters` to build an ECS executor's `runTask`:
- * `toStatesParameters(runTaskRequest(settings, STATE_MACHINE_RUN))`.
- */
-export const STATE_MACHINE_RUN = {
-  jobId: "{% $states.input.run.jobId %}",
-  stack: "{% $states.input.run.stack %}",
-  planId: "{% $states.input.run.planId %}",
-  phase: "{% $states.input.run.phase %}",
-  runId: "{% $states.input.run.runId %}",
-} as const;
+/** The job values the state machine's executor tasks read (moved to `core/workflow.ts`). */
+export { STATE_MACHINE_RUN };
 
 /** An executor the state machine can run: its manifest id and its integration's arguments. */
 export interface StateMachineExecutor {

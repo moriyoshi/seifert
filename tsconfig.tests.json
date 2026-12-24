@@ -89,6 +89,12 @@
       ],
       "@moriyoshi/seifert-orchestrator-sfn/deployment": [
         "packages/adapters/orchestrator-sfn/src/deployment.ts"
+      ],
+      "@moriyoshi/seifert-platform-aws": [
+        "packages/platforms/aws/src/index.ts"
+      ],
+      "@moriyoshi/seifert-platform-aws/handler": [
+        "packages/platforms/aws/src/handler.ts"
       ]
     }
   },

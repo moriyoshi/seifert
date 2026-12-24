@@ -5,14 +5,39 @@ import {
   deploymentValue,
   type InfraDescriptor,
   type InfraValue,
+  isInfraRef,
   out,
+  STATE_MACHINE_RUN,
 } from "@moriyoshi/seifert-core";
 import { z } from "zod";
+import { runTaskRequest, toStatesParameters } from "./run-task.js";
 
 /** The environment binding that carries the module's run-task settings (JSON) to `steps`. */
 export const ECS_RUNNER_BINDING = "SEIFERT_ECS_RUNNER";
 /** Fargate allows at most 120 s between SIGTERM and SIGKILL; the module sets the maximum. */
 export const ECS_STOP_TIMEOUT_SEC = 120;
+
+/**
+ * The least backstop margin an ECS stack may have (ARCHITECTURE.md, "Timeouts"): the runner's exit
+ * grace after the hard deadline (60 s, the state's `TimeoutSeconds`), ECS's `stopTimeout` between
+ * SIGTERM and SIGKILL (120 s) and Finalize's checks of the stopping task (60 s: four checks at the
+ * state machine's default 15 s). A smaller margin lets the lease expire while the task may still
+ * run.
+ */
+export const ECS_MIN_BACKSTOP_MARGIN_SEC = 60 + ECS_STOP_TIMEOUT_SEC + 60;
+
+/**
+ * Placeholders in the state machine's `ecs:runTask.sync` arguments for values only the module
+ * knows (the cluster's ARN, the task definition family, the security group); the module replaces
+ * them (`states_run_task`).
+ */
+export const STATES_RUN_TASK_TOKENS = {
+  cluster: "@@SEIFERT_ECS_CLUSTER_ARN@@",
+  taskDefinition: "@@SEIFERT_ECS_TASK_FAMILY@@",
+  securityGroup: "@@SEIFERT_ECS_SECURITY_GROUP@@",
+} as const;
+/** The runner's container in the module's task definition. */
+export const ECS_CONTAINER_NAME = "runner";
 
 /** Fargate's valid memory sizes (MiB) per CPU size (units). */
 const FARGATE_MEMORY: Record<
@@ -109,6 +134,7 @@ const baseManifest: AdapterManifest<SelectionConfig> = {
     ephemeralDiskGiB: 21,
     network: "private-subnets",
     gracefulCancel: true,
+    minBackstopMarginSec: ECS_MIN_BACKSTOP_MARGIN_SEC,
   },
   runtimes: ["node"],
   requires: ["aws-credentials"],
@@ -124,6 +150,46 @@ function runnerPolicies(view: DeploymentView): InfraValue[] {
         grant.policyOutput ? [grant.policyOutput] : [],
       ),
     );
+}
+
+/**
+ * The runner's static settings in the task definition (ARCHITECTURE.md, "Runner", settings): the
+ * runner role's environment bindings (the store table, the bucket, the vault's keys), the region,
+ * and `SEIFERT_SOURCES`, each `sources` key's adapter and config for `fetch`. The job values come
+ * per run (RunTask overrides) and `SEIFERT_JOB_ROLE_ARN` from the module.
+ */
+function runnerTaskEnvironment(
+  view: DeploymentView,
+): Record<string, InfraValue> {
+  const environment: Record<string, InfraValue> = {
+    SEIFERT_REGION: deploymentValue("region"),
+  };
+  for (const fn of view.functions)
+    if (fn.roles.includes("runner"))
+      for (const item of fn.envBindings ?? [])
+        environment[item.binding.name] = item.binding.value;
+  const sources = Object.fromEntries(
+    (view.selections ?? [])
+      .filter((selection) => selection.kind === "source")
+      .map((selection) => [
+        selection.path.slice("source-".length),
+        { adapter: selection.id, config: selection.config as InfraValue },
+      ]),
+  );
+  const literal = (value: unknown): boolean =>
+    isInfraRef(value)
+      ? false
+      : Array.isArray(value)
+        ? value.every(literal)
+        : value !== null && typeof value === "object"
+          ? Object.values(value).every(literal)
+          : true;
+  if (!literal(sources))
+    throw new Error(
+      "sources: the runner reads its sources' config from the task definition, so it must be literal (no references)",
+    );
+  environment.SEIFERT_SOURCES = JSON.stringify(sources);
+  return environment;
 }
 
 /**
@@ -160,6 +226,7 @@ export const infra: InfraDescriptor<SelectionConfig> = {
       execution_role_arn: "string",
       log_group_name: "string",
       run_task_settings: "string",
+      states_run_task: "json",
       policies: { map: { map: "json-document" } },
     },
   },
@@ -178,6 +245,23 @@ export const infra: InfraDescriptor<SelectionConfig> = {
       ephemeral_storage_gib: parsed.ephemeralDiskGiB,
       log_retention_days: parsed.logRetentionDays,
       job_role_policies: runnerPolicies(deployment),
+      // The same RunTask the adapter's `start` sends, with the job values as the state machine's
+      // JSONata expressions; the module fills in its own ARNs (`states_run_task`).
+      states_run_task_template: JSON.stringify(
+        toStatesParameters(
+          runTaskRequest(
+            {
+              cluster: STATES_RUN_TASK_TOKENS.cluster,
+              taskDefinition: STATES_RUN_TASK_TOKENS.taskDefinition,
+              containerName: ECS_CONTAINER_NAME,
+              subnets: parsed.subnets,
+              securityGroups: [STATES_RUN_TASK_TOKENS.securityGroup],
+            },
+            STATE_MACHINE_RUN,
+          ),
+        ),
+      ),
+      environment: runnerTaskEnvironment(deployment),
     };
   },
   resources: { primary: out("cluster_arn") },

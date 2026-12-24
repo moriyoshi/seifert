@@ -182,6 +182,36 @@ importers:
         specifier: 4.6.7
         version: 4.6.7
 
+  deployments/aws-example:
+    dependencies:
+      '@moriyoshi/seifert-blob-s3':
+        specifier: workspace:*
+        version: link:../../packages/adapters/blob-s3
+      '@moriyoshi/seifert-core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@moriyoshi/seifert-executor-ecs':
+        specifier: workspace:*
+        version: link:../../packages/adapters/executor-ecs
+      '@moriyoshi/seifert-orchestrator-sfn':
+        specifier: workspace:*
+        version: link:../../packages/adapters/orchestrator-sfn
+      '@moriyoshi/seifert-platform-aws':
+        specifier: workspace:*
+        version: link:../../packages/platforms/aws
+      '@moriyoshi/seifert-source-github-app':
+        specifier: workspace:*
+        version: link:../../packages/adapters/source-github-app
+      '@moriyoshi/seifert-source-s3':
+        specifier: workspace:*
+        version: link:../../packages/adapters/source-s3
+      '@moriyoshi/seifert-store-dynamodb':
+        specifier: workspace:*
+        version: link:../../packages/adapters/store-dynamodb
+      '@moriyoshi/seifert-vault-kms':
+        specifier: workspace:*
+        version: link:../../packages/adapters/vault-kms
+
   packages/adapters/blob-fs:
     dependencies:
       zod:
@@ -405,6 +435,49 @@ importers:
       '@moriyoshi/seifert-testing':
         specifier: workspace:*
         version: link:../testing
+
+  packages/platforms/aws:
+    dependencies:
+      '@moriyoshi/seifert-aws-signing':
+        specifier: workspace:*
+        version: link:../../aws-signing
+      '@moriyoshi/seifert-core':
+        specifier: workspace:*
+        version: link:../../core
+      '@moriyoshi/seifert-executor-ecs':
+        specifier: workspace:*
+        version: link:../../adapters/executor-ecs
+      '@moriyoshi/seifert-http':
+        specifier: workspace:*
+        version: link:../../http
+      '@moriyoshi/seifert-orchestrator-sfn':
+        specifier: workspace:*
+        version: link:../../adapters/orchestrator-sfn
+      '@moriyoshi/seifert-source-github-app':
+        specifier: workspace:*
+        version: link:../../adapters/source-github-app
+      '@moriyoshi/seifert-source-s3':
+        specifier: workspace:*
+        version: link:../../adapters/source-s3
+      '@moriyoshi/seifert-store-dynamodb':
+        specifier: workspace:*
+        version: link:../../adapters/store-dynamodb
+      '@moriyoshi/seifert-vault-kms':
+        specifier: workspace:*
+        version: link:../../adapters/vault-kms
+      hono:
+        specifier: 4.13.24
+        version: 4.13.24
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@moriyoshi/seifert-infra-gen':
+        specifier: workspace:*
+        version: link:../../infra-gen
+      '@moriyoshi/seifert-testing':
+        specifier: workspace:*
+        version: link:../../testing
 
   packages/runner:
     dependencies:

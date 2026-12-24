@@ -10,6 +10,8 @@
     "packages/runner/src/**/*.ts",
     "packages/testing/src/**/*.ts",
     "packages/infra-gen/src/**/*.ts",
-    "packages/adapters/*/src/**/*.ts"
+    "packages/adapters/*/src/**/*.ts",
+    "packages/platforms/*/src/**/*.ts",
+    "deployments/*/*.ts"
   ]
 }

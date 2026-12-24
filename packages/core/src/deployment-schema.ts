@@ -3,6 +3,8 @@
 import { z } from "zod";
 import {
   type AdapterSelection,
+  type DeploymentConfig,
+  type DeploymentValidationIssue,
   type DeploymentView,
   ENVIRONMENT_FEATURES,
   FUNCTION_ROLES,
@@ -14,6 +16,7 @@ import {
   REF,
 } from "./deployment-model.js";
 import { executorCapabilitySchemas } from "./executor.js";
+import { parseDuration } from "./stack-registry.js";
 
 const role = z.enum(FUNCTION_ROLES);
 const portKind = z.enum(PORT_KINDS);
@@ -85,6 +88,11 @@ export const platformSchema = manifestSchema.extend({
     .optional(),
   reservedBindings: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*\*?$/)),
   deliversConfigBindings: z.boolean().optional(),
+  deploymentIssues: z
+    .custom<(deployment: DeploymentConfig) => DeploymentValidationIssue[]>(
+      (value) => typeof value === "function",
+    )
+    .optional(),
 });
 const descriptorSchema = z.strictObject({
   module: z.strictObject({
@@ -170,6 +178,13 @@ export const rootSchema = z.strictObject({
   // Checked by `authSettingsIssues` (auth-settings.ts), which names each problem's setting path.
   issuers: z.unknown().optional(),
   proxyAuth: z.unknown().optional(),
+  backstopMargin: z
+    .string()
+    .refine((text) => (parseDuration(text) ?? 0) >= 60_000, {
+      message:
+        "must be a whole number followed by s, m, h or d, at least 1m (for example 10m)",
+    })
+    .optional(),
   requirements: z
     .record(
       z.string(),

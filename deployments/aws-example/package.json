@@ -1,0 +1,19 @@
+{
+  "name": "@moriyoshi/seifert-deployment-aws-example",
+  "version": "0.0.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "description": "An example AWS deployment config and stack registry (not built or published).",
+  "dependencies": {
+    "@moriyoshi/seifert-blob-s3": "workspace:*",
+    "@moriyoshi/seifert-core": "workspace:*",
+    "@moriyoshi/seifert-executor-ecs": "workspace:*",
+    "@moriyoshi/seifert-orchestrator-sfn": "workspace:*",
+    "@moriyoshi/seifert-platform-aws": "workspace:*",
+    "@moriyoshi/seifert-source-github-app": "workspace:*",
+    "@moriyoshi/seifert-source-s3": "workspace:*",
+    "@moriyoshi/seifert-store-dynamodb": "workspace:*",
+    "@moriyoshi/seifert-vault-kms": "workspace:*"
+  }
+}

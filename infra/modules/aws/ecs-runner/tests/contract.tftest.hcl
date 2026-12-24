@@ -120,3 +120,29 @@ run "reject_empty_subnets" {
   }
   expect_failures = [var.subnet_ids]
 }
+run "job_role_assumes_target_roles_and_states_arguments" {
+  command = apply
+  variables {
+    states_run_task_template = "{\"Cluster\":\"@@SEIFERT_ECS_CLUSTER_ARN@@\",\"TaskDefinition\":\"@@SEIFERT_ECS_TASK_FAMILY@@\",\"NetworkConfiguration\":{\"AwsvpcConfiguration\":{\"SecurityGroups\":[\"@@SEIFERT_ECS_SECURITY_GROUP@@\"]}},\"StartedBy\":\"{% $states.input.run.jobId %}\"}"
+  }
+  assert {
+    condition     = aws_iam_role.job.name == "example-runner-job"
+    error_message = "The job role has the fixed name the kms-vault key policies name."
+  }
+  assert {
+    condition = jsonencode(jsondecode(aws_iam_role_policy.assume_targets.policy).Statement) == jsonencode([{
+      Sid      = "AssumeTargetRolesWithJobTags", Effect = "Allow", Action = ["sts:AssumeRole", "sts:TagSession", "sts:SetSourceIdentity"],
+      Resource = "arn:aws:iam::*:role/seifert/example/*",
+      Condition = {
+        "ForAllValues:StringEquals" = { "aws:TagKeys" = ["seifert:job", "seifert:stack", "seifert:plan"] }
+        Null                        = { "sts:SourceIdentity" = "false", "sts:TransitiveTagKeys" = "true" }
+        StringEquals                = { "aws:RequestTag/seifert:job" = "$${aws:PrincipalTag/seifert:job}", "aws:RequestTag/seifert:plan" = "$${aws:PrincipalTag/seifert:plan}", "aws:RequestTag/seifert:stack" = "$${aws:PrincipalTag/seifert:stack}" }
+      }
+    }])
+    error_message = "The job role assumes only this deployment's target roles, with its own tags and a SourceIdentity."
+  }
+  assert {
+    condition     = output.states_run_task == { Cluster = aws_ecs_cluster.this.arn, TaskDefinition = "example-runner", NetworkConfiguration = { AwsvpcConfiguration = { SecurityGroups = [aws_security_group.this.id] } }, StartedBy = "{% $states.input.run.jobId %}" }
+    error_message = "The placeholders are replaced with the module's ARNs; JSONata expressions are kept."
+  }
+}

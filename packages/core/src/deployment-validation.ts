@@ -36,6 +36,7 @@ import {
   type PlatformConfig,
   type PlatformManifest,
   REF,
+  REGISTRY_ARTIFACT,
   runtimeEnvVariableName,
   type ScopedBinding,
   type SecretReadRequirement,
@@ -376,6 +377,26 @@ function deploymentFor(
           }
         : {}),
     })),
+    name: deployment.name,
+    settings: {
+      ...(deployment.issuers === undefined
+        ? {}
+        : { issuers: deployment.issuers }),
+      ...(deployment.proxyAuth === undefined
+        ? {}
+        : { proxyAuth: deployment.proxyAuth }),
+      ...(deployment.backstopMargin === undefined
+        ? {}
+        : { backstopMargin: deployment.backstopMargin }),
+    },
+    selections: [...selected]
+      .filter(([path]) => path !== "platform")
+      .map(([path, selection]) => ({
+        path,
+        id: selection.manifest.id,
+        kind: selection.manifest.kind,
+        config: selection.config,
+      })),
   };
   if (deployment.platform.manifest.deliversConfigBindings) {
     for (const fn of view.functions) {
@@ -845,6 +866,20 @@ function inspect(input: unknown): {
   for (const roleName of Object.keys(functions.settings ?? {}))
     if (!functions.roles.includes(roleName as FunctionRole))
       fail("platform.config.settings", `Unknown deployed role ${roleName}`);
+  // The entry points refuse to start without their credentials' sources, so refuse it here.
+  if (functions.roles.includes("api") && !deployment.issuers?.length)
+    fail(
+      "issuers",
+      "The api role verifies Bearer tokens and needs at least one issuer",
+    );
+  if (
+    functions.roles.includes("dashboard") &&
+    deployment.proxyAuth === undefined
+  )
+    fail(
+      "proxyAuth",
+      "The dashboard role authenticates by proxy assertion and needs proxyAuth",
+    );
   const walkedValues = new WeakMap<object, Set<string>>();
   const missingExisting = new Set<string>();
   const failMissingExisting = (
@@ -1119,7 +1154,10 @@ function inspect(input: unknown): {
             path,
             "Artifact references are only valid in platform module inputs",
           );
-        else if (!groups.some((fn) => fn.id === value.functionId))
+        else if (
+          value.functionId !== REGISTRY_ARTIFACT &&
+          !groups.some((fn) => fn.id === value.functionId)
+        )
           fail(path, `Unknown artifact function ${value.functionId}`);
       } else if (
         isDeploymentRef(value) &&
@@ -1929,6 +1967,16 @@ function inspect(input: unknown): {
   }
   topological(moduleGraph, "Module");
   const order = topological(graph, "Runtime");
+  // Platform checks assume a structurally valid deployment, so they run last.
+  if (!issues.length && platform.deploymentIssues)
+    try {
+      issues.push(...platform.deploymentIssues(deployment));
+    } catch (error) {
+      fail(
+        "platform",
+        `Platform check failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   return { issues, resolved: deployment, order };
 }
 export function validateDeployment(

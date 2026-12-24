@@ -36,7 +36,10 @@ import type {
   RegistryIssue,
   VariableDeclaration,
 } from "./stack-registry.js";
-import { validateJobVariables } from "./stack-registry.js";
+import {
+  DEFAULT_BACKSTOP_MARGIN_MS,
+  validateJobVariables,
+} from "./stack-registry.js";
 import {
   type Attention,
   type AuditEvent,
@@ -77,7 +80,7 @@ export interface SchedulerOptions {
   /**
    * Added to a phase's hard deadline to give the lease's `expiresAt`: the time the backstop
    * (Step Functions `TimeoutSeconds`, the executor's own limit) needs to stop the executor.
-   * Default 10 minutes; a stack's `backstopMarginMs` overrides it. TODO(S6): set from the
+   * Default 10 minutes; a stack's `backstopMarginMs` overrides it. Platforms set it from the
    * deployment config.
    */
   backstopMarginMs?: number;
@@ -234,7 +237,6 @@ const GATED: ReadonlySet<JobStatus> = new Set([
 ]);
 /** Real fencing tokens start at 1; a `parallel` plan takes no lease and carries 0. */
 export const UNLEASED_FENCING_TOKEN = 0;
-const DEFAULT_BACKSTOP_MARGIN_MS = 10 * 60_000;
 /** Queue entries a plan looks at when going past applies blocked by attention. */
 const QUEUE_SCAN_LIMIT = 100;
 

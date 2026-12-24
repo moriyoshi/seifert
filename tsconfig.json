@@ -57,6 +57,9 @@
     },
     {
       "path": "./packages/adapters/orchestrator-sfn"
+    },
+    {
+      "path": "./packages/platforms/aws"
     }
   ]
 }

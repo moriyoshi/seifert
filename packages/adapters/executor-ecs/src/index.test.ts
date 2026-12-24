@@ -196,6 +196,7 @@ describe("executor-ecs", () => {
       ephemeralDiskGiB: 21,
       network: "private-subnets",
       gracefulCancel: true,
+      minBackstopMarginSec: 240,
     });
     const grants = deriveAccess(deployment).grants.filter(
       (g) => g.selection === "executor-ecs",

@@ -1,0 +1,73 @@
+/**
+ * An example AWS deployment of Seifert (`seifert validate`, `seifert build`, `seifert infra
+ * generate` take this file). Replace the network IDs, the runner image (`seifert build` prints the
+ * digest after pushing), the GitHub App and the issuer's grants with your own.
+ */
+import { s3Blob } from "@moriyoshi/seifert-blob-s3/deployment";
+import type { DeploymentConfig } from "@moriyoshi/seifert-core";
+import { ecsExecutor } from "@moriyoshi/seifert-executor-ecs/deployment";
+import { sfnOrchestrator } from "@moriyoshi/seifert-orchestrator-sfn/deployment";
+import { awsPlatform } from "@moriyoshi/seifert-platform-aws";
+import { githubAppSource } from "@moriyoshi/seifert-source-github-app/deployment";
+import { s3Source } from "@moriyoshi/seifert-source-s3/deployment";
+import { dynamoStore } from "@moriyoshi/seifert-store-dynamodb/deployment";
+import { kmsVault } from "@moriyoshi/seifert-vault-kms/deployment";
+
+const deployment: DeploymentConfig = {
+  name: "seifert-example",
+  providers: {
+    aws: {
+      source: "hashicorp/aws",
+      version: "6.75.0",
+      region: "ap-northeast-1",
+      tags: { app: "seifert" },
+    },
+  },
+  outputs: {},
+  platform: awsPlatform({
+    roles: ["api", "steps", "runner"],
+    split: ["api"],
+    http: ["api"],
+  }),
+  store: dynamoStore(),
+  orchestrator: sfnOrchestrator(),
+  executors: {
+    ecs: ecsExecutor({
+      vpcId: "vpc-0123456789abcdef0",
+      subnets: ["subnet-0123456789abcdef0", "subnet-0123456789abcdef1"],
+      image:
+        "111111111111.dkr.ecr.ap-northeast-1.amazonaws.com/seifert-runner@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    }),
+  },
+  sources: {
+    github: githubAppSource({ appId: 123456, installationId: 7654321 }),
+    archives: s3Source({
+      locations: [{ bucket: "example-infra-src", prefix: "stacks/" }],
+    }),
+  },
+  blob: s3Blob({ noncurrentVersionRetentionDays: { plans: 1, jobs: 30 } }),
+  vault: kmsVault(),
+  backstopMargin: "10m",
+  issuers: [
+    {
+      preset: "github-actions",
+      audience: "https://seifert.example.com",
+      grants: [
+        {
+          claim: "repository_id",
+          value: "123456789",
+          stacks: ["prod-network"],
+          scopes: ["plan:create"],
+        },
+        {
+          claim: "repository_id",
+          value: "123456789",
+          all: [{ claim: "ref", value: "refs/heads/main" }],
+          stacks: ["prod-network"],
+          scopes: ["apply:create"],
+        },
+      ],
+    },
+  ],
+};
+export default deployment;

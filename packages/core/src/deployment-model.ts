@@ -163,6 +163,13 @@ export interface PlatformManifest<C = unknown> extends AdapterManifest<C> {
   /** Exact names or prefixes ending in '*'. */
   reservedBindings: string[];
   /**
+   * Platform-specific checks of the whole deployment (supported adapters per slot, settings the
+   * platform's runtime needs), run with the generic validation; each issue names its setting path.
+   */
+  deploymentIssues?: (
+    deployment: DeploymentConfig,
+  ) => DeploymentValidationIssue[];
+  /**
    * The platform delivers config references (`env()`, `variable()` inside adapter config) to each
    * function as `SEIFERT_CONFIG_*` environment bindings, resolved at runtime by the deployed plan.
    */
@@ -271,6 +278,12 @@ export const isInfraRef = (value: unknown): value is InfraRef =>
   isVariableRef(value) ||
   isArtifactRef(value) ||
   isConfigBindingRef(value);
+/**
+ * The artifact of the compiled stack registry: the CLI writes it next to the generated root and
+ * passes its path with the functions' (`artifactPaths.registry`); only the platform's inputs may
+ * reference it, as `artifact(REGISTRY_ARTIFACT)`.
+ */
+export const REGISTRY_ARTIFACT = "registry";
 export const artifact = (functionId: string): ArtifactRef => ({
   [REF]: "artifact",
   functionId,
@@ -429,6 +442,26 @@ export interface DeploymentFunction<S extends object = Record<string, unknown>>
 // TODO(S6): triggers (schedules, workflow integrations) once the orchestrator platform needs them.
 export interface DeploymentView<S extends object = Record<string, unknown>> {
   functions: DeploymentFunction<S>[];
+  /** The deployment's name (resource names that must be known before the resources exist). */
+  name?: string;
+  /**
+   * Every selection but the platform, by selection path (`executor-ecs`, `sources` as
+   * `source-<key>`), with its parsed config: a descriptor that wires other selections' outputs
+   * (the state machine runs every executor) reads them here, never their code.
+   */
+  selections?: readonly DeploymentSelectionView[];
+  /** The deployment-wide settings a platform delivers to its functions. */
+  settings?: {
+    issuers?: DeploymentConfig["issuers"];
+    proxyAuth?: DeploymentConfig["proxyAuth"];
+    backstopMargin?: string;
+  };
+}
+export interface DeploymentSelectionView {
+  path: string;
+  id: string;
+  kind: PortKind;
+  config: unknown;
 }
 export interface InfraDescriptor<
   C,
@@ -521,6 +554,12 @@ export interface DeploymentConfig {
   issuers?: IssuerSettingsInput[];
   /** The identity-aware proxy in front of the dashboard entry point. */
   proxyAuth?: ProxySettingsInput;
+  /**
+   * The default backstop margin of the stacks that set none (`SchedulerOptions.backstopMarginMs`):
+   * a registry duration, at least `1m`; `10m` when absent. An executor may require more
+   * (`minBackstopMarginSec`), which the registry compile checks.
+   */
+  backstopMargin?: string;
   requirements?: Record<string, Record<string, CapabilityValue>>;
 }
 export interface DeploymentValidationIssue {

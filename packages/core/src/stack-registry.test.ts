@@ -171,6 +171,36 @@ describe("stack registry", () => {
     ]);
   });
 
+  it("refuses a margin below what the stack's executor needs to stop a run (ECS)", () => {
+    const ecs = {
+      ...options,
+      executors: { ecs: { maxTimeoutSec: 86_400, minBackstopMarginSec: 240 } },
+    };
+    const issues = (input: unknown, extra = {}) => {
+      const result = parseStackRegistry(input, { ...ecs, ...extra });
+      return result.ok ? [] : result.issues;
+    };
+    expect(issues({ net: entry({ backstopMargin: "3m" }) })).toEqual([
+      {
+        path: "stacks.net.backstopMargin",
+        message:
+          "180s is below the 240s executor ecs needs to stop a run before the lease expires",
+      },
+    ]);
+    expect(issues({ net: entry({ backstopMargin: "4m" }) })).toEqual([]);
+    // Without its own margin a stack takes the deployment's (10m unless set).
+    expect(issues({ net: entry() })).toEqual([]);
+    expect(
+      issues({ net: entry() }, { defaultBackstopMarginMs: 120_000 }),
+    ).toEqual([
+      {
+        path: "stacks.net.backstopMargin",
+        message:
+          "120s (the deployment's backstopMargin) is below the 240s executor ecs needs to stop a run before the lease expires",
+      },
+    ]);
+  });
+
   it("refuses bad variable declarations", () => {
     expect(
       paths({

@@ -1,0 +1,380 @@
+import {
+  type AwsCredentials,
+  awsRequest,
+} from "@moriyoshi/seifert-aws-signing";
+import {
+  type Clock,
+  type Executor,
+  JobWorkflow,
+  type Logger,
+  parseAuthSettings,
+  parseStackRegistry,
+  type RegistrySourceOptions,
+  randomIds,
+  Scheduler,
+  type SecretSource,
+  type Source,
+  type StackRegistry,
+  systemClock,
+} from "@moriyoshi/seifert-core";
+import { create as ecsExecutor } from "@moriyoshi/seifert-executor-ecs";
+import { createApiApp, createAuthenticator } from "@moriyoshi/seifert-http";
+import { create as sfnOrchestrator } from "@moriyoshi/seifert-orchestrator-sfn";
+import { create as githubSource } from "@moriyoshi/seifert-source-github-app";
+import { create as s3Source } from "@moriyoshi/seifert-source-s3";
+import { create as dynamoStore } from "@moriyoshi/seifert-store-dynamodb";
+import { create as kmsVault } from "@moriyoshi/seifert-vault-kms";
+import { Hono } from "hono";
+import { z } from "zod";
+import { ENV } from "./deployment.js";
+
+/**
+ * The deployed runtime of the aws platform (errtraq's `constructDeployedStack` in Seifert's
+ * form): it reads the environment the platform's module set (`deployment.ts`) and builds each
+ * role's app from the adapters the platform composes. Unknown or malformed settings fail the
+ * function's start, naming the variable; nothing falls back to a default that changes behavior.
+ *
+ * - `api`: the Bearer-JWS API (`createApiApp`) over the issuers, the scheduler (with the sources
+ *   for `resolve`), the registry and `orchestrator-sfn`;
+ * - `steps`: `JobWorkflow` over the store, the scheduler, the registry, the sources (`mint`), the
+ *   vault (`encrypt`) and the executors (`find`, `status`, `cancel`);
+ * - `dashboard`: a placeholder that authenticates the proxy assertion and answers 501 until S10.
+ */
+const json = <T extends z.ZodType>(schema: T) =>
+  z
+    .string()
+    .transform((text, ctx) => {
+      try {
+        return JSON.parse(text) as unknown;
+      } catch {
+        ctx.addIssue({ code: "custom", message: "must be JSON" });
+        return z.NEVER;
+      }
+    })
+    .pipe(schema);
+const REGION = /^[a-z]{2}(?:-[a-z]+)+-\d$/;
+const sourcesSchema = z.record(
+  z.string().regex(/^[a-z][a-z0-9]*$/),
+  z.strictObject({
+    adapter: z.enum(["source-github-app", "source-s3"]),
+    config: z.record(z.string(), z.unknown()),
+  }),
+);
+const executorsSchema = z.record(
+  z.string().regex(/^[a-z][a-z0-9]*$/),
+  z.strictObject({
+    adapter: z.literal("executor-ecs"),
+    settings: json(
+      z.strictObject({
+        cluster: z.string(),
+        taskDefinition: z.string(),
+        containerName: z.string(),
+        subnets: z.array(z.string()),
+        securityGroups: z.array(z.string()),
+      }),
+    ),
+    maxTimeoutSec: z.number().int().positive(),
+  }),
+);
+const ROLE_LIST = z
+  .string()
+  .transform((text) => text.split(","))
+  .pipe(z.array(z.enum(["api", "steps", "dashboard"])).min(1));
+
+export const runtimeEnvironmentSchema = z.looseObject({
+  [ENV.roles]: ROLE_LIST,
+  [ENV.deployment]: z.string().min(1),
+  AWS_REGION: z.string().regex(REGION),
+  SEIFERT_STORE_TABLE: z.string().min(3),
+  [ENV.registry]: z
+    .string()
+    .regex(
+      /^s3:\/\/[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]\/registry\/[0-9a-f]{64}\.json$/,
+    ),
+  [ENV.registrySha256]: z.string().regex(/^[0-9a-f]{64}$/),
+  [ENV.sources]: json(sourcesSchema),
+  [ENV.backstopMargin]: z.coerce.number().int().min(60_000).optional(),
+  SEIFERT_VAULT_KEY_ID: z.string().optional(),
+  SEIFERT_STATE_MACHINE_ARN: z.string().optional(),
+  [ENV.executors]: json(executorsSchema).optional(),
+  [ENV.issuers]: json(z.array(z.unknown())).optional(),
+  [ENV.proxyAuth]: json(z.record(z.string(), z.unknown())).optional(),
+});
+export type RuntimeEnvironment = z.output<typeof runtimeEnvironmentSchema>;
+
+export function parseRuntimeEnvironment(
+  environment: Readonly<Record<string, string | undefined>>,
+): RuntimeEnvironment {
+  const parsed = runtimeEnvironmentSchema.safeParse(environment);
+  if (!parsed.success)
+    throw new Error(
+      `seifert: refusing to start: ${parsed.error.issues.map((i) => `${i.path.join(".") || "environment"}: ${i.message}`).join("; ")}`,
+    );
+  const env = parsed.data;
+  const need = (name: string, role: string) => {
+    if (!env.SEIFERT_ROLES.includes(role as never)) return;
+    if ((env as Record<string, unknown>)[name] === undefined)
+      throw new Error(
+        `seifert: refusing to start: ${name}: required by the ${role} role`,
+      );
+  };
+  need("SEIFERT_STATE_MACHINE_ARN", "api");
+  need(ENV.issuers, "api");
+  need("SEIFERT_VAULT_KEY_ID", "steps");
+  need(ENV.executors, "steps");
+  need(ENV.proxyAuth, "dashboard");
+  return env;
+}
+
+export interface RuntimeDependencies {
+  fetch?: typeof fetch;
+  clock?: Clock;
+  logger?: Logger;
+}
+
+function credentialsOf(
+  environment: Readonly<Record<string, string | undefined>>,
+): () => AwsCredentials {
+  return () => ({
+    accessKeyId: environment.AWS_ACCESS_KEY_ID ?? "",
+    secretAccessKey: environment.AWS_SECRET_ACCESS_KEY ?? "",
+    ...(environment.AWS_SESSION_TOKEN
+      ? { sessionToken: environment.AWS_SESSION_TOKEN }
+      : {}),
+  });
+}
+
+/** Secrets Manager `GetSecretValue` (the GitHub App's key), over fetch and SigV4. */
+export function secretsManagerSource(
+  region: string,
+  credentials: () => AwsCredentials,
+  fetchImpl?: typeof fetch,
+): SecretSource {
+  return {
+    async read(identifier) {
+      const response = await awsRequest({
+        service: "secretsmanager",
+        region,
+        url: `https://secretsmanager.${region}.amazonaws.com/`,
+        method: "POST",
+        protocol: "json",
+        credentials,
+        headers: {
+          "content-type": "application/x-amz-json-1.1",
+          "x-amz-target": "secretsmanager.GetSecretValue",
+        },
+        body: JSON.stringify({ SecretId: identifier }),
+        ...(fetchImpl ? { fetch: fetchImpl } : {}),
+      });
+      const body = (await response.json()) as { SecretString?: unknown };
+      if (typeof body.SecretString !== "string")
+        throw new Error(`secret ${identifier} has no SecretString`);
+      return body.SecretString;
+    },
+  };
+}
+
+const hex = (bytes: ArrayBuffer) =>
+  [...new Uint8Array(bytes)]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+
+/** The registry source options from `SEIFERT_SOURCES` (adapter to kind, S3 locations). */
+function registrySources(
+  sources: RuntimeEnvironment["SEIFERT_SOURCES"],
+): Record<string, RegistrySourceOptions> {
+  return Object.fromEntries(
+    Object.entries(sources).map(([key, source]) => [
+      key,
+      source.adapter === "source-s3"
+        ? {
+            kind: "s3" as const,
+            locations: (source.config.locations ?? []) as {
+              bucket: string;
+              prefix: string;
+            }[],
+          }
+        : { kind: "github" as const },
+    ]),
+  );
+}
+
+/**
+ * Read the compiled stack registry: the content-addressed object `SEIFERT_REGISTRY`, whose
+ * SHA-256 must be `SEIFERT_REGISTRY_SHA256`, parsed again with the deployment's sources.
+ */
+export async function loadRegistry(
+  env: RuntimeEnvironment,
+  credentials: () => AwsCredentials,
+  fetchImpl?: typeof fetch,
+): Promise<StackRegistry> {
+  const location = /^s3:\/\/([^/]+)\/(.+)$/.exec(env.SEIFERT_REGISTRY);
+  if (!location) throw new Error(`${ENV.registry}: not an s3:// location`);
+  const [, bucket, key] = location as unknown as [string, string, string];
+  const response = await awsRequest({
+    service: "s3",
+    region: env.AWS_REGION,
+    url: `https://${bucket}.s3.${env.AWS_REGION}.amazonaws.com/${key}`,
+    method: "GET",
+    protocol: "s3",
+    credentials,
+    ...(fetchImpl ? { fetch: fetchImpl } : {}),
+  });
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  const digest = hex(await crypto.subtle.digest("SHA-256", bytes));
+  if (digest !== env.SEIFERT_REGISTRY_SHA256)
+    throw new Error(
+      `the stack registry ${env.SEIFERT_REGISTRY} has SHA-256 ${digest}, not ${env.SEIFERT_REGISTRY_SHA256}`,
+    );
+  const parsed = parseStackRegistry(
+    JSON.parse(new TextDecoder().decode(bytes)),
+    { sources: registrySources(env.SEIFERT_SOURCES) },
+  );
+  if (!parsed.ok)
+    throw new Error(
+      `the stack registry is invalid: ${parsed.issues.map((i) => `${i.path}: ${i.message}`).join("; ")}`,
+    );
+  return parsed.registry;
+}
+
+export interface DeployedRuntime {
+  roles: readonly ("api" | "steps" | "dashboard")[];
+  api?: Hono;
+  steps?: JobWorkflow;
+  dashboard?: Hono;
+}
+
+/** Build the roles this function serves (`SEIFERT_ROLES`) from its environment. */
+export async function deployedRuntime(
+  environment: Readonly<Record<string, string | undefined>>,
+  dependencies: RuntimeDependencies = {},
+): Promise<DeployedRuntime> {
+  const env = parseRuntimeEnvironment(environment);
+  const region = env.AWS_REGION;
+  const credentials = credentialsOf(environment);
+  const fetchImpl = dependencies.fetch;
+  const clock = dependencies.clock ?? systemClock;
+  const aws = { credentials, ...(fetchImpl ? { fetch: fetchImpl } : {}) };
+  const registry = await loadRegistry(env, credentials, fetchImpl);
+  const stacks = (name: string) => registry.get(name);
+  const store = dynamoStore(
+    { table: env.SEIFERT_STORE_TABLE, region },
+    { ...aws, environment },
+  );
+  const secretSource = secretsManagerSource(region, credentials, fetchImpl);
+  const sources: Record<string, Source> = {};
+  for (const [key, source] of Object.entries(env.SEIFERT_SOURCES))
+    sources[key] =
+      source.adapter === "source-github-app"
+        ? githubSource(source.config as never, {
+            secretSource,
+            environment,
+            ...(fetchImpl ? { fetch: fetchImpl } : {}),
+          })
+        : s3Source({ region, ...source.config } as never, {
+            ...aws,
+            environment,
+          });
+  const scheduler = new Scheduler({
+    store,
+    clock,
+    ids: randomIds,
+    sources,
+    ...(env.SEIFERT_BACKSTOP_MARGIN_MS === undefined
+      ? {}
+      : { backstopMarginMs: env.SEIFERT_BACKSTOP_MARGIN_MS }),
+  });
+  const runtime: DeployedRuntime = { roles: env.SEIFERT_ROLES };
+  if (env.SEIFERT_ROLES.includes("api")) {
+    const authenticate = createAuthenticator({
+      entry: "api",
+      settings: parseAuthSettings(
+        { issuers: env.SEIFERT_ISSUERS },
+        { deploymentName: env.SEIFERT_DEPLOYMENT },
+      ),
+      now: () => Math.floor(clock.now() / 1000),
+      ...(fetchImpl ? { fetch: fetchImpl } : {}),
+      ...(dependencies.logger ? { logger: dependencies.logger } : {}),
+    });
+    runtime.api = createApiApp({
+      authenticate,
+      scheduler,
+      store,
+      stacks,
+      orchestrator: sfnOrchestrator(
+        { stateMachineArn: env.SEIFERT_STATE_MACHINE_ARN as string },
+        { ...aws, environment },
+      ),
+      clock,
+      ...(dependencies.logger ? { logger: dependencies.logger } : {}),
+    });
+  }
+  if (env.SEIFERT_ROLES.includes("steps")) {
+    const executors: Record<string, Executor> = {};
+    for (const [key, executor] of Object.entries(env.SEIFERT_EXECUTORS ?? {}))
+      executors[key] = ecsExecutor(
+        { ...executor.settings, maxTimeoutSec: executor.maxTimeoutSec },
+        { ...aws, environment, clock },
+      );
+    runtime.steps = new JobWorkflow({
+      store,
+      scheduler,
+      stacks,
+      sources,
+      vault: kmsVault(
+        { keyId: env.SEIFERT_VAULT_KEY_ID as string },
+        { ...aws, environment },
+      ),
+      executors,
+      clock,
+      ...(dependencies.logger ? { logger: dependencies.logger } : {}),
+    });
+  }
+  if (env.SEIFERT_ROLES.includes("dashboard")) {
+    const authenticate = createAuthenticator({
+      entry: "dashboard",
+      settings: parseAuthSettings(
+        { proxyAuth: env.SEIFERT_PROXY_AUTH },
+        { deploymentName: env.SEIFERT_DEPLOYMENT },
+      ),
+      now: () => Math.floor(clock.now() / 1000),
+      ...(fetchImpl ? { fetch: fetchImpl } : {}),
+    });
+    runtime.dashboard = dashboardPlaceholder(authenticate);
+  }
+  return runtime;
+}
+
+/**
+ * The dashboard role until S10: it authenticates the proxy assertion (so a deployed dashboard
+ * already refuses everyone the proxy did not vouch for) and answers 501 to the rest.
+ * TODO(S10): the dashboard BFF and the SPA.
+ */
+export function dashboardPlaceholder(
+  authenticate: ReturnType<typeof createAuthenticator>,
+): Hono {
+  const app = new Hono();
+  app.all("*", async (c) => {
+    const result = await authenticate(c.req.raw);
+    if (!result.ok)
+      return c.json(
+        {
+          error: {
+            code: result.status === 401 ? "unauthenticated" : "forbidden",
+            message: result.detail,
+          },
+        },
+        result.status,
+      );
+    return c.json(
+      {
+        error: {
+          code: "unsupported",
+          message: "the dashboard is not built until S10",
+        },
+      },
+      501,
+    );
+  });
+  return app;
+}

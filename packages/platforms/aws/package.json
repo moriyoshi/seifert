@@ -1,0 +1,42 @@
+{
+  "name": "@moriyoshi/seifert-platform-aws",
+  "version": "0.0.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "development": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./handler": {
+      "development": "./src/handler.ts",
+      "types": "./dist/handler.d.ts",
+      "import": "./dist/handler.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": "^22.18.0 || >=23.6.0"
+  },
+  "dependencies": {
+    "@moriyoshi/seifert-aws-signing": "workspace:*",
+    "@moriyoshi/seifert-core": "workspace:*",
+    "@moriyoshi/seifert-http": "workspace:*",
+    "@moriyoshi/seifert-executor-ecs": "workspace:*",
+    "@moriyoshi/seifert-orchestrator-sfn": "workspace:*",
+    "@moriyoshi/seifert-source-github-app": "workspace:*",
+    "@moriyoshi/seifert-source-s3": "workspace:*",
+    "@moriyoshi/seifert-store-dynamodb": "workspace:*",
+    "@moriyoshi/seifert-vault-kms": "workspace:*",
+    "hono": "4.13.24",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@moriyoshi/seifert-infra-gen": "workspace:*",
+    "@moriyoshi/seifert-testing": "workspace:*"
+  }
+}

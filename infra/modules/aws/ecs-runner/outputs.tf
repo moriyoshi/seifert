@@ -52,3 +52,7 @@ output "policies" {
   value       = local.policies
   description = "errtraq-type=map(map(json-document)); errtraq-keys=run.primary,control.primary; JSON-encoded capability policies keyed by capability and resource purpose"
 }
+output "states_run_task" {
+  value       = local.states_run_task
+  description = "errtraq-type=json; errtraq-keys=; The ecs:runTask.sync arguments of the state machine's Run state for this executor"
+}

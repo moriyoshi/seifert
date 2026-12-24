@@ -12,9 +12,14 @@
 data "aws_caller_identity" "current" {}
 data "aws_partition" "current" {}
 locals {
-  account_root = "arn:${data.aws_partition.current.partition}:iam::${data.aws_caller_identity.current.account_id}:root"
-  job_tag      = "$${aws:PrincipalTag/seifert:job}"
-  context_keys = ["jobId", "purpose", "planId", "slot", "principal"]
+  # The runner roles by name (`<name>-<suffix>` in this account): ecs-runner's job role is
+  # `<name>-runner-job`. By name, because the job role holds this module's policies.
+  runner_role_arns = [for suffix in var.runner_role_suffixes : "arn:${data.aws_partition.current.partition}:iam::${data.aws_caller_identity.current.account_id}:role/${var.name}-${suffix}"]
+  decrypt_roles    = concat(var.decrypt_role_arns, local.runner_role_arns)
+  mac_roles        = concat(var.mac_role_arns, local.runner_role_arns)
+  account_root     = "arn:${data.aws_partition.current.partition}:iam::${data.aws_caller_identity.current.account_id}:root"
+  job_tag          = "$${aws:PrincipalTag/seifert:job}"
+  context_keys     = ["jobId", "purpose", "planId", "slot", "principal"]
   enable_iam = {
     Sid    = "EnableIamPolicies", Effect = "Allow", Principal = { AWS = local.account_root },
     Action = "kms:*", Resource = "*"
@@ -30,14 +35,14 @@ locals {
         Condition = { StringNotEquals = { "kms:EncryptionContext:jobId" = local.job_tag } }
       },
     ],
-    length(var.decrypt_role_arns) == 0 ? [] : [{
+    length(local.decrypt_roles) == 0 ? [] : [{
       Sid       = "DenyDecryptByOtherRoles", Effect = "Deny", Principal = "*", Action = "kms:Decrypt", Resource = "*",
-      Condition = { ArnNotLike = { "aws:PrincipalArn" = var.decrypt_role_arns } }
+      Condition = { ArnNotLike = { "aws:PrincipalArn" = local.decrypt_roles } }
     }],
   )
-  mac_guards = length(var.mac_role_arns) == 0 ? [] : [{
+  mac_guards = length(local.mac_roles) == 0 ? [] : [{
     Sid       = "DenyMacByOtherRoles", Effect = "Deny", Principal = "*", Action = ["kms:GenerateMac", "kms:VerifyMac"], Resource = "*",
-    Condition = { ArnNotLike = { "aws:PrincipalArn" = var.mac_role_arns } }
+    Condition = { ArnNotLike = { "aws:PrincipalArn" = local.mac_roles } }
   }]
 }
 resource "aws_kms_key" "this" {

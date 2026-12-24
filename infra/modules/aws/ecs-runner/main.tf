@@ -78,8 +78,10 @@ resource "aws_iam_role_policy" "task" {
 locals {
   session_tags = ["seifert:job", "seifert:stack", "seifert:plan"]
 }
+# The job role's name is fixed (`<name>-runner-job`): the kms-vault module's key policies name it
+# (`runner_role_suffixes`), since passing its ARN would make the two modules depend on each other.
 resource "aws_iam_role" "job" {
-  name_prefix          = "${substr(var.name, 0, 24)}-runner-job-"
+  name                 = "${var.name}-runner-job"
   max_session_duration = 3600
   assume_role_policy = jsonencode({ Version = "2012-10-17", Statement = [{
     Sid    = "RunnerTaskWithJobTags", Effect = "Allow", Principal = { AWS = aws_iam_role.task.arn },
@@ -92,10 +94,25 @@ resource "aws_iam_role" "job" {
   }] })
   tags = var.tags
 }
-# TODO(S6c): the job role also assumes the stacks' plan and target roles (`sts:AssumeRole`,
-# `sts:TagSession`, `sts:SetSourceIdentity` on the registry's `planAccess.roleArn` and
-# `target.roleArn`), which come from the registry, not from requirement rows; the `target-roles`
-# module's trust policies accept only this job role with the three tags and a SourceIdentity.
+# The job role assumes the stacks' plan and target roles. They are the `target-roles` module's, at
+# the path `/seifert/<name>/` in each target account (the aws platform refuses registry roles
+# elsewhere), so this policy needs no registry: any such role, with exactly the job session's own
+# tags (no others, none transitive) and a SourceIdentity. The target roles' trust policies accept
+# only this role with those tags and a SourceIdentity.
+resource "aws_iam_role_policy" "assume_targets" {
+  role = aws_iam_role.job.id
+  name = "assume-target-roles"
+  policy = jsonencode({ Version = "2012-10-17", Statement = [{
+    Sid      = "AssumeTargetRolesWithJobTags", Effect = "Allow",
+    Action   = ["sts:AssumeRole", "sts:TagSession", "sts:SetSourceIdentity"],
+    Resource = "arn:${local.partition}:iam::*:role/seifert/${var.name}/*",
+    Condition = {
+      StringEquals                = { for key in local.session_tags : "aws:RequestTag/${key}" => "$${aws:PrincipalTag/${key}}" }
+      "ForAllValues:StringEquals" = { "aws:TagKeys" = local.session_tags }
+      Null                        = { "sts:TransitiveTagKeys" = "true", "sts:SourceIdentity" = "false" }
+    }
+  }] })
+}
 resource "aws_iam_role_policy" "job" {
   count  = length(var.job_role_policies)
   role   = aws_iam_role.job.id
@@ -158,6 +175,12 @@ resource "aws_ecs_task_definition" "this" {
   tags = var.tags
 }
 locals {
+  # The state machine's `ecs:runTask.sync` arguments (executor-ecs's `toStatesParameters`), with
+  # this module's ARNs in place of the descriptor's placeholders.
+  states_run_task = jsondecode(replace(replace(replace(var.states_run_task_template,
+    "@@SEIFERT_ECS_CLUSTER_ARN@@", aws_ecs_cluster.this.arn),
+    "@@SEIFERT_ECS_TASK_FAMILY@@", aws_ecs_task_definition.this.family),
+  "@@SEIFERT_ECS_SECURITY_GROUP@@", aws_security_group.this.id))
   policies = {
     # The `steps` role: start runner tasks of this family in this cluster, watch and stop them.
     run = {

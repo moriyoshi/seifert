@@ -52,6 +52,21 @@ import {
 } from "./store.js";
 import { sourceTokenContext, type Vault } from "./vault.js";
 
+/**
+ * The job values the state machine's executor tasks read, as JSONata expressions over the
+ * workflow state (`run`, written by the BeforeRun step). Both the state machine
+ * (`orchestrator-sfn`) and the executors' descriptors (`executor-ecs`'s `runTaskRequest` and
+ * `toStatesParameters`) read them, so they live here: `toStatesParameters(runTaskRequest(settings,
+ * STATE_MACHINE_RUN))`.
+ */
+export const STATE_MACHINE_RUN = {
+  jobId: "{% $states.input.run.jobId %}",
+  stack: "{% $states.input.run.stack %}",
+  planId: "{% $states.input.run.planId %}",
+  phase: "{% $states.input.run.phase %}",
+  runId: "{% $states.input.run.runId %}",
+} as const;
+
 /** The error a `.sync` executor branch ends with when the runner stopped by itself. */
 export const RUNNER_STOPPED_ERROR = "Seifert.RunnerStopped";
 /** The executor run outlived `run.timeoutSeconds` (Step Functions `States.Timeout`). */

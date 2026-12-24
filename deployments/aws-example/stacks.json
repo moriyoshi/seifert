@@ -1,0 +1,48 @@
+{
+  "prod-network": {
+    "source": {
+      "type": "github",
+      "repoId": 123456789,
+      "repo": "org/infra",
+      "path": "envs/prod/network",
+      "scope": "envs/prod"
+    },
+    "terraform": { "version": "~> 1.15.0" },
+    "executor": "ecs",
+    "maxTimeout": "45m",
+    "queueTimeout": "10m",
+    "target": {
+      "accountId": "222222222222",
+      "region": "ap-northeast-1",
+      "roleArn": "arn:aws:iam::222222222222:role/seifert/seifert-example/target"
+    },
+    "planAccess": {
+      "roleArn": "arn:aws:iam::222222222222:role/seifert/seifert-example/plan"
+    },
+    "variables": {
+      "image_tag": { "type": "string", "pattern": "v\\d+\\.\\d+\\.\\d+" }
+    },
+    "approval": "none",
+    "requireSourceShaClaim": true
+  },
+  "shared-dns": {
+    "source": {
+      "type": "archives",
+      "bucket": "example-infra-src",
+      "key": "stacks/shared-dns/stack.tar.gz",
+      "path": "."
+    },
+    "terraform": { "version": ">= 1.15.0" },
+    "executor": "ecs",
+    "maxTimeout": "30m",
+    "target": {
+      "accountId": "222222222222",
+      "region": "ap-northeast-1",
+      "roleArn": "arn:aws:iam::222222222222:role/seifert/seifert-example/target"
+    },
+    "planAccess": {
+      "roleArn": "arn:aws:iam::222222222222:role/seifert/seifert-example/plan"
+    },
+    "approval": "none"
+  }
+}

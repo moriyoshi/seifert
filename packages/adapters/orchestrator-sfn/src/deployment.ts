@@ -1,11 +1,19 @@
 import {
   type AdapterManifest,
   type AdapterSelection,
+  type DeploymentView,
   deploymentValue,
   type InfraDescriptor,
+  type InfraValue,
   out,
+  output,
 } from "@moriyoshi/seifert-core";
 import { z } from "zod";
+import {
+  type StateMachineExecutor,
+  stateMachineDefinition,
+  stateMachineIssues,
+} from "./state-machine.js";
 
 /** The environment binding that carries the state machine's ARN to `api` and `dashboard`. */
 export const STATE_MACHINE_BINDING = "SEIFERT_STATE_MACHINE_ARN";
@@ -22,6 +30,8 @@ export const selectionConfigSchema = z.strictObject({
   stopWaitSeconds: z.number().int().min(1).max(3600).default(15),
   /** Between checks for a cancellation request while the executor runs. */
   watchSeconds: z.number().int().min(5).max(3600).default(30),
+  /** Days the state machine's (error-level, no execution data) logs are kept. */
+  logRetentionDays: z.number().int().min(1).max(3653).default(30),
 });
 export type SelectionConfig = z.input<typeof selectionConfigSchema>;
 
@@ -34,21 +44,48 @@ export const manifest: AdapterManifest<SelectionConfig> = {
   requires: ["aws-credentials"],
 };
 
+/** The executors the state machine runs: the deployment's executor selections (`executor-<key>`). */
+function stateMachineExecutors(
+  view: DeploymentView,
+): Record<string, StateMachineExecutor & { path: string }> {
+  return Object.fromEntries(
+    (view.selections ?? [])
+      .filter((selection) => selection.kind === "executor")
+      .map((selection) => [
+        selection.path.slice("executor-".length),
+        {
+          path: selection.path,
+          id: selection.id,
+          // The executor's module renders its `ecs:runTask.sync` arguments (`executor-ecs`'s
+          // `toStatesParameters`); the definition embeds that output as it is.
+          runTask: output(
+            selection.path,
+            "states_run_task",
+          ) as unknown as Record<string, unknown>,
+        },
+      ]),
+  );
+}
+
 /**
- * HCL module contract (`infra/modules/aws/step-functions`, TODO(S6c)): a Standard state machine
- * whose definition is `stateMachineDefinition` (the `steps` function's ARN and the executors'
- * `runTask` arguments, `executor-ecs`'s `run_task_settings`), its log group, and its execution
- * role. Policies by capability: `start` (`states:StartExecution` on the state machine), `signal`
- * (`states:SendTaskSuccess`, `states:SendTaskFailure`; task tokens carry no resource, so `*`),
- * `stop` (`states:StopExecution` on its executions).
+ * HCL module contract (`infra/modules/aws/step-functions`): a Standard state machine named
+ * `<deployment>-jobs` whose definition is `stateMachineDefinition` (the `steps` function by name,
+ * `<deployment>-<function id>`, so the state machine does not depend on the function platform's
+ * module, which takes the state machine's ARN; the executors' `states_run_task`), its log group
+ * (errors only, no execution data: states carry job IDs, never secrets, but the inputs are not
+ * needed), and its execution role. Policies by capability: `start` (`states:StartExecution` on
+ * the state machine), `signal` (`states:SendTaskSuccess`, `states:SendTaskFailure`; task tokens
+ * carry no resource, so `*`), `stop` (`states:StopExecution` on its executions).
  *
  * The execution role is the module's own, not a requirement row (rows grant function roles):
  * `lambda:InvokeFunction` on the `steps` function; for `ecs:runTask.sync` (documented at
- * https://docs.aws.amazon.com/step-functions/latest/dg/connect-ecs.html) `ecs:RunTask` on the
- * runner's task definition family, `ecs:StopTask` and `ecs:DescribeTasks` (`*`, the task ID is
- * not known in advance), `events:PutTargets`, `events:PutRule`, `events:DescribeRule` on
- * `rule/StepFunctionsGetEventsForECSTaskRule`, and `iam:PassRole` of the runner's task and
- * execution roles to `ecs-tasks.amazonaws.com`. TODO(S6c): the module and its wiring.
+ * https://docs.aws.amazon.com/step-functions/latest/dg/connect-ecs.html) the executors' `run`
+ * policies (`ecs:RunTask` on the runner's task definition family, `iam:PassRole` of its task and
+ * execution roles to ECS), `ecs:StopTask` and `ecs:DescribeTasks` (`*`, the task ID is not known in
+ * advance), and `events:PutTargets`, `events:PutRule`, `events:DescribeRule` on
+ * `rule/StepFunctionsGetEventsForECSTaskRule`. Executors the state machine cannot run
+ * (`stateMachineIssues`: Lambda and CodeBuild until S9) leave the definition out; the platform
+ * refuses them at `executors.<key>`.
  */
 export const infra: InfraDescriptor<SelectionConfig> = {
   module: {
@@ -60,12 +97,31 @@ export const infra: InfraDescriptor<SelectionConfig> = {
       policies: { map: { map: "json-document" } },
     },
   },
-  inputs: () => ({
-    name: deploymentValue("name"),
-    tags: deploymentValue("tags"),
-    // TODO(S6c): `definition` from `stateMachineDefinition` with the `steps` function's ARN and
-    // the executors' `run_task_settings`, and the execution role's policies.
-  }),
+  inputs: (config, view) => {
+    const parsed = selectionConfigSchema.parse(config);
+    const executors = stateMachineExecutors(view);
+    const steps = view.functions.find((fn) => fn.roles.includes("steps"));
+    const inputs: Record<string, InfraValue> = {
+      name: deploymentValue("name"),
+      tags: deploymentValue("tags"),
+      log_retention_days: parsed.logRetentionDays,
+      run_policies: Object.values(executors)
+        .filter((executor) => executor.id === "executor-ecs")
+        .map((executor) => output(executor.path, "policies", "run", "primary")),
+    };
+    if (steps && view.name && stateMachineIssues(executors).length === 0) {
+      const stepsFunctionName = `${view.name}-${steps.id}`;
+      inputs.steps_function_name = stepsFunctionName;
+      inputs.definition = stateMachineDefinition({
+        stepsFunctionArn: stepsFunctionName,
+        executors,
+        leasePollSeconds: parsed.leasePollSeconds,
+        stopWaitSeconds: parsed.stopWaitSeconds,
+        watchSeconds: parsed.watchSeconds,
+      }) as unknown as InfraValue;
+    }
+    return inputs;
+  },
   resources: { primary: out("state_machine_arn") },
   capabilities: {
     start: { primary: out("policies", "start", "primary") },

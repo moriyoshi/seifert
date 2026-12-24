@@ -77,6 +77,27 @@ run "role_lists_restrict_decrypt_and_mac" {
     error_message = "Disposable keys have no guard."
   }
 }
+run "runner_role_by_name" {
+  state_key = "by-name"
+  command   = apply
+  variables {
+    name                 = "example"
+    runner_role_suffixes = ["runner-job"]
+    protection           = "disposable"
+  }
+  assert {
+    condition     = one([for s in jsondecode(aws_kms_key.this.policy).Statement : s.Condition if s.Sid == "DenyDecryptByOtherRoles"]) == { ArnNotLike = { "aws:PrincipalArn" = ["arn:aws:iam::111111111111:role/example-runner-job"] } } && one([for s in jsondecode(aws_kms_key.mac.policy).Statement : s.Condition if s.Sid == "DenyMacByOtherRoles"]) == { ArnNotLike = { "aws:PrincipalArn" = ["arn:aws:iam::111111111111:role/example-runner-job"] } }
+    error_message = "The runner's job role, named by the ecs-runner convention, is the only one that may decrypt and MAC."
+  }
+}
+run "reject_bad_role_suffix" {
+  command = plan
+  variables {
+    name                 = "example"
+    runner_role_suffixes = ["runner/job"]
+  }
+  expect_failures = [var.runner_role_suffixes]
+}
 run "reject_bad_deletion_window" {
   command = plan
   variables {

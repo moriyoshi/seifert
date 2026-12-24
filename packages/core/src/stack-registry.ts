@@ -7,6 +7,7 @@
  * approval policy's content (TODO(S7)), the slot fields beyond `id` (TODO(S8)).
  */
 import { z } from "zod";
+import type { DeploymentConfig } from "./deployment-model.js";
 import { preconditionsSchema } from "./preconditions.js";
 import { providerAllowEntrySchema } from "./provider-allowlist.js";
 import { provisionerPolicySchema } from "./provisioner-exclusion.js";
@@ -15,6 +16,7 @@ import {
   parseGenerator,
   parseStackSource,
   type RegistrySourceOptions,
+  registrySourceOptions,
   type StackSource,
 } from "./sources.js";
 import {
@@ -184,14 +186,25 @@ export interface StackEntryView
 }
 export type StackRegistry = ReadonlyMap<string, StackEntryView>;
 
+/** The scheduler's default backstop margin (`SchedulerOptions.backstopMarginMs`). */
+export const DEFAULT_BACKSTOP_MARGIN_MS = 10 * 60_000;
+
 export interface RegistryIssue {
   path: string;
   message: string;
 }
 
 export interface RegistryOptions {
-  /** The deployment's executors by key, with their manifests' `maxTimeoutSec`. */
-  executors?: Readonly<Record<string, { maxTimeoutSec: number }>>;
+  /**
+   * The deployment's executors by key, with their manifests' `maxTimeoutSec` and, when the
+   * executor's stop path needs more than the 1m floor, `minBackstopMarginSec` (ECS: the exit
+   * grace, `stopTimeout` and Finalize's checks).
+   */
+  executors?: Readonly<
+    Record<string, { maxTimeoutSec: number; minBackstopMarginSec?: number }>
+  >;
+  /** The deployment's default margin for stacks that set none (`backstopMargin`; 10m by default). */
+  defaultBackstopMarginMs?: number;
   /** The Terraform version the runner image ships; every stack's constraint must allow it. */
   terraformVersion?: string;
   /**
@@ -335,11 +348,23 @@ export function parseStackRegistry(
           path: `${at}.executor`,
           message: `no executor ${JSON.stringify(entry.executor)} in the deployment`,
         });
-      else if (maxTimeoutMs > executor.maxTimeoutSec * 1000)
-        issues.push({
-          path: `${at}.maxTimeout`,
-          message: `${entry.maxTimeout} exceeds executor ${entry.executor}'s limit of ${executor.maxTimeoutSec}s`,
-        });
+      else {
+        if (maxTimeoutMs > executor.maxTimeoutSec * 1000)
+          issues.push({
+            path: `${at}.maxTimeout`,
+            message: `${entry.maxTimeout} exceeds executor ${entry.executor}'s limit of ${executor.maxTimeoutSec}s`,
+          });
+        const margin =
+          backstopMarginMs ??
+          options.defaultBackstopMarginMs ??
+          DEFAULT_BACKSTOP_MARGIN_MS;
+        const needed = (executor.minBackstopMarginSec ?? 0) * 1000;
+        if (margin < needed)
+          issues.push({
+            path: `${at}.backstopMargin`,
+            message: `${margin / 1000}s${backstopMarginMs === undefined ? " (the deployment's backstopMargin)" : ""} is below the ${needed / 1000}s executor ${entry.executor} needs to stop a run before the lease expires`,
+          });
+      }
     }
     if (issues.length === before && source.ok && generator.ok)
       registry.set(name, {
@@ -426,4 +451,48 @@ export function validateJobVariables(
       fail(`must be one of ${JSON.stringify(declaration.enum)}`);
   }
   return issues;
+}
+
+/**
+ * The registry options of a deployment (ARCHITECTURE.md, "Stack registry"): its executors with
+ * their manifests' `maxTimeoutSec` and `minBackstopMarginSec`, its sources' kinds and locations
+ * (`registrySourceOptions`), its default backstop margin, and what the runner image ships: its
+ * Terraform version and its generators (none: generators are disabled, decided 2026-12-23, so
+ * every `generator` is refused).
+ */
+export function deploymentRegistryOptions(
+  deployment: Pick<
+    DeploymentConfig,
+    "executors" | "sources" | "backstopMargin"
+  >,
+  image: {
+    terraformVersion: string;
+    generators?: Readonly<Record<string, readonly string[]>>;
+  },
+): RegistryOptions {
+  const executors: Record<
+    string,
+    { maxTimeoutSec: number; minBackstopMarginSec?: number }
+  > = {};
+  for (const [key, selection] of Object.entries(deployment.executors)) {
+    const { maxTimeoutSec, minBackstopMarginSec } =
+      selection.manifest.capabilities;
+    executors[key] = {
+      maxTimeoutSec: Number(maxTimeoutSec),
+      ...(typeof minBackstopMarginSec === "number"
+        ? { minBackstopMarginSec }
+        : {}),
+    };
+  }
+  const margin =
+    deployment.backstopMargin === undefined
+      ? undefined
+      : parseDuration(deployment.backstopMargin);
+  return {
+    executors,
+    terraformVersion: image.terraformVersion,
+    sources: registrySourceOptions(deployment.sources),
+    generators: image.generators ?? {},
+    ...(margin === undefined ? {} : { defaultBackstopMarginMs: margin }),
+  };
 }

@@ -95,6 +95,29 @@ const selection = (kind: PortKind): AdapterSelection => ({
     resources: { primary: out("arn"), staging: out("arn") },
   },
 });
+/** The api and dashboard roles need an issuer and a proxy (refused at validation otherwise). */
+const FIXTURE_GRANTS = [
+  {
+    claim: "repository_id",
+    value: "1",
+    stacks: ["net"],
+    scopes: ["plan:create" as const],
+  },
+];
+const FIXTURE_AUTH = {
+  issuers: [
+    {
+      preset: "github-actions" as const,
+      audience: "https://seifert.example.test",
+      grants: FIXTURE_GRANTS,
+    },
+  ],
+  proxyAuth: {
+    preset: "google-iap" as const,
+    audience: "/projects/1/global/backendServices/2",
+    grants: FIXTURE_GRANTS,
+  },
+};
 function deployment(): DeploymentConfig {
   return {
     name: "test",
@@ -133,6 +156,7 @@ function deployment(): DeploymentConfig {
     executors: { ecs: selection("executor") },
     sources: { github: selection("source") },
     blob: selection("blob"),
+    ...FIXTURE_AUTH,
     vault: selection("vault"),
   };
 }
@@ -315,6 +339,7 @@ describe("Seifert ports and roles", () => {
           "Must be seifert:test: the seifert preset trusts this deployment's own tokens only",
       },
     ]);
+    // An empty list is no issuer: the api role is refused at `issuers`.
     v.issuers = [];
     expect(validateDeployment(v)).toEqual([
       {
@@ -322,7 +347,52 @@ describe("Seifert ports and roles", () => {
         message:
           "Required for aws-alb: the load balancer ARN the assertion's signer field must equal",
       },
+      {
+        path: "issuers",
+        message:
+          "The api role verifies Bearer tokens and needs at least one issuer",
+      },
     ]);
+  });
+  it("refuses an api role without issuers and a dashboard role without proxyAuth", () => {
+    const v = deployment();
+    delete v.issuers;
+    delete v.proxyAuth;
+    expect(validateDeployment(v).map((issue) => issue.path)).toEqual([
+      "issuers",
+      "proxyAuth",
+    ]);
+    v.platform.config = { roles: ["steps", "runner"], split: [] };
+    expect(validateDeployment(v)).toEqual([]);
+  });
+  it("runs the platform's own deployment checks last, and takes a default backstop margin", () => {
+    const v = deployment();
+    v.platform.manifest = {
+      ...v.platform.manifest,
+      deploymentIssues: (d) =>
+        d.backstopMargin === "2m"
+          ? [{ path: "backstopMargin", message: "too small for this platform" }]
+          : [],
+    };
+    expect(validateDeployment(v)).toEqual([]);
+    v.backstopMargin = "2m";
+    expect(validateDeployment(v)).toEqual([
+      { path: "backstopMargin", message: "too small for this platform" },
+    ]);
+    v.backstopMargin = "30s";
+    expect(validateDeployment(v).map((issue) => issue.path)).toEqual([
+      "backstopMargin",
+    ]);
+    // The platform check does not run on a deployment that already failed.
+    expect(validateDeployment(v)[0]?.message).toMatch(/at least 1m/);
+  });
+  it("lists the selections and the name in the deployment view", () => {
+    const view = deriveDeployment(deployment());
+    expect(view.name).toBe("test");
+    expect(view.selections?.map((item) => item.path)).toContain("executor-ecs");
+    expect(view.selections?.some((item) => item.path === "platform")).toBe(
+      false,
+    );
   });
   it("always splits the runner, dashboard and reviewer from a shared function", () => {
     expect(

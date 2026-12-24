@@ -157,6 +157,30 @@ export function examplePlatform(id = "example-aws"): PlatformSelection {
   };
 }
 
+const EXAMPLE_GRANTS = [
+  {
+    claim: "repository_id",
+    value: "123456789",
+    stacks: ["*all"],
+    scopes: ["plan:create" as const],
+  },
+];
+/** The api role needs an issuer and the dashboard role a proxy (refused at validation otherwise). */
+export const EXAMPLE_AUTH = {
+  issuers: [
+    {
+      preset: "github-actions" as const,
+      audience: "https://seifert.example.test",
+      grants: EXAMPLE_GRANTS,
+    },
+  ],
+  proxyAuth: {
+    preset: "google-iap" as const,
+    audience: "/projects/1/global/backendServices/2",
+    grants: EXAMPLE_GRANTS,
+  },
+};
+
 /** The example deployment: one of each required port, an ECS executor and a GitHub source. */
 export function exampleDeployment(): DeploymentConfig {
   return {
@@ -189,5 +213,6 @@ export function exampleDeployment(): DeploymentConfig {
     },
     blob: exampleSelection("blob", "s3", "SEIFERT_BUCKET"),
     vault: exampleSelection("vault", "kms-vault-key", "SEIFERT_VAULT_KEY"),
+    ...EXAMPLE_AUTH,
   };
 }
