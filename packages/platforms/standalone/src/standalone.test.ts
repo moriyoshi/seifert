@@ -28,7 +28,9 @@ import {
 /**
  * The standalone platform end to end: a plan submitted through the HTTP API with a test JWS, the
  * in-process workflow taking the lease, a runner, the plan armed (`approval: none`), its apply, and
- * both jobs SUCCEEDED with the lease released. The daemon-free variant scripts the runner; the
+ * both jobs SUCCEEDED with the lease released. A second stack needs one human approval: its plan
+ * waits in `AWAITING_APPROVAL`, the requester's own approval is refused (separation of duties),
+ * another principal's arms it and the apply succeeds. The daemon-free variant scripts the runner; the
  * opt-in one (`SEIFERT_TEST_E2E=1`, needs terraform) runs the real runner as a child process
  * against a `terraform_data` stack pulled from the archive server through `source-s3`, with its
  * state in the platform's http backend.
@@ -68,7 +70,7 @@ const b64url = (bytes: Uint8Array) =>
     .replaceAll("+", "-")
     .replaceAll("/", "_")
     .replace(/=+$/, "");
-async function token(): Promise<string> {
+async function token(claims: Record<string, unknown> = {}): Promise<string> {
   const enc = (v: unknown) =>
     b64url(new TextEncoder().encode(JSON.stringify(v)));
   const now = Math.floor(Date.now() / 1000);
@@ -79,6 +81,7 @@ async function token(): Promise<string> {
     repository_id: "1",
     iat: now - 5,
     exp: now + 600,
+    ...claims,
   })}`;
   const signature = await crypto.subtle.sign(
     { name: "ECDSA", hash: "SHA-256" },
@@ -129,12 +132,30 @@ function deploymentOf(
         audience: "seifert-local",
         algorithms: ["ES256"],
         jwks: { keys: [jwk as unknown as Record<string, unknown>] },
+        // A test token says it is a person's with `actor_type: human`; every other token is a
+        // workload's (explicit `actors` replace the preset's default).
+        actors: [
+          { claim: "actor_type", value: "human", actor: "human" },
+          { claim: "iss", value: ISS, actor: "workload" },
+        ],
         grants: [
           {
             claim: "repository_id",
             value: "1",
-            stacks: ["demo"],
+            stacks: ["demo", "gated"],
             scopes: ["plan:create", "apply:create", "job:cancel"],
+          },
+          {
+            claim: "repository_id",
+            value: "1",
+            stacks: ["gated"],
+            scopes: ["plan:approve"],
+          },
+          {
+            claim: "repository_id",
+            value: "2",
+            stacks: ["gated"],
+            scopes: ["plan:approve", "apply:create"],
           },
         ],
       },
@@ -165,6 +186,36 @@ const registry = {
     variables: { message: { type: "string", maxLength: 64 } },
     approval: "none",
   },
+  gated: {
+    source: {
+      type: "archives",
+      bucket: BUCKET,
+      key: "stacks/gated/stack.tar.gz",
+      path: ".",
+    },
+    terraform: { version: ">= 1.15.0" },
+    executor: "local",
+    maxTimeout: "10m",
+    queueTimeout: "5m",
+    target: {
+      accountId: "000000000000",
+      region: "us-east-1",
+      roleArn: "arn:aws:iam::000000000000:role/seifert/standalone-test/target",
+    },
+    planAccess: {
+      roleArn: "arn:aws:iam::000000000000:role/seifert/standalone-test/plan",
+    },
+    variables: { message: { type: "string", maxLength: 64 } },
+    approval: {
+      timeout: "1h",
+      stages: [
+        {
+          name: "owners",
+          obligations: [{ id: "owners", scope: "all", require: { human: 1 } }],
+        },
+      ],
+    },
+  },
 };
 
 /** A ustar archive of regular files (no directories needed: the extractor creates them). */
@@ -192,9 +243,13 @@ function tarGz(files: Record<string, string>): Uint8Array {
   return gzipSync(Buffer.concat(blocks));
 }
 
-async function putStack(standalone: Standalone, message = "hello") {
-  const address = `${standalone.servicesUrl}/_state/demo`;
-  const directory = join(standalone.archives, BUCKET, "stacks/demo");
+async function putStack(
+  standalone: Standalone,
+  message = "hello",
+  stack = "demo",
+) {
+  const address = `${standalone.servicesUrl}/_state/${stack}`;
+  const directory = join(standalone.archives, BUCKET, `stacks/${stack}`);
   await mkdir(directory, { recursive: true });
   await writeFile(
     join(directory, "stack.tar.gz"),
@@ -228,11 +283,12 @@ async function call(
   method: string,
   path: string,
   body?: unknown,
+  claims: Record<string, unknown> = {},
 ): Promise<{ status: number; body: Answer }> {
   const response = await fetch(`${standalone.url}${path}`, {
     method,
     headers: {
-      authorization: `Bearer ${await token()}`,
+      authorization: `Bearer ${await token(claims)}`,
       ...(body === undefined ? {} : { "content-type": "application/json" }),
     },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -296,6 +352,105 @@ async function planAndApply(standalone: Standalone, timeoutMs: number) {
   return { plan, applied };
 }
 
+const REQUESTER = { repository_id: "1", actor_type: "human" };
+const APPROVER = { repository_id: "2", actor_type: "human" };
+
+/** The gated stack: the plan waits for one human approval that is not the requester's. */
+async function planApproveApply(standalone: Standalone, timeoutMs: number) {
+  const submitted = await call(
+    standalone,
+    "POST",
+    "/v1/stacks/gated/jobs",
+    { kind: "plan", variables: { message: "approved" } },
+    REQUESTER,
+  );
+  expect(submitted.status, JSON.stringify(submitted.body)).toBe(201);
+  const jobId = submitted.body.job.id;
+  const end = Date.now() + timeoutMs;
+  let waiting: Answer;
+  for (;;) {
+    waiting = (
+      await call(standalone, "GET", `/v1/jobs/${jobId}`, undefined, REQUESTER)
+    ).body;
+    if (waiting.job?.gate?.stages?.owners !== undefined) break;
+    if (
+      ["FAILED", "PRECONDITION_FAILED", "TIMED_OUT"].includes(
+        waiting.job?.status,
+      ) ||
+      Date.now() > end
+    )
+      throw new Error(
+        `job ${jobId} did not reach the gate: ${JSON.stringify(waiting)}`,
+      );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  expect(waiting.job.status).toBe("AWAITING_APPROVAL");
+  const planId = waiting.job.planId;
+  const shown = await call(
+    standalone,
+    "GET",
+    `/v1/plans/${planId}/approval`,
+    undefined,
+    REQUESTER,
+  );
+  expect(shown.status, JSON.stringify(shown.body)).toBe(200);
+  expect(shown.body.evaluation.state).toBe("pending");
+  const decision = {
+    decision: "approve",
+    obligations: ["owners"],
+    planSha256: shown.body.plan.sha256,
+    fingerprints: {
+      owners: shown.body.plan.obligationFingerprints.owners ?? null,
+    },
+  };
+  const own = await call(
+    standalone,
+    "POST",
+    `/v1/plans/${planId}/decisions`,
+    decision,
+    REQUESTER,
+  );
+  expect(own.status, JSON.stringify(own.body)).toBe(403);
+  expect(own.body.error.issues[0].message).toMatch(/separation of duties/);
+  // Still waiting: nothing counted.
+  expect(
+    (await call(standalone, "GET", `/v1/jobs/${jobId}`, undefined, REQUESTER))
+      .body.job.status,
+  ).toBe("AWAITING_APPROVAL");
+  const approved = await call(
+    standalone,
+    "POST",
+    `/v1/plans/${planId}/decisions`,
+    decision,
+    APPROVER,
+  );
+  expect(approved.status, JSON.stringify(approved.body)).toBe(201);
+  expect(approved.body.evaluation.state).toBe("met");
+  const plan = await until(
+    standalone,
+    jobId,
+    ["ARMED", "FAILED", "APPROVAL_EXPIRED"],
+    timeoutMs,
+  );
+  expect(plan.job.status, JSON.stringify(plan)).toBe("ARMED");
+  const apply = await call(
+    standalone,
+    "POST",
+    "/v1/stacks/gated/jobs",
+    { kind: "apply", planId },
+    APPROVER,
+  );
+  expect(apply.status, JSON.stringify(apply.body)).toBe(201);
+  const applied = await until(
+    standalone,
+    apply.body.job.id,
+    ["SUCCEEDED", "FAILED", "PRECONDITION_FAILED", "TIMED_OUT"],
+    timeoutMs,
+  );
+  expect(applied.job.status, JSON.stringify(applied)).toBe("SUCCEEDED");
+  return { plan, applied };
+}
+
 async function stateDirectory() {
   const dir = await mkdtemp(join(tmpdir(), "seifert-standalone-"));
   scratch.push(dir);
@@ -342,6 +497,29 @@ describe("the standalone platform", () => {
       expect(executor.runs.size).toBe(2);
       // The source was pinned through the archive server: a version, not a key alone.
       expect(applied.job.source?.versionId).toMatch(/^[0-9a-f]{64}$/);
+    } finally {
+      await standalone.close();
+    }
+  });
+
+  it("waits for an approval that is not the requester's, then applies (daemon-free)", async () => {
+    const state = await stateDirectory();
+    const journals = openStore({ path: join(state, "store.sqlite") });
+    const executor = new ScriptedExecutor(
+      (jobId) => journals.runnerJournal(jobId),
+      reportingRunner(),
+    );
+    const standalone = await startStandalone({
+      deployment: deploymentOf(state),
+      registry,
+      terraformVersion: "1.15.8",
+      environment: { SEIFERT_TEST_VAULT_KEY: KEY },
+      executors: { local: executor },
+    });
+    try {
+      await putStack(standalone, "approved", "gated");
+      const { applied } = await planApproveApply(standalone, 10_000);
+      expect(applied.runner.reports.apply?.status).toBe("SUCCEEDED");
     } finally {
       await standalone.close();
     }
@@ -398,6 +576,24 @@ describe("the standalone platform", () => {
           outputs: { message: { value: string } };
         };
         expect(parsed.outputs.message.value).toBe("from the API");
+        // The gated stack: one human approval, never the requester's.
+        await putStack(standalone, "approved", "gated");
+        const gated = await planApproveApply(standalone, 120_000).catch(
+          (error) => {
+            throw new Error(`${error.message}\n${lines.join("\n")}`);
+          },
+        );
+        expect(gated.plan.runner.reports.plan?.status).toBe("PLANNED");
+        const gatedState = await fetch(
+          `${standalone.servicesUrl}/_state/gated`,
+        );
+        expect(
+          (
+            (await gatedState.json()) as {
+              outputs: { message: { value: string } };
+            }
+          ).outputs.message.value,
+        ).toBe("approved");
       } finally {
         await standalone.close();
       }
