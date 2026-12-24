@@ -4,19 +4,10 @@
   Notifier and AuditArchive are done); managed reviewers named in an obligation's `reviewers` (refused until then).
 - Later: multipart uploads in `blob-s3` for objects over one `PutObject` (`maxObjectBytes`, 256 MiB by default);
   KMS throttling (`ThrottlingException`) is not in `aws-signing`'s retry codes for `kms` and `ecs`.
-- S8: the vault context requires `jobId` (the runner's decrypt is scoped by it), but credential records are per plan
-  (`CRED#<planId>#<slot>`) and may be supplied before the apply job exists; decide the credentials context then.
 - S10: the directory resolver for groups (Google Directory, Okta, Entra Graph), plugged in before grants and
   actors are matched in `http/auth.ts`; recent-authentication checks for approve, reject, unlock and cancel.
 - Later: minting Seifert tokens (the token issuer for machine clients); the claim set is fixed in
   `seifertTokenClaimsSchema`.
-- S8: the multi-slot credential mechanism. Chosen (2026-12-23), pending verification: per-slot loopback IMDS endpoints
-  selected by named profiles (ARCHITECTURE.md, "Runner"). Verify against the real AWS provider first: a profile's
-  `ec2_metadata_service_endpoint` is honoured, `skip_metadata_api_check` and a missing profile fail closed. Until
-  then the runner refuses stacks with more than one slot (`stack.credentials.slots`). Also compare the provider's
-  own `ec2_metadata_service_endpoint` argument.
-- S8: delete a plan's credential records on staleness, completion, rejection and cancellation (the scheduler has
-  `TODO(S8)` where the slot IDs are needed); armed applies waiting for the lease until their credentials' deadline.
 - S10: secondary indexes for cross-stack listings (my queue, jobs by principal), if the dashboard needs them.
 - Later (decided 2026-12-23): generators as a separate executor run with no cloud credentials beyond writing its own
   artifact prefix; the plan job takes the generated root checked by its digest. Package errtraq (its packages and
@@ -25,7 +16,6 @@
 - Later: recover locals in the source scan, so `config-graph` need not treat each module's locals as one opaque node.
 - Later: follow provider configurations in `config-graph` (plan JSON `configuration.provider_config` and each
   resource's `provider_config_key`); today the exclusion verification round catches a dependency missed that way.
-- S8: applies of stacks with credential slots (refused at `stacks.<name>.credentials.slots` by the API until then).
 - Later: `states` and `ecs` throttling codes in `aws-signing`'s retries (Step Functions `ThrottlingException`).
 
 - S10: check the `aws-verified-access` preset against the AWS documentation and a real Verified Access instance (the
@@ -65,3 +55,18 @@
   role; EventBridge `PutEvents` with the `events:source` condition; S3 conditional `PutObject` (`If-None-Match: *`)
   with `x-amz-checksum-sha256` on an Object Lock bucket with default retention; the GitHub commit status API with an
   App installation token limited to `statuses: write`.
+- Not verified (needs AWS, S8): STS `GetCallerIdentity` and the trial `AssumeRole` (session tags, `SourceIdentity`,
+  15 minutes) with real Identity Center session credentials; the assumed-role ARN layout of `AWSReservedSSO_*` roles
+  and their session names in a real Identity Center; the `kms-vault` key policy's two deny statements (decrypt
+  allowed by `jobId` or by `planId` with `purpose` `credentials`) and the `${aws:PrincipalTag/seifert:plan}`
+  variable in KMS; the `target-roles` slot role trust (account roots as principals with `aws:PrincipalArn`
+  patterns, the deny of Seifert's roles); the Identity Center portal's `GetRoleCredentials` answer the CLI reads.
+  The AWS provider side of the slot mechanism was verified offline (`scripts/verify-imds-slots.mjs`).
+- S10: dashboard drop codes the CLI redeems, and opt-in pasting per stack (`TODO(S10)` in `http/api.ts`); slot
+  expiry countdowns in the approval view.
+- Later: renewing an armed plan's lent credentials (an armed plan takes none today); disarming.
+- Later: `role_arn` / `source_profile` profiles and static session keys with an explicit expiry in the CLI's
+  credential chain (refused today; `aws configure export-credentials --format env` is the way around).
+- Later: assume mode slots and caller-identity checks on the standalone platform (its runner has no STS endpoint).
+- Later: read slots filled by the requester for plans in sensitive accounts (plans use `planRoleArn` or
+  `planAccess` today).

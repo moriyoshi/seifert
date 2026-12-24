@@ -29,7 +29,8 @@
  *   to one of the plan's slots, while its job awaits approval or credentials. They are validated
  *   (`CredentialVerifier`: the caller identity in the slot's account, the principal binding, a
  *   trial `AssumeRole` in assume mode, the expiry), encrypted (`credentialsContext`: the API can
- *   encrypt, never decrypt) and stored; the gate's wait is resumed.
+ *   encrypt, never decrypt) and stored; the gate's wait is resumed. TODO(S10): dashboard drop
+ *   codes that the CLI redeems (and opt-in pasting), so secrets never pass through the browser.
  *
  * Errors name the reason (`errorResponseSchema`); `403` when no grant allows the request.
  */

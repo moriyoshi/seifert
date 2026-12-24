@@ -158,11 +158,14 @@ with a `MemoryOrchestrator`).
   `purpose` (`source-token`, `credentials`), `planId`, `slot`, `principal`; `jobId` and `purpose` are required,
   because the runner's decrypt is scoped by `jobId`. Plaintexts are at most 4096 bytes (KMS `Encrypt`; there is no
   envelope encryption). A context mismatch, a tampered ciphertext or another key is `denied`. The source token's
-  context is `{ jobId, purpose: source-token }` (`sourceTokenContext`).
+  context is `{ jobId, purpose: source-token }` (`sourceTokenContext`); lent credentials' is `{ jobId: <the plan
+  job's ID>, purpose: credentials, planId, slot, principal }` (`credentialsContext`, S8, see [Approver-supplied
+  credentials](#approver-supplied-credentials)).
   - `vault-kms`: KMS `Encrypt` / `Decrypt` (the key named on decrypt too) with the context, and `GenerateMac`
     (`HMAC_SHA_256`) on a separate `HMAC_256` key. Module `kms-vault`: `encrypt` (api, dashboard, steps) needs a
-    `jobId` and only known context keys; `decrypt` (runner) needs `kms:EncryptionContext:jobId` equal to the
-    session's `seifert:job` tag; `mac` (runner, requirement row `vault runner mac`). The key policy also denies every
+    `jobId`, a known `purpose` and only known context keys; `decrypt` (runner) needs `kms:EncryptionContext:jobId`
+    equal to the session's `seifert:job` tag, or (S8) `purpose` `credentials` and `kms:EncryptionContext:planId`
+    equal to its `seifert:plan` tag; `mac` (runner, requirement row `vault runner mac`). The key policy also denies every
     decrypt outside the caller's own job tag, so no identity policy can let the API decrypt, and denies decrypt and
     MAC to every role but the runner's job role, named `<deployment>-runner-job` (`runner_role_suffixes`; by name,
     since the job role holds the vault's policies and an ARN input would make the two modules depend on each other).
@@ -264,9 +267,8 @@ with a `MemoryOrchestrator`).
   schemas; errors are `{ error: { code, message, issues?, jobId? } }`, 403 when no grant allows the request (also
   for an unknown stack, so stack names do not leak). A timeout is `min(request, stack.maxTimeout)`.
   `requireSourceShaClaim` is checked when an `apply` or `auto` job is accepted (the pinned commit must be the token's
-  `sha`). Stacks with credential slots (`apply`, `auto`) are refused with 422 at `stacks.<name>.credentials.slots`
-  until S8 (approval policies are enforced since S7). A job whose workflow cannot be started is cancelled (503 with
-  its ID). S7 adds `GET /v1/plans/{planId}/approval` and `POST /v1/plans/{planId}/decisions` (see
+  `sha`). Applies of stacks with credential slots need every slot filled (S8; `credentials-missing`, 409). A job whose
+  workflow cannot be started is cancelled (503 with its ID). S7 adds `GET /v1/plans/{planId}/approval` and `POST /v1/plans/{planId}/decisions` (see
   [The gate (S7)](#the-gate-s7)), and the submission fields `carryOverFrom` and `tags`.
 - **Idempotency.** A client may send `Idempotency-Key`. The job ID is then derived from the requester's canonical
   ID, the stack and the key (`k` and 40 hex digits of a SHA-256), the job records the request's digest, and a
@@ -409,16 +411,16 @@ prod-network:
   plans: serialize                 # | parallel | coalesce
 ```
 
-`core/stack-registry.ts` parses entries (S4): names follow the DNS-label rule above, durations are a whole number
-of `s`, `m`, `h` or `d` (`queueTimeout` defaults to `1h`), `terraform.version` must parse and allow the runner image's
-Terraform, `executor` must name a deployment executor whose `maxTimeoutSec` covers `maxTimeout`, at most one
-credential slot is allowed until S8, and `variables` declare `type` (`string`, `number`, `bool`) with optional
-`pattern` (matched in full), `enum`, `minimum`, `maximum` and `maxLength` (default 1024). A request may set only
-declared variables; the scheduler checks them at submission and the runner again. `source` and `generator` are
-parsed by `core/sources.ts` (S5, see [Sources](#sources)). `approval` is required: `none` or a policy object, and
-an entry without it is refused at `stacks.<name>.approval` (S6c); the policy is parsed by `core/approval-policy.ts`
-(S7, issues at `stacks.<name>.approval.<path>`), and an obligation named by `providers.allow[].requireObligation` or
-`provisioners.allow[].requireObligation` must exist in it. The slot fields beyond `id` are opaque until S8.
+`core/stack-registry.ts` parses entries (S4): names follow the DNS-label rule above, durations are a whole number of
+`s`, `m`, `h` or `d` (`queueTimeout` defaults to `1h`), `terraform.version` must parse and allow the runner image's
+Terraform, `executor` must name a deployment executor whose `maxTimeoutSec` covers `maxTimeout`, credential slots are
+parsed as in [Approver-supplied credentials](#approver-supplied-credentials) (S8, at most 8), and `variables` declare
+`type` (`string`, `number`, `bool`) with optional `pattern` (matched in full), `enum`, `minimum`, `maximum` and
+`maxLength` (default 1024). A request may set only declared variables; the scheduler checks them at submission and the
+runner again. `source` and `generator` are parsed by `core/sources.ts` (S5, see [Sources](#sources)). `approval` is
+required: `none` or a policy object, and an entry without it is refused at `stacks.<name>.approval` (S6c); the policy
+is parsed by `core/approval-policy.ts` (S7, issues at `stacks.<name>.approval.<path>`), and an obligation named by
+`providers.allow[].requireObligation` or `provisioners.allow[].requireObligation` must exist in it.
 
 - `source.type` is a key of the deployment's `sources`; that selection's manifest (`capabilities.sourceKind`) decides
   the kind. Without the deployment (`RegistryOptions.sources` absent) the type must itself be `github` or `s3`.
@@ -542,7 +544,7 @@ DynamoDB, single table:
 | Stack state | `STACK#<name>` / `STATE` | `NEEDS_ATTENTION`, last applied SHA, excluded-changes count |
 | Plan | `PLAN#<id>` | Hashes, change-set and per-obligation fingerprints, tier, obligations, approval state, `valid` |
 | Approval | `APPROVAL#<decisionId>` | Append-only decision records |
-| Credential | `CRED#<planId>#<slot>` | Vault ciphertext, principal, caller ARN, expiry; TTL at expiry |
+| Credential | `CRED#<planId>#<slot>` | Vault ciphertext, plan job, principal, caller ARN, mode, account, expiry; TTL at expiry |
 | Audit | `AUDIT#<stack>` / `<ts>#<id>` | Append-only, exported to S3 with Object Lock |
 | Runner records | `RUN#<jobId>` / `P#…`, `W#…`, `A#<name>`, `REPORT` | The runner's progress, warnings, artifact pointers and report |
 | Valid-plan index | `STACK#<name>` / `PLAN#<planId>` | The stack's plans in state `valid`, for staleness |
@@ -687,7 +689,9 @@ Killing Terraform mid-apply can leave the state lock held and the state unwritte
 effectiveTimeout = min(request.timeout, stack.maxTimeout, executor.maxTimeout, minOverSlots(credentialExpiry) - now - margin)
 ```
 
-`queueTimeout` bounds the time spent waiting for the lease. `-lock-timeout` is passed to Terraform.
+`queueTimeout` bounds the time spent waiting for the lease. `-lock-timeout` is passed to Terraform. The credential
+term (S8) is applied when an apply takes the lease, with `margin` = 5 minutes (`CREDENTIAL_MARGIN_MS`); an armed
+apply waits for the lease only until its slots' deadline (see [Credential slots (S8)](#credential-slots-s8)).
 
 | Executor | Max runtime | Native hard limit | Notes |
 |---|---|---|---|
@@ -840,7 +844,11 @@ exclusion, upload artifacts; or, for an apply: fetch, verify the plan hash, re-c
   it needs (`JobRecord.run`: the stack's registry entry, an apply phase's plan record, the encrypted source token).
   Plan files go to `plans/<planId>/plan.bin` and `plan.json`, everything else to `jobs/<jobId>/<phase>-<name>`.
 - **Pre-init identity check (S6b).** `GetCallerIdentity` with the plan or target session, through STS in the stack's
-  region (so a disabled region fails), must answer the stack's `target.accountId`.
+  region (so a disabled region fails), must answer the stack's `target.accountId`; with slots (S8), each slot's
+  session must answer the slot's `accountId`.
+- **Scratch paths are short** (`<work root>/j-XXXXXX/scratch/t` as Terraform's `TMPDIR`, found in S8): go-plugin's
+  unix sockets live in `TMPDIR`, and socket paths are capped at 104 (macOS) or 108 (Linux) bytes, which a job ID of
+  up to 128 characters in the directory name could exceed.
 
 - **Deadline supervisor.** Owns the Terraform child process (spawned in its own process group) and the soft and hard
   deadlines. It is covered by a contract test with a fake `terraform` that ignores SIGINT. A cancellation (SIGTERM to
@@ -865,13 +873,14 @@ exclusion, upload artifacts; or, for an apply: fetch, verify the plan hash, re-c
     so configuration cannot call the endpoint itself.
   - Terraform's environment is built from an allow-list, not by stripping the runner's: only egress proxy and TLS
     trust variables are inherited, and everything else (`PATH` set to the terraform binary's directory, `HOME`,
-    `TMPDIR`, `TF_IN_AUTOMATION`, `TF_INPUT=0`, `CHECKPOINT_DISABLE`, the endpoint variables, the region,
-    `AWS_EC2_METADATA_DISABLED`, shared AWS files pointed at `/dev/null`) is set by the runner. So the runner's own
+    `TMPDIR`, `TF_IN_AUTOMATION`, `TF_INPUT=0`, `CHECKPOINT_DISABLE`, the endpoint variables, the region, the shared
+    credentials file pointed at `/dev/null`; without slots `AWS_EC2_METADATA_DISABLED=true` and the shared config file
+    at `/dev/null`, with slots the slots' config file and `AWS_PROFILE`, and IMDS left enabled) is set by the runner. So the runner's own
     credentials (the Lambda function role's `AWS_*` variables, the ECS task-role URI, CodeBuild's variables) never
     reach Terraform, and a final check refuses any `AWS_*`, `ECS_CONTAINER_METADATA_*`, Lambda, CodeBuild, `TF_*`
     (`TF_LOG`, `TF_CLI_ARGS`, `TF_VAR_*`) or `SEIFERT_*` variable the runner did not set.
-  - **Several credential slots: planned design, confirmed in S8** (S3 implements one slot; a stack with more is
-    refused at `stack.credentials.slots`). Each provider alias would need its own credentials, and the options are:
+  - **Several credential slots: verified and implemented in S8.** Each provider alias needs its own credentials; the
+    options considered were:
     - Per-slot container endpoints: impossible, `AWS_CONTAINER_CREDENTIALS_FULL_URI` is one variable for every
       provider process.
     - `credential_process` per profile: the AWS SDK for Go v2 (which the AWS provider uses) runs the command as
@@ -882,27 +891,41 @@ exclusion, upload artifacts; or, for an apply: fetch, verify the plan hash, re-c
       `aws_s3_object` could carry them out to any bucket; redaction only catches verbatim copies. Rejected.
     - Provider `assume_role` from one base identity: slot roles trust only human principals and each slot has its own
       approver, so there is no single base. Rejected.
-    - **Chosen (pending verification in S8): per-slot loopback IMDS endpoints selected by named profiles.** The runner writes a shared config
-      file (`AWS_CONFIG_FILE`) with one `[profile seifert-slot-<id>]` per slot holding only
-      `ec2_metadata_service_endpoint = http://127.0.0.1:<port>/` (no secrets on disk), serves each slot's session on
-      its own port with the IMDSv2 protocol (a `PUT` with `X-aws-ec2-metadata-token-ttl-seconds` for a session token,
-      then `GET` with `X-aws-ec2-metadata-token`), sets `AWS_PROFILE` to the default slot, and sets no container
-      variables (the SDK prefers them to IMDS for every profile). Provider aliases name their slot with `profile`.
-      Like the container endpoint, configuration can read the URLs but cannot send the required headers. To verify
-      before adopting it (S8, it needs the AWS provider and so the network): that the provider's credential chain
-      honours a profile's `ec2_metadata_service_endpoint`, that `skip_metadata_api_check` or a missing profile fails
-      closed, and the redaction of every slot's values. Also compare the provider's own `ec2_metadata_service_endpoint`
-      argument as an alternative to the profile key. If verification fails, S8 stops and reports instead of falling back.
+    - **Chosen and verified (2026-12-25): per-slot loopback IMDS endpoints selected by named profiles.** The runner
+      writes a shared config file (`AWS_CONFIG_FILE`, in the job's scratch directory, mode 0600) with one
+      `[profile seifert-slot-<id>]` per slot holding only `ec2_metadata_service_endpoint = http://127.0.0.1:<port>/`
+      (no secrets on disk), serves each slot's session on its own port with the IMDSv2 protocol (a `PUT
+      /latest/api/token` with `X-aws-ec2-metadata-token-ttl-seconds` for a session token, answered with the TTL
+      header, then `GET .../iam/security-credentials/` and `.../seifert-slot-<id>` with `X-aws-ec2-metadata-token`;
+      no IMDSv1, `X-Forwarded-For` refused), sets `AWS_PROFILE` to the first slot (registry order) for the default
+      provider, sets no container variables and leaves `AWS_EC2_METADATA_DISABLED` unset. Provider aliases name their
+      slot with `profile`. Configuration can read the file and so the ports, but cannot send the required headers.
+      `imds-endpoint.ts`; a stack without slots keeps the container endpoint.
+    - **Verification** (`scripts/verify-imds-slots.mjs`, hashicorp/aws 6.75.0, Terraform 1.15.8, local fakes only;
+      repeated through the runner's own code by the opt-in `real-provider.test.ts`): (a) each alias's profile
+      endpoint is honoured (STS saw exactly the two slots' access key IDs, and each alias's account); (b) a profile
+      missing from the file, as an alias's `profile` or as `AWS_PROFILE`, fails the plan (`failed to get shared
+      config profile`) with no STS request; (c) `skip_metadata_api_check = true` fails (`No valid credential sources
+      found`) without contacting any endpoint; (d) as controls, container variables and a shared credentials file
+      with the profile's static keys both take precedence over the profile's endpoint, and
+      `AWS_EC2_METADATA_DISABLED=true` disables it, so the runner sets none of them. (e) The provider's own
+      `ec2_metadata_service_endpoint` argument works as well and overrides a profile's; it is not used: the profile
+      key keeps the choice of endpoint with the runner. That configuration can point an alias at another slot or at
+      an endpoint of its own is not a new exposure: it can name any slot's profile, or give a provider its own keys,
+      anyway; slots separate approvers' credentials from each other's mistakes, not from the approved configuration.
 - **Redaction.** Output and artifacts are scanned for credential patterns and known secret values; a match aborts the
   job. `TF_LOG` is forced off. The patterns are AWS access key IDs (`AKIA`, `ASIA`; not the non-secret unique IDs such
   as `AROA`), AWS secret keys next to their name, and GitHub tokens; the known values are every credential the
-  endpoint served (registered before it is served), the endpoint's token and the source token, raw and JSON-escaped.
+  endpoint or any slot endpoint served (registered before it is served), the endpoint's token, every IMDS session
+  token issued, the lent credentials behind each slot, and the source token, raw and JSON-escaped.
   Streams hold back their last characters until the next chunk shows they cannot start a match, so a secret split
   across chunks is caught before any of it is logged; a match stops Terraform gracefully and withholds the rest of
   its output. PEM private keys are not matched by default, because `tls_private_key` keeps them in state and the plan
   JSON carries prior state. `plan.bin` is not scanned (it is compressed); its JSON rendering is.
-- **Target access.** For plans, the runner assumes the stack's read-only `planAccess` role. For applies, it assumes the
-  target role, or uses approver-lent credentials through the slots. Every session sets `SourceIdentity` to the
+- **Target access.** For plans, the runner assumes the stack's read-only `planAccess` role (and, for a stack with
+  slots, serves each slot a read-only session: its `planRoleArn`, else `planAccess`). For applies, it assumes the
+  target role, or, for a stack with slots, uses approver-lent credentials through the slots (the target role is then
+  only the force-unlock job's). Every session sets `SourceIdentity` to the
   requester's (or approver's) canonical principal and tags `seifert:job`, `seifert:stack`, `seifert:plan`.
 
 ## Approvals
@@ -1039,7 +1062,8 @@ supported and is refused as an unknown policy key.)
   records the carry-over links once, opens stages in order as the evaluator asks (one write per stage, with a
   `stage.opened` event) and ends with `approval.met` (then `credentials.met` without slots: ARMED; an `auto` job
   queues its apply), `approval.rejected` (REJECTED), `approval.expired` (APPROVAL_EXPIRED) or, when the plan went
-  stale meanwhile, `stale`. A stack with slots stays AWAITING_CREDENTIALS until S8. While pending, the workflow waits
+  stale meanwhile, `stale`. A stack with slots then waits in AWAITING_CREDENTIALS (S8, see [Approver-supplied
+  credentials](#approver-supplied-credentials)). While pending, the workflow waits
   in **GateWait**: the step receives the task token, stores it on the job (`gate.token`) and then checks for a
   decision it has not announced or a result the gate would act on, and resumes its own wait if so (the `steps` role
   holds `orchestrator` `signal` for that), so a decision recorded while the token was not stored is never missed.
@@ -1106,8 +1130,10 @@ credentials:
   applies need `direct` mode.
 - **Validation at submission:** `sts:GetCallerIdentity` (account must match), principal binding (the caller ARN must map
   to the approver's canonical principal), a trial `AssumeRole` in `assume` mode, and the expiry check.
-- **Storage:** the vault encrypts with KMS under the context `{jobId, planId, slot, principal}`. The key policy lets only
-  the runner role decrypt, with the condition `kms:EncryptionContext:jobId == ${aws:PrincipalTag/seifert:job}`. The API
+- **Storage:** the vault encrypts with KMS under the context `{jobId, planId, slot, principal}`, `jobId` being the plan
+  job's (S8). The key policy lets only the runner role decrypt, with the condition `kms:EncryptionContext:jobId ==
+  ${aws:PrincipalTag/seifert:job}`, or (S8) `kms:EncryptionContext:planId == ${aws:PrincipalTag/seifert:plan}` for
+  `purpose` `credentials`. The API
   can encrypt but never decrypt. Records carry a TTL at the credential's expiry and are deleted on completion, rejection,
   withdrawal, staleness or cancellation.
 - **Supplying credentials:** the CLI (`seifert approve --with-credentials`) through the AWS SDK credential chain, or a
@@ -1116,6 +1142,74 @@ credentials:
 - **Plans** use the stack's standing read-only role by default. Read slots filled by the requester are an option for
   sensitive accounts.
 - **Later:** session policies derived from the plan (a coarse deny of untouched services) as a further reduction.
+
+### Credential slots (S8)
+
+`core/credential-slots.ts`, `core/stack-registry.ts` (`credentialSlotSchema`), `core/scheduler.ts`
+(`supplyCredentials`, deletions, the lease wait), `core/workflow.ts` (the gate), `http/api.ts`, `runner/imds-endpoint.ts`
+and `wiring.ts`, the CLI's `approve --with-credentials` and `lend`, `aws-signing/sts.ts`, modules `target-roles` and
+`kms-vault`. Decided in S8 where the above was silent:
+
+- **Slot schema.** `id`, `accountId`, `mode` (`assume` needs a `roleArn` in the slot's account; `direct` has none),
+  `planRoleArn` (the read-only role a plan's slot profile serves, at the job role's path in the slot's account;
+  required when the slot's account is not the stack's, else `planAccess` serves it), `suppliedBy.obligations`
+  (required with an approval policy and naming its obligations; refused with `approval: none`), `actor` (`human`, the
+  default, or `workload`; never `ai`), `principalBinding` (required: there is no default) and `minRemaining` (30m by
+  default, at least 10m). At most 8 slots. `credentials.timeout` (24h by default) bounds the wait for them.
+- **`assume` mode and `maxTimeout`.** A stack whose `maxTimeout` exceeds 1 hour is refused at
+  `stacks.<name>.credentials.slots.<i>.mode` for an `assume` mode slot (role chaining caps the session), not clamped.
+- **Principal binding.** `identity-center`: the caller is an assumed-role session of an `AWSReservedSSO_<set>_<16
+  hex>` role; its session name (the Identity Center user name) maps to a canonical ID by `canonicalId`: `{ type:
+  email }` (the string `identity-center` is this form; NFC-normalized and lowercased like a token's email) or `{
+  type: prefix, prefix }` (`<prefix><name>`, never `email:`); `permissionSets` narrows the accepted sets. This
+  trusts the Identity Center directory's user names. `mapping`: canonical IDs to exact caller ARNs (in the slot's
+  account). Root credentials never bind. The bound ID must be the supplier's token's `canonicalId`.
+- **Suppliers.** The `credentials:supply` scope on the stack (it is not implied by `plan:approve`), the slot's actor,
+  and eligibility (the evaluator's: grants, actor, separation of duties) for one of `suppliedBy`'s obligations; with
+  `approval: none` any principal with the scope and the actor. Eligibility, not an approval decision, so a slot is
+  never unfillable when its obligation does not apply to a plan.
+- **What is lent.** Temporary credentials only (`ASIA` key, session token, expiry); long-lived keys are refused. The
+  expiry is the supplier's statement (STS does not tell another caller when a session ends), at most 36 hours away
+  and at least `minRemaining`.
+- **Validation at submission** (`POST /v1/plans/{planId}/credentials`): STS `GetCallerIdentity` in the stack's region
+  (account equal to the slot's), the binding, a trial `AssumeRole` in assume mode with the parameters the runner will
+  use (the approver's `SourceIdentity`, the three session tags with the plan job's ID as `seifert:job`, 15 minutes),
+  the expiry. STS refusals reach the client by code only. The platforms supply the verifier (aws: STS over fetch and
+  SigV4; standalone: `sts.endpoint`, else supplies are refused).
+- **Vault context.** `{ jobId: <plan job's ID>, purpose: credentials, planId, slot, principal }`: the apply job may
+  not exist when credentials are lent (an `auto` job is its own plan job). The key policy and the runner's grant let
+  the job role decrypt when the context's `jobId` is its `seifert:job` tag, or when `purpose` is `credentials` and
+  `planId` is its `seifert:plan` tag; every other decrypt is denied by two key-policy statements (no OR in one
+  condition block). The API encrypts only.
+- **When.** Credentials are accepted while the plan job is `AWAITING_APPROVAL` or `AWAITING_CREDENTIALS`, written in
+  one transaction that also moves the plan job's version, so a concurrent rejection or staleness (which deletes the
+  records) cannot leave one behind; a new supply replaces the slot's record; an armed plan takes none (renewal is
+  Later).
+- **Arming.** The gate (`AWAITING_CREDENTIALS`) arms when every slot holds a record of its mode, account and plan job
+  that lasts `minRemaining`, and records the slots' `deadline` (the first `expiresAt - minRemaining`) and earliest
+  `expiresAt` on the plan job; it ends the wait with `CREDENTIALS_EXPIRED` (`credentials-timeout`) after
+  `credentials.timeout` from approval. An armed plan job of a stack with slots waits in the gate until the deadline
+  and then ends `CREDENTIALS_EXPIRED` unless an apply applied it. An apply copies the deadline at submission (refused
+  `credentials-missing` while a slot is not filled), waits for the lease only until it (`CREDENTIALS_EXPIRED`), and
+  its hard deadline is `min(timeout, expiresAt - now - 5m)` (the margin covers clock skew and the SDK's refresh).
+- **Deletion.** In the transaction of the event that ends their use: any end of an apply phase (one apply per
+  lending), a terminal plan job (rejection, approval or credentials expiry, staleness, cancellation, failure), a
+  withdrawal (the withdrawer's records), the staleness sweep. TTL at expiry remains the backstop.
+- **The runner.** BeforeRun copies each slot's record onto the apply's `JobRecord.run.credentials`; the runner
+  decrypts it under the context above, refuses a slot without one or of another mode or account, and serves it
+  (`direct`), or the session it assumes into the slot role from it (`assume`, `SourceIdentity` the supplier's, the
+  job's tags, re-assumed before it expires). The standalone runner serves `direct` slots only.
+- **Slot roles** (`target-roles`, `slot_roles`): `slot-<id>` at `/seifert-slots/<deployment>/`, off the job role's
+  path, trusting only the given human principals (with their accounts as principals and `aws:PrincipalArn`
+  patterns), with a `SourceIdentity` and the three session tags, and denying every role of the deployment
+  (`<deployment>-*` in the control account, `/seifert/<deployment>/*` anywhere). The aws platform refuses a slot
+  `roleArn` on the job role's path. The approver's own policy must allow `sts:AssumeRole`, `sts:TagSession` and
+  `sts:SetSourceIdentity` on the slot role.
+- **The CLI** (`seifert approve --with-credentials`, `seifert lend <planId> [--slot <id>]... [--profile <p>]`) reads
+  the approver's credentials without an AWS SDK: the environment (with `AWS_CREDENTIAL_EXPIRATION`, as `aws configure
+  export-credentials --format env` prints), else the profile's Identity Center sign-in cached by `aws sso login`
+  (`GetRoleCredentials` from the portal) or its `credential_process`. Static keys and `role_arn` profiles are refused.
+  Without `--slot`, the plan's one unfilled slot. Dashboard drop codes and pasting are S10.
 
 ## Dashboard
 
@@ -1300,5 +1394,8 @@ to destroy its table, its KMS keys and the audit bucket.
 
 - Which identity provider issues human tokens, and where do groups come from?
 - Which IAP fronts the dashboard first: Verified Access or ALB OIDC?
-- Is AWS IAM Identity Center how approvers obtain credentials (this decides principal binding)?
-- Do any stacks routinely apply for longer than an hour (the role-chaining cap in `assume` mode)?
+- Is AWS IAM Identity Center how approvers obtain credentials? S8 implements both bindings (`identity-center` with
+  an email or prefix mapping, and an explicit `mapping`); a slot must name one. Which one deployments use, and
+  whether Identity Center user names are email addresses there, is still open.
+- Do any stacks routinely apply for longer than an hour? Until answered, an `assume` mode slot is refused for a stack
+  whose `maxTimeout` exceeds 1 hour (S8); such stacks need `direct` mode.

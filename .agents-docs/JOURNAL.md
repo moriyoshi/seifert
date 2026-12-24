@@ -896,3 +896,116 @@ The user confirmed the S7 defaults and decisions: API and CLI as the only approv
 named and never alone for a destructive plan, separation of duties by the submitting token's `canonicalId`, no
 checked-in obligations, `workload` principals never counting, withdrawal until arming, the strict reading of
 "destructive", and explicit carry-over. Recorded in ARCHITECTURE.md "Decided (2026-12-25 ...)".
+
+## 2026-12-25 — S8: approver-supplied credentials
+
+Step 0, the multi-slot verification (done first; S8 continued because (a), (b) and (c) held):
+
+- Harness `scripts/verify-imds-slots.mjs` (commit d0492f5): local fake IMDSv2 servers per slot (each with its own
+  fake `ASIA...` keys), a decoy container-credentials endpoint and a fake STS reached through the provider's
+  `endpoints { sts }`; `terraform plan` of roots with provider aliases and `data "aws_caller_identity"`, Terraform's
+  environment built from nothing as the runner does. Which credentials an alias used is read from the SigV4 access
+  key IDs in the fake STS's log. No cloud account.
+- Command: `node scripts/verify-imds-slots.mjs .agents-workspace/tmp/tf/plugin-cache /opt/homebrew/bin/terraform`
+  (hashicorp/aws 6.75.0 from the S6a plugin cache, used as a filesystem mirror; Terraform 1.15.8 darwin_arm64).
+  9 of 9, exit 0, run three times:
+  - (a) `profile = "seifert-slot-a"` / `"seifert-slot-b"` aliases and the default provider (`AWS_PROFILE` =
+    `seifert-slot-a`): exit 0, accounts 111111111111, 222222222222, 111111111111; STS saw exactly the two slots' keys;
+    the container decoy was never contacted.
+  - (b) an alias naming a profile missing from the file: exit 1, `failed to get shared config profile,
+    seifert-slot-c`, no STS request; the same for `AWS_PROFILE` naming a missing profile.
+  - (c) `skip_metadata_api_check = true` on an alias: exit 1, `No valid credential sources found`, no request to any
+    endpoint.
+  - (d) controls: with the container variables set, the decoy's keys are used even for a profile with an endpoint;
+    a shared credentials file holding the profile's static keys wins as well; `AWS_EC2_METADATA_DISABLED=true`
+    disables the endpoints (exit 1). So the runner sets none of them for slots, and the credentials file stays
+    `/dev/null`.
+  - (e) the provider argument `ec2_metadata_service_endpoint` works without a profile and overrides a profile's
+    endpoint when both are set. Not used; assessed as no new exposure (configuration can name any slot's profile, or
+    give a provider its own keys, anyway).
+- Found on the way: go-plugin's unix socket lives in `TMPDIR`; with a long `TMPDIR` the provider failed to start at
+  random (`bind: invalid argument`, the socket path's random suffix varies in length). Socket paths are capped at
+  104 bytes on macOS and 108 on Linux. The runner's job directory carried the job ID (up to 128 characters), so it
+  now uses `<work root>/j-XXXXXX/scratch/t`.
+- Repeated through the runner's own code: `SEIFERT_TEST_AWS_PROVIDER=$PWD/.agents-workspace/tmp/tf/plugin-cache
+  npx vitest run packages/runner/src/real-provider.test.ts` (1 of 1): `runPlanJob` of a two-slot stack, the
+  runner's IMDS endpoints, config file and environment, the real provider: STS saw both slots' keys, the plan JSON
+  shows the three accounts, no served value in the log or plan JSON. The first attempt tripped the scanner because
+  my fake STS put the access key into the ARN it returned: the redaction works on what the provider reports.
+
+Built (commits 779e67c, 561af4d, a686d13, b6e4976 and the docs commit after them):
+
+- `core/credential-slots.ts`: principal bindings (`identity-center`, `mapping`), caller ARN parsing,
+  `lentCredentialsSchema`, `credentialsContext`, `supplierIssues`, `expiryIssue`, `slotsStatus`, the margin, the
+  `CredentialVerifier` port, `sourceIdentityFor`; the registry's `credentialSlotSchema` (several slots) and
+  `credentials.timeout`; `CredentialRecord` and `JobRecord.credentials`; the scheduler's `supplyCredentials`, the
+  apply's credential check, the lease wait's deadline and the timeout clip, deletions; the gate's
+  `AWAITING_CREDENTIALS` and armed waits, GateWait in those states; BeforeRun's `run.credentials`.
+- `http`: `POST /v1/plans/{planId}/credentials`, the approval view's `credentials`, the job view's `credentials`;
+  the refusal of applies with slots is gone.
+- `aws-signing/sts.ts` (Seifert's own, Web-standard): `assumeRole`, `callerIdentity`, `stsVerifier`; the runner's
+  `aws-session.ts` uses it. The platforms wrap it as the API's verifier (aws: STS; standalone: `sts.endpoint`).
+- CLI: `approve --with-credentials`, `lend`, `aws-credentials.ts` (env, Identity Center cache, `credential_process`).
+- Runner: `imds-endpoint.ts`, slot environments, per-slot identity checks, decryption and assume mode sessions.
+- HCL: `target-roles` slot roles, `kms-vault` policies; the aws platform's slot role checks; the example's
+  `prod-network` stack has an assume mode slot.
+
+Decisions where ARCHITECTURE.md was silent (recorded in "Credential slots (S8)" and the sections they touch; the
+ones marked * need the user's confirmation):
+
+- * The vault context binds lent credentials to the plan job's ID; the runner's job role decrypts them through its
+  `seifert:plan` tag for `purpose` `credentials` only (two key-policy deny statements).
+- * `suppliedBy` means eligibility for one of its obligations (grants, actor, separation of duties), not an approval
+  decision; with `approval: none` it is refused and any principal with `credentials:supply` and the slot's actor
+  supplies. `credentials:supply` is a grant of its own.
+- * `principalBinding` is required; `identity-center` maps the session name to `email:<name>` by default, or to
+  `<prefix><name>`, optionally limited to permission sets; `mapping` lists exact ARNs. Root credentials never bind.
+  Whether Identity Center is the approvers' source remains open (ARCHITECTURE.md "Open questions").
+- * An assume mode slot with a stack `maxTimeout` over 1 hour is refused at `credentials.slots.<i>.mode`.
+- * Only temporary credentials are lent; the expiry is the supplier's statement, at most 36 h away.
+- `minRemaining` 30m by default (at least 10m); the deadline is the first `expiresAt - minRemaining`; the apply's
+  hard deadline stays 5 minutes before the earliest expiry; `credentials.timeout` 24h by default from approval.
+- * One apply per lending: any end of an apply phase deletes the plan's records; an armed plan takes no new
+  credentials (renewal is Later) and ends `CREDENTIALS_EXPIRED` at the deadline.
+- Slots get read-only sessions in plans (`planRoleArn`, required for another account, else `planAccess`); the
+  default provider is the first slot; with slots the target role serves only the force-unlock job.
+- A stack without slots keeps the container endpoint (unchanged, verified since S3).
+- Slot roles live at `/seifert-slots/<deployment>/`, off the job role's path, and deny every Seifert role.
+- The STS client moved into `aws-signing` (shared by the runner and the platforms' verifiers).
+- Dashboard drop codes are not built (`TODO(S10)`): cheap enough on the API side, but their issuance belongs to the
+  dashboard and nothing would create one before S10.
+
+Dependencies: none new. `@moriyoshi/seifert-aws-signing` became a workspace dependency of the standalone platform.
+
+Verified:
+
+- `pnpm install --frozen-lockfile`, `pnpm typecheck`, `pnpm lint`, `pnpm build` exit 0; `pnpm test` twice: 79 files
+  (76 passed, 3 skipped), 939 tests passed, 30 skipped, both runs (S7 ended at 908 passed).
+- `SEIFERT_TEST_E2E=1 npx vitest run packages/platforms/standalone`: 5 of 5, about 3 s: the S7 stacks, then a stack
+  with one direct mode slot: AWAITING_CREDENTIALS, the requester's supply 403, the approver's validated against a
+  local fake STS (201), ARMED with the slot's expiry, the real runner's apply serves the decrypted slot on its
+  loopback IMDS endpoint (progress `credentials`), SUCCEEDED, the slot empty again, nothing secret in the runner's
+  output. The daemon-free variant runs in plain `pnpm test`.
+- `SEIFERT_TEST_TERRAFORM=1` real-terraform test passes; the opt-in real-provider test passes (above).
+- Terraform 1.15.8, hashicorp/aws 6.75.0 (plugin cache under `.agents-workspace/tmp`): `terraform test`
+  target-roles 5/5, kms-vault 5/5; `terraform fmt -check -recursive infra` clean; the example root regenerated with
+  `seifert infra generate --vendor` passes `terraform validate` (the api function's environment has
+  `SEIFERT_VAULT_KEY_ID`).
+
+Not verified (no cloud; in TODO.md): real STS with Identity Center sessions (tags, `SourceIdentity`, the ARN
+layout), the KMS key policy's deny pair and `${aws:PrincipalTag/seifert:plan}`, the slot role trust, the Identity
+Center portal's `GetRoleCredentials`; the runner image with slots; Linux socket paths (only macOS was exercised).
+
+Found wrong or underspecified in ARCHITECTURE.md:
+
+- The runner's environment always set `AWS_EC2_METADATA_DISABLED=true` and `AWS_CONFIG_FILE=/dev/null`, which the
+  slot design cannot have: verified that the variable disables the slot endpoints.
+- "The vault encrypts under `{jobId, planId, slot, principal}`" with a `jobId` that does not exist when credentials
+  are lent; and the key policy's single jobId condition could not let the apply's runner decrypt them.
+- Slots in other accounts need read access for plans; nothing said which role a plan's slot profile serves.
+- The trial `AssumeRole` must use the runner's parameters (tags, `SourceIdentity`), so the approver's own policy must
+  allow `sts:TagSession` and `sts:SetSourceIdentity` on the slot role; and the slot role must keep Seifert's roles
+  out explicitly.
+- `suppliedBy`'s meaning (an approval or eligibility), what `actor` allows, and how long a plan waits for credentials
+  were open; so were renewal and what "completion" deletes (decided: any end of the apply phase).
+- go-plugin's socket path limit makes the runner's scratch path length a correctness constraint.
