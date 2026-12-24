@@ -1282,19 +1282,22 @@ to destroy its table, its KMS keys and the audit bucket.
 | S11 | Managed AI reviewers, the reviewer evaluation set, the reference LLM reviewer |
 | Later | Generators as a separate credential-free executor run, and errtraq packaging; token issuer for machine clients (AWS IAM bridge); session policies derived from plans; other clouds and IaC tools |
 
+## Decided (2026-12-25, confirming the S7 defaults)
+
+- Approvals come through Seifert's API and CLI only (the dashboard adds a channel in S10); GitHub, EventBridge and
+  Slack are outbound notifications only, nothing is mirrored in.
+- An AI counts only where an obligation's `ai` or `any` count names it in `reviewers`, and never alone for a
+  destructive plan.
+- The requester for separation of duties is the submitting token's `canonicalId`; commit and PR authors are not
+  considered (Later).
+- No checked-in obligation files: obligations come from the registry only.
+- `workload` principals never count towards an obligation.
+- Withdrawal is possible until the plan is armed; disarming an armed plan is for S10.
+- "Destructive" is the tier `destructive`, any delete or replace, or an unreadable summary.
+- Carry-over is explicit (`carryOverFrom`); Seifert never picks the earlier plan itself.
+
 ## Open questions
 
-
-- Human approval channel: Seifert's API, CLI and dashboard only, or also GitHub reviews and Slack actions mirrored in?
-  **S7 default, to confirm:** the API and the CLI only (the dashboard comes with S10); GitHub and Slack are outbound
-  notifications only, nothing is mirrored in.
-- Should AI reviewers start in advisory mode only (shown, never counted)? **S7 default, to confirm:** an AI counts only
-  where an obligation's `ai` or `any` count names it in `reviewers`, and never alone for a destructive plan.
-- Who counts as the requester for separation of duties: the token's actor, the commit author, or the PR author?
-  **S7 default, to confirm:** the submitting token's `canonicalId`; commit and PR authors are not considered
-  (TODO(Later)).
-- Should repositories be able to add stricter obligations through a checked-in file? **S7 default, to confirm:**
-  no; obligations come from the registry only.
 - Which identity provider issues human tokens, and where do groups come from?
 - Which IAP fronts the dashboard first: Verified Access or ALB OIDC?
 - Is AWS IAM Identity Center how approvers obtain credentials (this decides principal binding)?

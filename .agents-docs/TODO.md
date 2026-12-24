@@ -49,10 +49,6 @@
   cannot reach); reading the lock of backends other than `s3` in the force-unlock job.
 - S9: the state machine's Lambda and CodeBuild tasks (refused at `executors.<key>` until then); the aws platform takes
   one ECS executor (the job role's fixed name `<deployment>-runner-job`) until per-executor runner roles exist.
-- Confirm (S7 defaults, ARCHITECTURE.md "Open questions"): approvals through the API and CLI only, notifications
-  outbound only; AI approvals only where an obligation names the reviewer, never alone for a destructive plan; the
-  requester for separation of duties is the submitting token's `canonicalId`; no checked-in obligation files; and the
-  S7 decision that `workload` principals never count towards an obligation.
 - Later: separation of duties against the commit and PR authors (the requester is the token's `canonicalId` only).
 - Later: `replanOnStale` (refused when `true`): re-plan a plan made stale by another apply with `carryOverFrom` set;
   the steps role would need `orchestrator` `start`.

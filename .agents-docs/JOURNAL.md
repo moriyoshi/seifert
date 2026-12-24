@@ -889,3 +889,10 @@ Found wrong or underspecified in ARCHITECTURE.md:
 - "The decision records gain a link to the new plan" contradicts "append-only": links are new records (as the S4
   entry noted).
 - The `Notifier` port was listed but no deployment slot could hold two notifiers; the slot holds one.
+
+## 2026-12-25 — S7 defaults confirmed
+
+The user confirmed the S7 defaults and decisions: API and CLI as the only approval channel, AI approvals only when
+named and never alone for a destructive plan, separation of duties by the submitting token's `canonicalId`, no
+checked-in obligations, `workload` principals never counting, withdrawal until arming, the strict reading of
+"destructive", and explicit carry-over. Recorded in ARCHITECTURE.md "Decided (2026-12-25 ...)".
