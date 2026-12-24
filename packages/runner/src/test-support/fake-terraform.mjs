@@ -7,6 +7,9 @@
 //   plan, targeted    plan JSON files `show -json` prints for a full and a targeted plan
 //   planOutput        extra text `plan` prints
 //   fetchCredentials  `plan` fetches credentials from the endpoint, as the AWS SDK would
+//   fetchSlots        [profile...]: `plan` reads each profile's IMDS endpoint from AWS_CONFIG_FILE
+//                     and fetches its credentials with IMDSv2, as the AWS SDK for Go would
+//   leakSlot          a profile whose secret key `plan` then prints (the scanner must stop it)
 //   showReplace       [from, envName]: replace `from` in the shown JSON with that variable's value
 //   apply             "ok" (default), "fail", or "hang" (ignores SIGINT, prints a lock error)
 //   backendConfig     the backend configuration init records
@@ -110,6 +113,41 @@ switch (args[0]) {
       process.stdout.write(
         `credentials ${response.status} ${Object.keys(body).sort().join(",")}\n`,
       );
+    }
+    if (config.fetchSlots) {
+      const text = readFileSync(process.env.AWS_CONFIG_FILE, "utf8");
+      for (const profile of config.fetchSlots) {
+        const match = new RegExp(
+          `\\[profile ${profile}\\]\\nec2_metadata_service_endpoint = (\\S+)`,
+        ).exec(text);
+        if (!match) {
+          process.stdout.write(`slot ${profile} missing\n`);
+          continue;
+        }
+        const base = match[1];
+        const token = await (
+          await fetch(`${base}latest/api/token`, {
+            method: "PUT",
+            headers: { "x-aws-ec2-metadata-token-ttl-seconds": "60" },
+          })
+        ).text();
+        const headers = { "x-aws-ec2-metadata-token": token };
+        const role = await (
+          await fetch(`${base}latest/meta-data/iam/security-credentials/`, {
+            headers,
+          })
+        ).text();
+        const path = `${base}latest/meta-data/iam/security-credentials/${role}`;
+        const response = await fetch(path, { headers });
+        const body = await response.json();
+        const v1 = await fetch(path);
+        process.stdout.write(
+          `slot ${profile} ${response.status} ${role} key-length ${body.AccessKeyId.length} key-char-9 ${body.AccessKeyId.slice(8, 9)} imdsv1 ${v1.status}\n`,
+        );
+        if (config.leakSlot === profile)
+          process.stdout.write(`leak ${body.SecretAccessKey}\n`);
+      }
+      process.stdout.write(`default profile ${process.env.AWS_PROFILE}\n`);
     }
     process.stdout.write(
       `Plan: saved to ${out}${targets.length ? ` with ${targets.length} targets` : ""}\n`,

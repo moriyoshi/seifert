@@ -54,14 +54,19 @@ import {
   verifyTargetedPlan,
 } from "@moriyoshi/seifert-core";
 import { ArchiveError, extractArchive } from "./archive.js";
-import { startCredentialsEndpoint } from "./credentials-endpoint.js";
+import {
+  type AwsCredentials,
+  startCredentialsEndpoint,
+} from "./credentials-endpoint.js";
 import { runGenerator } from "./generator.js";
+import { startSlotEndpoints } from "./imds-endpoint.js";
 import { loadModuleSources } from "./module-sources.js";
 import type {
   ApplyJob,
   ArtifactPointer,
   PlanJob,
   RunnerContext,
+  RunnerSlot,
   RunnerStack,
   UnlockJob,
 } from "./ports.js";
@@ -244,9 +249,7 @@ async function run<T extends PlanJob | ApplyJob | UnlockJob>(
   const artifacts: ArtifactPointer[] = [];
   let report: Omit<RunnerReport, "checks" | "warnings">;
   let base: string | undefined;
-  let endpoint:
-    | Awaited<ReturnType<typeof startCredentialsEndpoint>>
-    | undefined;
+  let endpoint: { close(): Promise<void> } | undefined;
   try {
     const prepared = await prepare(
       job,
@@ -297,21 +300,29 @@ async function prepare(
   created: (dir: string) => Promise<void>,
 ): Promise<{
   prepared: Prepared;
-  endpoint: Awaited<ReturnType<typeof startCredentialsEndpoint>>;
+  endpoint: { close(): Promise<void> };
 }> {
   const stack: RunnerStack = job.stack;
   const progress = (step: string, message: string) =>
     context.progress?.({ step, message });
-  // TODO(S8): several slots need per-alias credentials; the mechanism awaits a decision
-  // (ARCHITECTURE.md, "Runner"). Until then a stack has at most one slot.
-  if ((stack.credentials?.slots.length ?? 0) > 1)
-    throw refuse([
-      {
-        path: "stack.credentials.slots",
-        message:
-          "more than one credential slot is not supported until the multi-slot mechanism is decided",
-      },
-    ]);
+  // Credential slots (S8): every slot of the stack needs its session, and only those.
+  // A force-unlock initializes the backend only, with the target role: it serves no slots.
+  const stackSlots =
+    job.kind === "unlock" ? [] : (stack.credentials?.slots ?? []);
+  const lent = context.slots ?? [];
+  const slotIssues = stackSlots
+    .filter((slot) => !lent.some((l) => l.id === slot.id))
+    .map((slot) => ({
+      path: `stack.credentials.slots.${slot.id}`,
+      message: `slot ${slot.id} holds no credentials for this run`,
+    }));
+  for (const l of lent)
+    if (!stackSlots.some((slot) => slot.id === l.id))
+      slotIssues.push({
+        path: `stack.credentials.slots.${l.id}`,
+        message: `slot ${l.id} is not one of the stack's`,
+      });
+  if (slotIssues.length) throw refuse(slotIssues);
   // The API validates a request's variables at submission (`Scheduler.submit`); the runner checks
   // them again against the stack it was given, so a tampered job record cannot add inputs.
   if (job.kind === "plan") {
@@ -360,7 +371,9 @@ async function prepare(
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(job.jobId))
     throw new Stop("FAILED", [{ path: "jobId", message: "malformed job ID" }]);
   await mkdir(context.workRoot, { recursive: true, mode: 0o700 });
-  const base = await mkdtemp(join(context.workRoot, `job-${job.jobId}-`));
+  // Short names: Terraform's TMPDIR holds go-plugin's unix sockets, whose paths are capped at
+  // 104 (macOS) or 108 (Linux) bytes, and a job ID may be 128 characters.
+  const base = await mkdtemp(join(context.workRoot, "j-"));
   await created(base);
   const sourceRoot = join(base, "source");
   const scratch = join(base, "scratch");
@@ -520,28 +533,52 @@ async function prepare(
       },
     ]);
 
-  const endpoint = await startCredentialsEndpoint({
-    provider: context.credentials,
-    now: context.now,
-    onServe: (credentials) => {
-      scanner.addKnownValue(
-        "aws-secret-access-key",
-        credentials.secretAccessKey,
-      );
-      if (credentials.sessionToken)
-        scanner.addKnownValue("aws-session-token", credentials.sessionToken);
-      scanner.addKnownValue("aws-access-key-id", credentials.accessKeyId);
-    },
-  });
+  const register = (credentials: AwsCredentials) => {
+    scanner.addKnownValue("aws-secret-access-key", credentials.secretAccessKey);
+    if (credentials.sessionToken)
+      scanner.addKnownValue("aws-session-token", credentials.sessionToken);
+    scanner.addKnownValue("aws-access-key-id", credentials.accessKeyId);
+  };
+  // A stack with slots gets one loopback IMDS endpoint per slot, selected by profile; one
+  // without gets the container endpoint (ARCHITECTURE.md, "Runner").
+  const endpoint =
+    lent.length > 0
+      ? await startSlotEndpoints({
+          slots: stackSlots.map((slot) => ({
+            id: slot.id,
+            provider: (lent.find((l) => l.id === slot.id) as RunnerSlot)
+              .provider,
+          })),
+          configFile: join(scratch, "aws-config"),
+          now: context.now,
+          onServe: (_slot, credentials) => register(credentials),
+          onToken: (token) =>
+            scanner.addKnownValue("imds-session-token", token),
+        })
+      : await startCredentialsEndpoint({
+          provider: context.credentials,
+          now: context.now,
+          onServe: register,
+        });
   try {
-    scanner.addKnownValue("credentials-endpoint-token", endpoint.token);
+    if ("token" in endpoint)
+      scanner.addKnownValue("credentials-endpoint-token", endpoint.token);
+    for (const l of lent)
+      for (const secret of l.knownSecrets ?? [])
+        scanner.addKnownValue(secret.name, secret.value);
     const driver = await TerraformDriver.prepare({
       terraform: context.terraform,
       workDir: rootDir,
       scratchDir: scratch,
       providerMirror: context.providerMirror,
       inheritedEnv: context.inheritedEnv,
-      credentials: endpoint,
+      credentials:
+        "token" in endpoint
+          ? { fullUri: endpoint.fullUri, token: endpoint.token }
+          : {
+              configFile: endpoint.configFile,
+              profile: endpoint.defaultProfile,
+            },
       ...(stack.region ? { region: stack.region } : {}),
       scanner,
       deadlines: {
@@ -631,6 +668,28 @@ async function prepare(
         ]);
     }
 
+    for (const slot of lent) {
+      if (!slot.identity) continue;
+      const expected = stackSlots.find((s) => s.id === slot.id)?.accountId;
+      const at = `stack.credentials.slots.${slot.id}.accountId`;
+      let identity: { account: string; arn: string };
+      try {
+        identity = await slot.identity();
+      } catch (error) {
+        throw refuse([
+          {
+            path: `stack.credentials.slots.${slot.id}`,
+            message: `slot ${slot.id}'s session could not be established: ${error instanceof Error ? error.message : String(error)}`,
+          },
+        ]);
+      }
+      const passed = expected === undefined || identity.account === expected;
+      const message = passed
+        ? `slot ${slot.id}'s session is ${identity.arn}`
+        : `slot ${slot.id}'s session is in account ${identity.account}, not ${expected}`;
+      checks.push({ path: at, passed, message });
+      if (!passed) throw refuse([{ path: at, message }]);
+    }
     progress("init", "terraform init");
     const init = await driver.init();
     if (!init.ok) throw commandStop(init);

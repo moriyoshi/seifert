@@ -29,6 +29,7 @@ const RUNNER_AWS = new Set([
   "AWS_EC2_METADATA_DISABLED",
   "AWS_CONFIG_FILE",
   "AWS_SHARED_CREDENTIALS_FILE",
+  "AWS_PROFILE",
   "AWS_STS_REGIONAL_ENDPOINTS",
 ]);
 
@@ -68,9 +69,17 @@ export interface TerraformEnvironmentOptions {
   tmpDir: string;
   dataDir: string;
   cliConfigFile: string;
-  credentials: { fullUri: string; token: string };
+  /**
+   * How Terraform gets credentials: the loopback container endpoint (a stack without slots), or
+   * the per-slot IMDS endpoints through a shared config file and the default slot's profile.
+   */
+  credentials: TerraformCredentials;
   region?: string;
 }
+
+export type TerraformCredentials =
+  | { fullUri: string; token: string }
+  | { configFile: string; profile: string };
 
 export function terraformEnvironment(
   options: TerraformEnvironmentOptions,
@@ -109,14 +118,25 @@ export function terraformEnvironment(
     TF_CLI_CONFIG_FILE: options.cliConfigFile,
     TF_DATA_DIR: options.dataDir,
     CHECKPOINT_DISABLE: "1",
-    AWS_CONTAINER_CREDENTIALS_FULL_URI: options.credentials.fullUri,
-    AWS_CONTAINER_AUTHORIZATION_TOKEN: options.credentials.token,
-    // No fallback to instance metadata or to shared files: the endpoint is the only source.
-    AWS_EC2_METADATA_DISABLED: "true",
-    AWS_CONFIG_FILE: "/dev/null",
     AWS_SHARED_CREDENTIALS_FILE: "/dev/null",
     AWS_STS_REGIONAL_ENDPOINTS: "regional",
   });
+  if ("fullUri" in options.credentials)
+    Object.assign(env, {
+      AWS_CONTAINER_CREDENTIALS_FULL_URI: options.credentials.fullUri,
+      AWS_CONTAINER_AUTHORIZATION_TOKEN: options.credentials.token,
+      // No fallback to instance metadata or to shared files: the endpoint is the only source.
+      AWS_EC2_METADATA_DISABLED: "true",
+      AWS_CONFIG_FILE: "/dev/null",
+    });
+  // Credential slots (verified in S8): the profiles' IMDS endpoints are the only source. No
+  // container variables (the SDK prefers them for every profile), no static keys (the
+  // credentials file is /dev/null), and IMDS must stay enabled (AWS_EC2_METADATA_DISABLED unset).
+  else
+    Object.assign(env, {
+      AWS_CONFIG_FILE: options.credentials.configFile,
+      AWS_PROFILE: options.credentials.profile,
+    });
   if (options.region) {
     env.AWS_REGION = options.region;
     env.AWS_DEFAULT_REGION = options.region;
@@ -141,6 +161,15 @@ export function assertScrubbed(env: Readonly<Record<string, string>>): void {
       );
   }
   if (env.TF_LOG !== undefined) throw new Error("TF_LOG must stay unset");
+  if (
+    env.AWS_PROFILE !== undefined &&
+    (env.AWS_CONTAINER_CREDENTIALS_FULL_URI !== undefined ||
+      env.AWS_EC2_METADATA_DISABLED !== undefined ||
+      env.AWS_SHARED_CREDENTIALS_FILE !== "/dev/null")
+  )
+    throw new Error(
+      "slot profiles exclude the container endpoint, a disabled IMDS and a credentials file",
+    );
 }
 
 /**

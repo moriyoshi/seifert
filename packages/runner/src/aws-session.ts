@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import {
-  AwsRequestError,
-  awsRequest,
   credentialProvider,
   type AwsCredentials as SigningCredentials,
+  type StsOptions,
+  assumeRole as stsAssumeRole,
+  callerIdentity as stsCallerIdentity,
 } from "@moriyoshi/seifert-aws-signing";
 import type {
   AwsCredentials,
@@ -37,67 +38,7 @@ export interface Session {
   credentials(): Promise<AwsCredentials>;
 }
 
-export interface StsOptions {
-  /** The STS region (regional endpoint `https://sts.<region>.amazonaws.com`). */
-  region: string;
-  endpoint?: string;
-  fetch?: typeof fetch;
-  now?: () => number;
-}
-
-function stsEndpoint(options: StsOptions): string {
-  if (options.endpoint) return options.endpoint.replace(/\/+$/, "");
-  const suffix = options.region.startsWith("cn-")
-    ? "amazonaws.com.cn"
-    : "amazonaws.com";
-  return `https://sts.${options.region}.${suffix}`;
-}
-
-/** An STS refusal, by its error code (`AccessDenied`, `RegionDisabledException`). */
-export class StsError extends Error {
-  override name = "StsError";
-  constructor(
-    readonly code: string,
-    message: string,
-  ) {
-    super(message);
-  }
-}
-
-async function stsCall(
-  options: StsOptions,
-  credentials: () => Promise<SigningCredentials>,
-  params: Record<string, string>,
-): Promise<Record<string, unknown>> {
-  let response: Response;
-  try {
-    response = await awsRequest({
-      service: "sts",
-      region: options.region,
-      url: `${stsEndpoint(options)}/`,
-      method: "POST",
-      body: new URLSearchParams({
-        Version: "2011-06-15",
-        ...params,
-      }).toString(),
-      protocol: "json",
-      headers: {
-        "content-type": "application/x-www-form-urlencoded; charset=utf-8",
-        accept: "application/json",
-      },
-      credentials,
-      fetch: options.fetch,
-    });
-  } catch (error) {
-    if (error instanceof AwsRequestError)
-      throw new StsError(
-        error.code ?? `HTTP${error.status ?? ""}`,
-        `STS ${params.Action} failed (${error.code ?? error.status ?? "error"})`,
-      );
-    throw error;
-  }
-  return (await response.json()) as Record<string, unknown>;
-}
+export { StsError, type StsOptions } from "@moriyoshi/seifert-aws-signing";
 
 /**
  * `SourceIdentity` for a canonical principal ID: STS allows 2 to 64 of `[\w+=,.@-]`. A canonical
@@ -138,68 +79,14 @@ export async function assumeRole(
   parent: () => Promise<SigningCredentials>,
   options: AssumeRoleOptions,
 ): Promise<AwsCredentials> {
-  const params: Record<string, string> = {
-    Action: "AssumeRole",
-    RoleArn: options.roleArn,
-    RoleSessionName: options.sessionName,
-    DurationSeconds: String(options.durationSeconds ?? 3600),
-  };
-  SESSION_TAG_KEYS.forEach((key, i) => {
-    params[`Tags.member.${i + 1}.Key`] = key;
-    params[`Tags.member.${i + 1}.Value`] = options.tags[key];
+  return stsAssumeRole(sts, parent, {
+    ...options,
+    tags: Object.fromEntries(SESSION_TAG_KEYS.map((k) => [k, options.tags[k]])),
   });
-  if (options.sourceIdentity) params.SourceIdentity = options.sourceIdentity;
-  const body = await stsCall(sts, parent, params);
-  const result = (
-    body.AssumeRoleResponse as
-      | { AssumeRoleResult?: { Credentials?: Record<string, unknown> } }
-      | undefined
-  )?.AssumeRoleResult?.Credentials;
-  const ok = (v: unknown): v is string => typeof v === "string" && v !== "";
-  if (
-    !result ||
-    !ok(result.AccessKeyId) ||
-    !ok(result.SecretAccessKey) ||
-    !ok(result.SessionToken)
-  )
-    throw new StsError(
-      "InvalidResponse",
-      "STS AssumeRole returned no credentials",
-    );
-  const expiration = result.Expiration;
-  return {
-    accessKeyId: result.AccessKeyId,
-    secretAccessKey: result.SecretAccessKey,
-    sessionToken: result.SessionToken,
-    // With `accept: application/json` STS writes the expiry as epoch seconds.
-    expiration: new Date(
-      typeof expiration === "number"
-        ? expiration * 1000
-        : typeof expiration === "string"
-          ? Date.parse(expiration)
-          : (sts.now ?? Date.now)() + 15 * 60_000,
-    ),
-  };
 }
 
 /** `GetCallerIdentity`: the session's account and ARN. */
-export async function callerIdentity(
-  sts: StsOptions,
-  credentials: () => Promise<SigningCredentials>,
-): Promise<{ account: string; arn: string }> {
-  const body = await stsCall(sts, credentials, { Action: "GetCallerIdentity" });
-  const result = (
-    body.GetCallerIdentityResponse as
-      | { GetCallerIdentityResult?: { Account?: unknown; Arn?: unknown } }
-      | undefined
-  )?.GetCallerIdentityResult;
-  if (typeof result?.Account !== "string" || typeof result.Arn !== "string")
-    throw new StsError(
-      "InvalidResponse",
-      "STS GetCallerIdentity answered oddly",
-    );
-  return { account: result.Account, arn: result.Arn };
-}
+export const callerIdentity = stsCallerIdentity;
 
 /** A role session that re-assumes itself from its parent before it expires. */
 export class AssumedRoleSession implements Session, CredentialProvider {

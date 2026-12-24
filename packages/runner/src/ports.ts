@@ -20,7 +20,7 @@ import type { GeneratorInstalls } from "./generator.js";
  * stand for: the job record and progress writes (`Store`, `RunnerJournal`), the pinned source
  * (`Source.fetch`; the token from `Vault.decrypt` under `sourceTokenContext`), plan files and
  * artifacts (`BlobStore`, `core/blob.ts`: `plans/<planId>/` and `jobs/<jobId>/`), the fingerprint key (`Vault.fingerprintKey`, `core/vault.ts`; it is a
- * `FingerprintKey` as it is) and decrypted credentials (`Vault`, TODO(S8)).
+ * `FingerprintKey` as it is) and decrypted slot credentials (`Vault`, `credentialsContext`, S8).
  */
 
 /**
@@ -45,7 +45,8 @@ export interface RunnerStack {
   providers?: { allow?: readonly ProviderAllowEntry[] };
   provisioners: ProvisionerPolicy;
   preconditions?: Preconditions;
-  credentials?: { slots: readonly { id: string }[] };
+  /** Credential slots (S8): one provider alias each, the first the default (`AWS_PROFILE`). */
+  credentials?: { slots: readonly { id: string; accountId?: string }[] };
   /** The stack's declared variables; a plan job may set only these. */
   variables?: Readonly<Record<string, VariableDeclaration>>;
 }
@@ -162,8 +163,17 @@ export interface RunnerContext {
   generators?: GeneratorInstalls;
   /** The plan's saved `plan.bin` for an apply (`BlobStore.get` of `planBlobKey`). */
   fetchPlanFile(planId: string): Promise<Uint8Array>;
-  /** The session Terraform gets through the credentials endpoint (the plan or target role; slots TODO(S8)). */
+  /**
+   * The session Terraform gets through the credentials endpoint (the plan or target role) for a
+   * stack without credential slots.
+   */
   credentials: CredentialProvider;
+  /**
+   * For a stack with credential slots: each slot's session (a plan's read-only role in the slot's
+   * account; an apply's approver-lent credentials, or the slot role they assumed). Terraform then
+   * gets per-slot loopback IMDS endpoints and `credentials` is not served.
+   */
+  slots?: readonly RunnerSlot[];
   /** Secrets the runner holds besides served credentials and the source token, never to be output. */
   knownSecrets?: readonly { name: string; value: string }[];
   /**
@@ -179,6 +189,15 @@ export interface RunnerContext {
    * deployment must never set it.
    */
   unsafeAllowLocalBackend?: boolean;
+}
+
+export interface RunnerSlot {
+  id: string;
+  provider: CredentialProvider;
+  /** The session's caller identity, for the pre-init check against the slot's account. */
+  identity?: () => Promise<{ account: string; arn: string }>;
+  /** Secrets behind the session that are never served but must never be output either. */
+  knownSecrets?: readonly { name: string; value: string }[];
 }
 
 export interface RunnerSourceAccess {

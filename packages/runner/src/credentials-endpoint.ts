@@ -14,7 +14,8 @@ import type { AddressInfo } from "node:net";
  * with a random token, so the URL and token that configuration can read from its environment are
  * useless outside the sandbox.
  *
- * Credentials come from an injected provider (S6: the plan or target role session; S8: slots).
+ * Credentials come from an injected provider (the plan or target role session) for a stack without
+ * credential slots; a stack with slots gets per-slot IMDS endpoints instead (`imds-endpoint.ts`).
  */
 
 export interface AwsCredentials {

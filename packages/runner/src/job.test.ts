@@ -205,6 +205,150 @@ describe("plan job", () => {
       "credentials 200 AccessKeyId,Expiration,SecretAccessKey,Token",
     );
   });
+  it("serves each credential slot on its own IMDS endpoint, selected by profile", async () => {
+    const slotCreds = (id: string) => ({
+      accessKeyId: `ASIASLOT${id.toUpperCase()}000000000000`,
+      secretAccessKey: `slot-${id}-secret-${"k".repeat(24)}`,
+      sessionToken: `slot-${id}-session-token`,
+      expiration: new Date("2099-01-01T00:00:00Z"),
+    });
+    const identities: string[] = [];
+    const slot = (id: string, account: string) => ({
+      id,
+      provider: { credentials: async () => slotCreds(id) },
+      identity: async () => {
+        identities.push(id);
+        return { account, arn: `arn:aws:sts::${account}:assumed-role/s/${id}` };
+      },
+    });
+    const { ctx, artifacts, workRoot } = await context({
+      fake: { fetchSlots: ["seifert-slot-a", "seifert-slot-b"] },
+    });
+    let env: Record<string, string> | undefined;
+    const report = await runPlanJob(
+      planJob({
+        stack: {
+          ...STACK,
+          credentials: {
+            slots: [
+              { id: "a", accountId: "111111111111" },
+              { id: "b", accountId: "222222222222" },
+            ],
+          },
+        },
+      }),
+      {
+        ...ctx,
+        slots: [slot("b", "222222222222"), slot("a", "111111111111")],
+        artifacts: {
+          put: async (name, body, type) => {
+            if (name === "plan.bin") {
+              const jobs = await readdir(workRoot);
+              const callsFile = join(
+                workRoot,
+                jobs[0] as string,
+                "scratch",
+                "tfdata",
+                "calls.jsonl",
+              );
+              env = (await calls(await readFile(callsFile, "utf8"))).at(
+                -1,
+              )?.env;
+            }
+            return artifacts.sink.put(name, body, type);
+          },
+        },
+      },
+    );
+    expect(report.status).toBe("PLANNED");
+    expect(identities.sort()).toEqual(["a", "b"]);
+    expect(report.checks.map((c) => c.path)).toEqual(
+      expect.arrayContaining([
+        "stack.credentials.slots.a.accountId",
+        "stack.credentials.slots.b.accountId",
+      ]),
+    );
+    const log = new TextDecoder().decode(
+      artifacts.stored.find((a) => a.name === "terraform.log")?.body,
+    );
+    // Each profile reaches its own slot's credentials; IMDSv1 is refused; the first slot (in
+    // registry order) is the default.
+    expect(log).toContain(
+      "slot seifert-slot-a 200 seifert-slot-a key-length 21 key-char-9 A imdsv1 401",
+    );
+    expect(log).toContain(
+      "slot seifert-slot-b 200 seifert-slot-b key-length 21 key-char-9 B imdsv1 401",
+    );
+    expect(log).toContain("default profile seifert-slot-a");
+    // No container endpoint, no disabled IMDS, no credentials file: the profiles are the only source.
+    expect(env?.AWS_CONTAINER_CREDENTIALS_FULL_URI).toBeUndefined();
+    expect(env?.AWS_CONTAINER_AUTHORIZATION_TOKEN).toBeUndefined();
+    expect(env?.AWS_EC2_METADATA_DISABLED).toBeUndefined();
+    expect(env?.AWS_SHARED_CREDENTIALS_FILE).toBe("/dev/null");
+    expect(env?.AWS_PROFILE).toBe("seifert-slot-a");
+    expect(env?.AWS_CONFIG_FILE).toMatch(/aws-config$/);
+  });
+  it("redacts every slot's served values", async () => {
+    const leaky = {
+      id: "b",
+      provider: {
+        credentials: async () => ({
+          accessKeyId: "ASIASLOTB000000000000000",
+          secretAccessKey: "slot-b-secret-value-that-must-not-leak",
+          sessionToken: "slot-b-session",
+          expiration: new Date("2099-01-01T00:00:00Z"),
+        }),
+      },
+    };
+    const quiet = {
+      id: "a",
+      provider: { credentials: async () => CREDS },
+    };
+    const { ctx, artifacts } = await context({
+      fake: {
+        fetchSlots: ["seifert-slot-a", "seifert-slot-b"],
+        leakSlot: "seifert-slot-b",
+      },
+    });
+    const report = await runPlanJob(
+      planJob({
+        stack: {
+          ...STACK,
+          credentials: { slots: [{ id: "a" }, { id: "b" }] },
+        },
+      }),
+      { ...ctx, slots: [quiet, leaky] },
+    );
+    expect(report.status).toBe("FAILED");
+    expect(report.issues[0]?.message).toMatch(/aws-secret-access-key/);
+    const log = new TextDecoder().decode(
+      artifacts.stored.find((a) => a.name === "terraform.log")?.body,
+    );
+    expect(log).not.toContain("slot-b-secret-value-that-must-not-leak");
+  });
+  it("refuses a slot whose session is in another account", async () => {
+    const { ctx } = await context();
+    const report = await runPlanJob(
+      planJob({
+        stack: {
+          ...STACK,
+          credentials: { slots: [{ id: "a", accountId: "111111111111" }] },
+        },
+      }),
+      {
+        ...ctx,
+        slots: [
+          {
+            id: "a",
+            provider: { credentials: async () => CREDS },
+            identity: async () => ({ account: "999999999999", arn: "arn" }),
+          },
+        ],
+      },
+    );
+    expect(report.status).toBe("PRECONDITION_FAILED");
+    expect(report.issues[0]?.path).toBe("stack.credentials.slots.a.accountId");
+  });
   it("aborts when the endpoint token reaches the plan JSON", async () => {
     // The fake prints the endpoint's response into the plan JSON, as a hostile configuration could.
     const { ctx } = await context({
@@ -361,13 +505,17 @@ describe("plan job", () => {
       ctx,
     );
     expect(loosened.issues[0]?.path).toBe("provisioners.mode");
+    // A slot the run holds no session for is refused, naming it.
     const slots = await runPlanJob(
       planJob({
         stack: { ...STACK, credentials: { slots: [{ id: "a" }, { id: "b" }] } },
       }),
       ctx,
     );
-    expect(slots.issues[0]?.path).toBe("stack.credentials.slots");
+    expect(slots.issues.map((i) => i.path)).toEqual([
+      "stack.credentials.slots.a",
+      "stack.credentials.slots.b",
+    ]);
     const undeclared = await runPlanJob(
       planJob({
         stack: { ...STACK, variables: { image_tag: { type: "string" } } },

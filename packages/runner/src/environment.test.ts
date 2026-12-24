@@ -79,6 +79,35 @@ describe("Terraform's environment", () => {
       SSL_CERT_FILE: "/etc/ssl/cert.pem",
     });
   });
+  it("selects the default slot's profile and no other credential source for credential slots", () => {
+    const env = terraformEnvironment({
+      ...options,
+      credentials: {
+        configFile: "/tmp/job/aws-config",
+        profile: "seifert-slot-a",
+      },
+    });
+    expect(env).toMatchObject({
+      AWS_CONFIG_FILE: "/tmp/job/aws-config",
+      AWS_PROFILE: "seifert-slot-a",
+      AWS_SHARED_CREDENTIALS_FILE: "/dev/null",
+    });
+    for (const name of [
+      "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+      "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+      "AWS_EC2_METADATA_DISABLED",
+    ])
+      expect(env[name]).toBeUndefined();
+    expect(() =>
+      assertScrubbed({
+        ...env,
+        AWS_CONTAINER_CREDENTIALS_FULL_URI: "http://127.0.0.1:1/",
+      }),
+    ).toThrow(/slot profiles/);
+    expect(() =>
+      assertScrubbed({ ...env, AWS_EC2_METADATA_DISABLED: "true" }),
+    ).toThrow(/slot profiles/);
+  });
   it("never passes an inherited value for a key the runner sets", () => {
     const env = terraformEnvironment(options);
     for (const [name, value] of Object.entries(RUNNER_ENV))

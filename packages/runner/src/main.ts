@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { create as blobFs } from "@moriyoshi/seifert-blob-fs";
 import { create as blobS3 } from "@moriyoshi/seifert-blob-s3";
-import type { Source } from "@moriyoshi/seifert-core";
+import type { LentCredentials, Source } from "@moriyoshi/seifert-core";
 import { create as githubSource } from "@moriyoshi/seifert-source-github-app";
 import { create as s3Source } from "@moriyoshi/seifert-source-s3";
 import { create as dynamoStore } from "@moriyoshi/seifert-store-dynamodb";
@@ -50,6 +50,7 @@ import {
  * process's `store-sqlite`, `blob-fs` and `vault-local` instead, has no job role and no target
  * session: Terraform's credentials endpoint answers every request with an error, so only stacks
  * whose providers need no cloud credentials can run, and the caller-identity check is not made.
+ * Direct mode credential slots serve what the approver lent (S8); assume mode is refused.
  */
 
 function sourceOf(
@@ -127,7 +128,44 @@ function awsSessions(
         identity: () => callerIdentity(sts, () => session.credentials()),
       });
     },
+    lent: ({
+      credentials,
+      mode,
+      roleArn,
+      region,
+      sourceIdentityOf: approver,
+    }) => {
+      const sts = { region };
+      const parent = lentSession(credentials);
+      if (mode === "assume" && !roleArn)
+        throw new RunnerRefusal("an assume mode slot names its role");
+      // Assume mode: the approver's credentials only call AssumeRole into the slot role, with
+      // the approver's SourceIdentity and the job's tags (ARCHITECTURE.md).
+      const session =
+        mode === "assume"
+          ? new AssumedRoleSession(sts, parent, {
+              roleArn: roleArn as string,
+              sessionName,
+              tags,
+              sourceIdentity: sourceIdentityOf(approver),
+            })
+          : parent;
+      return Object.assign(session, {
+        identity: () => callerIdentity(sts, () => session.credentials()),
+      });
+    },
   };
+}
+
+/** A session that hands out an approver's lent credentials as they are. */
+function lentSession(credentials: LentCredentials): Session {
+  const value: AwsCredentials = {
+    accessKeyId: credentials.accessKeyId,
+    secretAccessKey: credentials.secretAccessKey,
+    sessionToken: credentials.sessionToken,
+    expiration: new Date(credentials.expiration),
+  };
+  return { credentials: async () => value };
 }
 
 /** The standalone process's store, blob directory and vault (its key file). */
@@ -167,6 +205,15 @@ function localSessions(): RunnerSessions {
         );
       },
     }),
+    // Direct mode slots serve what the approver lent; there is no STS for assume mode (or for a
+    // caller-identity check) without a cloud.
+    lent: ({ credentials, mode }) => {
+      if (mode === "assume")
+        throw new RunnerRefusal(
+          "the standalone runner has no STS: assume mode slots need the aws platform",
+        );
+      return lentSession(credentials);
+    },
   };
 }
 

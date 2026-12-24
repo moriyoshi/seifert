@@ -2,9 +2,12 @@ import {
   type BlobStore,
   type ChangeScope,
   changeScopeSchema,
+  credentialsContext,
   type JobRecord,
   type JsonValue,
   jobBlobKey,
+  type LentCredentials,
+  lentCredentialsSchema,
   NO_PLAN_ID,
   planBlobKey,
   type RunnerJournal,
@@ -21,6 +24,7 @@ import type {
   ArtifactPointer,
   PlanJob,
   RunnerContext,
+  RunnerSlot,
   RunnerStack,
   UnlockJob,
 } from "./ports.js";
@@ -56,7 +60,24 @@ export interface RunnerSessions {
      */
     identity?(): Promise<{ account: string; arn: string }>;
   };
+  /**
+   * A slot's apply session from an approver's lent credentials (S8): in `assume` mode an
+   * `AssumeRole` into the slot role with the approver's `SourceIdentity` and the job's session
+   * tags, re-assumed before it expires; in `direct` mode the credentials as lent.
+   */
+  lent(options: {
+    credentials: LentCredentials;
+    mode: "assume" | "direct";
+    roleArn?: string;
+    region: string;
+    sourceIdentityOf: string;
+  }): IdentifiedSession;
 }
+
+/** A session and, where the backend can ask STS, its caller identity. */
+export type IdentifiedSession = Session & {
+  identity?(): Promise<{ account: string; arn: string }>;
+};
 
 export class RunnerRefusal extends Error {
   override name = "RunnerRefusal";
@@ -225,8 +246,67 @@ export async function wireRun(options: {
     region: stack.target.region,
     sourceIdentityOf: job.requester.canonicalId,
   });
-  const writes: Promise<unknown>[] = [];
   const phase = job.phase;
+  const slots: RunnerSlot[] = [];
+  if (job.kind !== "unlock")
+    for (const slot of stack.credentials.slots) {
+      let session: IdentifiedSession;
+      const knownSecrets: { name: string; value: string }[] = [];
+      if (phase === "plan")
+        // A plan reads every slot's account with a read-only role (the stack's own by default).
+        session = sessions.target({
+          roleArn: slot.planRoleArn ?? stack.planAccess.roleArn,
+          region: stack.target.region,
+          sourceIdentityOf: job.requester.canonicalId,
+        });
+      else {
+        const lent = job.run.credentials?.find((c) => c.slot === slot.id);
+        // A slot without lent credentials is refused by the run (`prepare`), naming the slot.
+        if (!lent) continue;
+        if (lent.mode !== slot.mode || lent.accountId !== slot.accountId)
+          throw new RunnerRefusal(
+            `slot ${slot.id}'s credentials were lent for another mode or account`,
+          );
+        const plaintext = await vault.decrypt(
+          lent.ciphertext,
+          credentialsContext({
+            planJobId: lent.planJobId,
+            planId: job.planId as string,
+            slot: slot.id,
+            principal: lent.principal,
+          }),
+        );
+        const parsed = lentCredentialsSchema.safeParse(
+          JSON.parse(new TextDecoder().decode(plaintext)),
+        );
+        if (!parsed.success)
+          throw new RunnerRefusal(
+            `slot ${slot.id}'s credentials do not decrypt to lent credentials`,
+          );
+        knownSecrets.push(
+          {
+            name: "lent-secret-access-key",
+            value: parsed.data.secretAccessKey,
+          },
+          { name: "lent-session-token", value: parsed.data.sessionToken },
+        );
+        session = sessions.lent({
+          credentials: parsed.data,
+          mode: slot.mode,
+          ...(slot.roleArn ? { roleArn: slot.roleArn } : {}),
+          region: stack.target.region,
+          sourceIdentityOf: lent.principal,
+        });
+      }
+      const identity = session.identity?.bind(session);
+      slots.push({
+        id: slot.id,
+        provider: session,
+        ...(identity ? { identity } : {}),
+        ...(knownSecrets.length ? { knownSecrets } : {}),
+      });
+    }
+  const writes: Promise<unknown>[] = [];
   const context: RunnerContext = {
     terraform: settings.SEIFERT_TERRAFORM,
     providerMirror: settings.SEIFERT_PROVIDER_MIRROR,
@@ -240,6 +320,7 @@ export async function wireRun(options: {
       ...(access ? { token: access.token } : {}),
     },
     credentials: target,
+    ...(slots.length ? { slots } : {}),
     ...(target.identity
       ? {
           callerIdentity: () =>

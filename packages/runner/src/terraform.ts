@@ -1,7 +1,10 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { terraformEnvironment } from "./environment.js";
+import {
+  type TerraformCredentials,
+  terraformEnvironment,
+} from "./environment.js";
 import type { SecretFinding, SecretScanner } from "./redaction.js";
 import { type SupervisedResult, supervise } from "./supervisor.js";
 
@@ -24,7 +27,7 @@ export interface TerraformSetup {
   providerMirror: string;
   inheritedEnv: Readonly<Record<string, string | undefined>>;
   passThrough?: readonly string[];
-  credentials: { fullUri: string; token: string };
+  credentials: TerraformCredentials;
   region?: string;
   scanner: SecretScanner;
   /** Job-wide deadlines, epoch milliseconds. */
@@ -114,7 +117,8 @@ export class TerraformDriver {
   static async prepare(setup: TerraformSetup): Promise<TerraformDriver> {
     const paths = {
       home: join(setup.scratchDir, "home"),
-      tmp: join(setup.scratchDir, "tmp"),
+      // Short (see `prepare` in job.ts): go-plugin's sockets live here.
+      tmp: join(setup.scratchDir, "t"),
       data: join(setup.scratchDir, "tfdata"),
       cliConfig: join(setup.scratchDir, "terraform.rc"),
     };
