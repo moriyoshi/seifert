@@ -234,6 +234,33 @@ describe("the API", () => {
     expect(nobody.status).toBe(403);
   });
 
+  it("requires the stack's job tags and records them on the job", async () => {
+    const a = api({
+      stacks: {
+        net: stackEntry({ preconditions: { requiredJobTags: ["change"] } }),
+      },
+    });
+    const missing = await a.call("POST", "/v1/stacks/net/jobs", {
+      kind: "plan",
+      ref: "refs/heads/main",
+      tags: { __proto__x: "y" },
+    });
+    expect(missing.status).toBe(400);
+    expect(errorOf(missing.body).issues?.map((i) => i.path)).toEqual([
+      "tags.__proto__x",
+      "tags.change",
+    ]);
+    const tagged = await a.call("POST", "/v1/stacks/net/jobs", {
+      kind: "plan",
+      ref: "refs/heads/main",
+      tags: { change: "CHG-42" },
+    });
+    expect(tagged.status).toBe(201);
+    expect(jobResponseSchema.parse(tagged.body).job.tags).toEqual({
+      change: "CHG-42",
+    });
+  });
+
   it("refuses applies of stacks with credential slots until S8", async () => {
     const a = api({
       stacks: {

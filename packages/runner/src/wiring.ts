@@ -292,6 +292,7 @@ export async function wireRun(options: {
     lockTimeoutSec: settings.SEIFERT_LOCK_TIMEOUT_SEC,
     deadline: job.deadline,
     graceMs: settings.SEIFERT_GRACE_SEC * 1000,
+    ...(job.tags ? { tags: job.tags } : {}),
   };
   let runnerJob: PlanJob | ApplyJob | UnlockJob;
   if (job.kind === "unlock")

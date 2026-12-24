@@ -158,6 +158,7 @@ export function jobView(job: JobRecord): JobView {
         }
       : {}),
     ...(job.carryOverFrom ? { carryOverFrom: job.carryOverFrom } : {}),
+    ...(job.tags ? { tags: { ...job.tags } } : {}),
   };
 }
 
@@ -405,6 +406,7 @@ export function createApiApp(options: ApiOptions): Hono {
       ...(request.carryOverFrom
         ? { carryOverFrom: request.carryOverFrom }
         : {}),
+      ...(request.tags ? { tags: request.tags } : {}),
       acceptSource: ({ sha }) => {
         if (request.kind === "plan" || !stack.requireSourceShaClaim)
           return undefined;

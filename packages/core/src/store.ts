@@ -111,6 +111,8 @@ export interface JobRecord extends Job {
   gate?: GateRecord;
   /** A plan job's plan whose approvals may carry over to this one (`carryOverFrom`). */
   carryOverFrom?: string;
+  /** The request's job tags (`preconditions.requiredJobTags` names the ones a stack requires). */
+  tags?: Record<string, string>;
 }
 
 export interface GateRecord {

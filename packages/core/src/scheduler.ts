@@ -74,7 +74,11 @@ export interface SchedulerStack {
    * submission; without one (scheduler tests only), the request's `sha` is taken as given.
    */
   source?: StackSource;
-  preconditions?: { allowedRefs?: readonly string[] };
+  preconditions?: {
+    allowedRefs?: readonly string[];
+    /** Tag keys every job of the stack must carry (`SubmitRequest.tags`). */
+    requiredJobTags?: readonly string[];
+  };
   /**
    * The stack's approval setting. With a policy, an apply is accepted only while the approvals of
    * its plan still hold (none withdrawn or past `approvalTtl`), on top of the plan job being
@@ -129,6 +133,8 @@ export interface SubmitRequest {
   idempotency?: { key: string; request: string };
   /** For a plan or auto job: an earlier plan of the stack whose approvals may carry over. */
   carryOverFrom?: string;
+  /** The job's tags (a change ticket, say); the stack's `requiredJobTags` must all be set. */
+  tags?: Record<string, string>;
   /**
    * A last check of the pinned source before anything is written (the API's
    * `requireSourceShaClaim`): a message refuses the submission as `not-allowed`.
@@ -322,6 +328,45 @@ function recordedSource(
   return { ok: true, fields };
 }
 
+/** Job tag keys and values: short, printable, never prototype keys. */
+export const JOB_TAG_KEY = /^[a-z][a-z0-9_.-]{0,63}$/;
+const JOB_TAG_VALUE = /^[^\p{Cc}]{1,256}$/u;
+const MAX_JOB_TAGS = 16;
+
+/**
+ * Required job tags (ARCHITECTURE.md, "Preconditions and safety checks", decided in S7): a key in
+ * the stack's `preconditions.requiredJobTags` must be set in the job's `tags`, with a non-empty
+ * value. Issues are at `tags.<key>`; malformed tags are refused too.
+ */
+export function jobTagIssues(
+  required: readonly string[] | undefined,
+  tags: Readonly<Record<string, unknown>> | undefined,
+): RegistryIssue[] {
+  const issues: RegistryIssue[] = [];
+  const given = tags ?? {};
+  if (Object.keys(given).length > MAX_JOB_TAGS)
+    issues.push({ path: "tags", message: `at most ${MAX_JOB_TAGS} tags` });
+  for (const [key, value] of Object.entries(given))
+    if (
+      !JOB_TAG_KEY.test(key) ||
+      ["__proto__", "constructor", "prototype"].includes(key)
+    )
+      issues.push({ path: `tags.${key}`, message: "not a tag key" });
+    else if (typeof value !== "string" || !JOB_TAG_VALUE.test(value))
+      issues.push({
+        path: `tags.${key}`,
+        message: "a tag value is 1 to 256 printable characters",
+      });
+  for (const key of required ?? [])
+    if (!Object.hasOwn(given, key))
+      issues.push({
+        path: `tags.${key}`,
+        message:
+          "the stack requires this job tag (preconditions.requiredJobTags)",
+      });
+  return issues;
+}
+
 export class Scheduler {
   private readonly store: Store;
   private readonly clock: Clock;
@@ -473,6 +518,9 @@ export class Scheduler {
       issues.push({ path: "planId", message: "an apply names its plan" });
     if (kind !== "apply" && request.planId !== undefined)
       issues.push({ path: "planId", message: "only an apply names a plan" });
+    issues.push(
+      ...jobTagIssues(stack.preconditions?.requiredJobTags, request.tags),
+    );
     if (stack.source && kind === "apply")
       for (const field of ["ref", "sha", "versionId"] as const)
         if (request[field] !== undefined)
@@ -624,6 +672,9 @@ export class Scheduler {
         ...(request.carryOverFrom
           ? { carryOverFrom: request.carryOverFrom }
           : {}),
+        ...(request.tags && Object.keys(request.tags).length
+          ? { tags: { ...request.tags } }
+          : {}),
       };
       const replaced: string[] = [];
       let position = now;
@@ -677,7 +728,7 @@ export class Scheduler {
           jobId: id,
           planId: job.planId,
           principal: request.requester,
-          data: { kind },
+          data: { kind, ...(job.tags ? { tags: job.tags } : {}) },
         }),
       );
       const result = await this.store.transact(ops);

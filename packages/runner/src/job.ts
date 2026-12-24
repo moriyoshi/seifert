@@ -28,6 +28,7 @@ import {
   type FingerprintKey,
   type GeneratorRecord,
   isChanging,
+  jobTagIssues,
   type LockedProvider,
   matchesScope,
   mergePreconditions,
@@ -336,7 +337,10 @@ async function prepare(
       },
     ]);
   // The token's sha claim is checked by the API at submission and NEEDS_ATTENTION by the
-  // scheduler at acquisition; the caller identity below. TODO(S7): required job tags (requests carry no tags yet).
+  // scheduler at acquisition; the caller identity below. Required job tags were checked at
+  // submission and are checked again here, against the merged preconditions.
+  const tagIssues = jobTagIssues(merged.requiredJobTags, job.tags);
+  if (tagIssues.length) throw refuse(tagIssues);
   // A force-unlock changes no infrastructure, so change windows do not hold it back.
   if (job.kind !== "unlock") {
     const windows = evaluateChangeWindows(merged.changeWindows, {

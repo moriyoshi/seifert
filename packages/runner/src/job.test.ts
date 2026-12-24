@@ -317,6 +317,16 @@ describe("plan job", () => {
       },
     ]);
   });
+  it("refuses a job without the stack's required tags before fetching the source", async () => {
+    const setup = await context();
+    const stack = { ...STACK, preconditions: { requiredJobTags: ["change"] } };
+    const report = await runPlanJob(planJob({ stack }), setup.ctx);
+    expect(report.status).toBe("PRECONDITION_FAILED");
+    expect(report.issues).toContainEqual(
+      expect.objectContaining({ path: "tags.change" }),
+    );
+    expect(setup.fetched()).toBe(0);
+  });
   it("refuses outside a change window without fetching the source", async () => {
     const setup = await context();
     const job = planJob({

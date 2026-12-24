@@ -54,6 +54,8 @@ interface JobBase {
   jobId: string;
   planId: string;
   stack: RunnerStack;
+  /** The job's tags, checked against `preconditions.requiredJobTags` before `init`. */
+  tags?: Readonly<Record<string, string>>;
   /**
    * The job record's pinned source. An apply's carries the tree digest its plan job recorded,
    * and the runner refuses a fetched tree that differs.

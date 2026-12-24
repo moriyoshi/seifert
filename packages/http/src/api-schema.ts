@@ -47,6 +47,8 @@ export const submitJobRequestSchema = z.strictObject({
   allowedRefs: z.array(z.string().min(1).max(256)).max(64).optional(),
   /** For a plan or auto job: an earlier plan of the stack whose approvals may carry over. */
   carryOverFrom: z.string().min(1).max(128).optional(),
+  /** Job tags (a change ticket, say); a stack's `preconditions.requiredJobTags` must be set. */
+  tags: z.record(z.string(), z.string()).optional(),
 });
 export type SubmitJobRequest = z.input<typeof submitJobRequestSchema>;
 
@@ -99,6 +101,7 @@ export const jobViewSchema = z.strictObject({
     })
     .optional(),
   carryOverFrom: z.string().optional(),
+  tags: z.record(z.string(), z.string()).optional(),
 });
 export type JobView = z.output<typeof jobViewSchema>;
 

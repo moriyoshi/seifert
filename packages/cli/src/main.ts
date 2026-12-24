@@ -19,8 +19,8 @@ export const USAGE = `usage:
   seifert validate --deployment <file> [--registry <file>]
   seifert build --deployment <file> --registry <file> --out <dir> [--lock-providers <terraform>]
   seifert infra generate --deployment <file> --registry <file> --out <dir> [--functions <dir>] [--vendor]
-  seifert plan <stack> [--ref <ref>] [--sha <sha>] [--version-id <id>] [--var name=json]... [--timeout 30m] [--carry-over-from <planId>] [--idempotency-key <key>]
-  seifert apply <stack> --plan <planId> [--timeout 30m] [--idempotency-key <key>]
+  seifert plan <stack> [--ref <ref>] [--sha <sha>] [--version-id <id>] [--var name=json]... [--timeout 30m] [--carry-over-from <planId>] [--tag key=value]... [--idempotency-key <key>]
+  seifert apply <stack> --plan <planId> [--timeout 30m] [--tag key=value]... [--idempotency-key <key>]
   seifert status <jobId>
   seifert cancel <jobId> [--reason <text>]
   seifert unlock <stack> [--reason <text>]
@@ -121,6 +121,7 @@ async function client(command: string, args: string[], io: Io) {
       obligation: { type: "string", multiple: true },
       comment: { type: "string" },
       "carry-over-from": { type: "string" },
+      tag: { type: "string", multiple: true },
     },
   });
   const target = positionals[0];
@@ -139,6 +140,15 @@ async function client(command: string, args: string[], io: Io) {
     ...(io.fetch ? { fetch: io.fetch } : {}),
   });
   const key = values["idempotency-key"];
+  const tags = values.tag?.length
+    ? Object.fromEntries(
+        values.tag.map((pair) => {
+          const at = pair.indexOf("=");
+          if (at <= 0) throw new CliError(`--tag ${pair}: expected key=value`);
+          return [pair.slice(0, at), pair.slice(at + 1)];
+        }),
+      )
+    : undefined;
   const reason = values.reason === undefined ? {} : { reason: values.reason };
   let result: { status: number; body: unknown };
   switch (command) {
@@ -156,6 +166,7 @@ async function client(command: string, args: string[], io: Io) {
           ...(values["carry-over-from"]
             ? { carryOverFrom: values["carry-over-from"] }
             : {}),
+          ...(tags ? { tags } : {}),
         },
         key,
       );
@@ -183,6 +194,7 @@ async function client(command: string, args: string[], io: Io) {
           kind: "apply",
           planId: values.plan,
           ...(values.timeout ? { timeout: values.timeout } : {}),
+          ...(tags ? { tags } : {}),
         },
         key,
       );
