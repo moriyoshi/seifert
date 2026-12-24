@@ -38,6 +38,7 @@ export function sampleEvent(
     source: {
       kind: "github",
       type: "github",
+      repoId: 42,
       repo: "org/infra",
       sha: "a".repeat(40),
       ref: "refs/heads/main",

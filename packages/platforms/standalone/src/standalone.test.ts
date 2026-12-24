@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
@@ -20,6 +20,7 @@ import { localVault } from "@moriyoshi/seifert-vault-local/deployment";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   localArchiveSource,
+  localEventsNotifier,
   type Standalone,
   standalonePlatform,
   startStandalone,
@@ -125,6 +126,7 @@ function deploymentOf(
     },
     blob: fsBlob({ root: join(state, "blob") }),
     vault: localVault({ secret: env("SEIFERT_TEST_VAULT_KEY") }),
+    notifier: localEventsNotifier(),
     issuers: [
       {
         preset: "github-actions",
@@ -520,6 +522,20 @@ describe("the standalone platform", () => {
       await putStack(standalone, "approved", "gated");
       const { applied } = await planApproveApply(standalone, 10_000);
       expect(applied.runner.reports.apply?.status).toBe("SUCCEEDED");
+      // The workflow announced the gate's events (at least once, deduplicated by id).
+      const events = (await readFile(join(state, "events.jsonl"), "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { type: string; jobId: string });
+      const gated = events.filter((e) => e.jobId !== applied.job.id);
+      expect(gated.map((e) => e.type)).toEqual(
+        expect.arrayContaining([
+          "stage.opened",
+          "decision.recorded",
+          "gate.approved",
+        ]),
+      );
+      expect(events.map((e) => e.type)).toContain("job.finished");
     } finally {
       await standalone.close();
     }

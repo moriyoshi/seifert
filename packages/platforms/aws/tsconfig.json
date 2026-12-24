@@ -34,6 +34,12 @@
     },
     {
       "path": "../../adapters/vault-kms"
+    },
+    {
+      "path": "../../adapters/notifier-eventbridge"
+    },
+    {
+      "path": "../../adapters/notifier-github-pr"
     }
   ]
 }

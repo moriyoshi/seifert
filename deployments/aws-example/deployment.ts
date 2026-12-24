@@ -6,6 +6,7 @@
 import { s3Blob } from "@moriyoshi/seifert-blob-s3/deployment";
 import type { DeploymentConfig } from "@moriyoshi/seifert-core";
 import { ecsExecutor } from "@moriyoshi/seifert-executor-ecs/deployment";
+import { eventBridgeNotifier } from "@moriyoshi/seifert-notifier-eventbridge/deployment";
 import { sfnOrchestrator } from "@moriyoshi/seifert-orchestrator-sfn/deployment";
 import { awsPlatform } from "@moriyoshi/seifert-platform-aws";
 import { githubAppSource } from "@moriyoshi/seifert-source-github-app/deployment";
@@ -47,6 +48,8 @@ const deployment: DeploymentConfig = {
   },
   blob: s3Blob({ noncurrentVersionRetentionDays: { plans: 1, jobs: 30 } }),
   vault: kmsVault(),
+  // Approval and job events on the deployment's own bus (`<name>-events`); route them with rules.
+  notifier: eventBridgeNotifier(),
   backstopMargin: "10m",
   issuers: [
     {

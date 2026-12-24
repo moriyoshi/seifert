@@ -46,6 +46,7 @@ export interface NotificationEvent {
   };
   /** The job's pinned source (the GitHub notifier needs the repository and commit). */
   source?: Pick<PinnedSource, "kind" | "type"> & {
+    repoId?: number;
     repo?: string;
     sha?: string;
     ref?: string;
@@ -79,6 +80,7 @@ export function notificationSource(
     ? {
         kind: source.kind,
         type: source.type,
+        repoId: source.repoId,
         repo: source.repo,
         sha: source.sha,
         ref: source.ref,

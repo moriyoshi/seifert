@@ -24,7 +24,8 @@ import { create as inProcessOrchestrator } from "@moriyoshi/seifert-orchestrator
 import { create as s3Source } from "@moriyoshi/seifert-source-s3";
 import { create as sqliteStore } from "@moriyoshi/seifert-store-sqlite";
 import { create as localVault } from "@moriyoshi/seifert-vault-local";
-import { configSchema } from "./deployment.js";
+import { configSchema, LOCAL_EVENTS_ID } from "./deployment.js";
+import { localEventsFile } from "./local-events.js";
 import { type Served, serve } from "./serve.js";
 import { servicesApp } from "./services.js";
 
@@ -97,6 +98,7 @@ export async function startStandalone(
   const paths = {
     archives: join(state, "archives"),
     states: join(state, "tfstate"),
+    events: join(state, "events.jsonl"),
     work: join(state, "work"),
     vaultKey: join(state, "vault.key"),
   };
@@ -229,6 +231,9 @@ export async function startStandalone(
           await engine.current?.resume(gate);
         },
       },
+      ...(deployment.notifier?.manifest.id === LOCAL_EVENTS_ID
+        ? { notifier: localEventsFile(paths.events) }
+        : {}),
       ...(options.logger ? { logger: options.logger } : {}),
     });
     const orchestratorConfig = resolveEnv(

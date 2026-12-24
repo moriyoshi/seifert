@@ -19,6 +19,8 @@ import {
 } from "@moriyoshi/seifert-core";
 import { create as ecsExecutor } from "@moriyoshi/seifert-executor-ecs";
 import { createApiApp, createAuthenticator } from "@moriyoshi/seifert-http";
+import { create as eventBridgeNotifier } from "@moriyoshi/seifert-notifier-eventbridge";
+import { create as githubPrNotifier } from "@moriyoshi/seifert-notifier-github-pr";
 import { create as sfnOrchestrator } from "@moriyoshi/seifert-orchestrator-sfn";
 import { create as githubSource } from "@moriyoshi/seifert-source-github-app";
 import { create as s3Source } from "@moriyoshi/seifert-source-s3";
@@ -97,6 +99,13 @@ export const runtimeEnvironmentSchema = z.looseObject({
   SEIFERT_VAULT_KEY_ID: z.string().optional(),
   SEIFERT_STATE_MACHINE_ARN: z.string().optional(),
   [ENV.executors]: json(executorsSchema).optional(),
+  [ENV.notifier]: json(
+    z.strictObject({
+      adapter: z.enum(["notifier-eventbridge", "notifier-github-pr"]),
+      config: z.record(z.string(), z.unknown()),
+    }),
+  ).optional(),
+  SEIFERT_NOTIFIER_EVENT_BUS: z.string().optional(),
   [ENV.issuers]: json(z.array(z.unknown())).optional(),
   [ENV.proxyAuth]: json(z.record(z.string(), z.unknown())).optional(),
 });
@@ -124,6 +133,14 @@ export function parseRuntimeEnvironment(
   need("SEIFERT_VAULT_KEY_ID", "steps");
   need(ENV.executors, "steps");
   need(ENV.proxyAuth, "dashboard");
+  if (
+    env.SEIFERT_ROLES.includes("steps") &&
+    env.SEIFERT_NOTIFIER?.adapter === "notifier-eventbridge" &&
+    env.SEIFERT_NOTIFIER_EVENT_BUS === undefined
+  )
+    throw new Error(
+      "seifert: refusing to start: SEIFERT_NOTIFIER_EVENT_BUS: required by notifier-eventbridge",
+    );
   return env;
 }
 
@@ -317,11 +334,31 @@ export async function deployedRuntime(
         { ...executor.settings, maxTimeoutSec: executor.maxTimeoutSec },
         { ...aws, environment, clock },
       );
+    const notifier = env.SEIFERT_NOTIFIER;
     runtime.steps = new JobWorkflow({
       store,
       scheduler,
       stacks,
       sources,
+      ...(notifier
+        ? {
+            notifier:
+              notifier.adapter === "notifier-eventbridge"
+                ? eventBridgeNotifier(
+                    {
+                      ...(notifier.config as Record<string, unknown>),
+                      busArn: env.SEIFERT_NOTIFIER_EVENT_BUS as string,
+                    } as never,
+                    { ...aws, environment },
+                  )
+                : githubPrNotifier(notifier.config as never, {
+                    secretSource,
+                    environment,
+                    clock,
+                    ...(fetchImpl ? { fetch: fetchImpl } : {}),
+                  }),
+          }
+        : {}),
       // GateWait resumes its own wait through Step Functions (`SendTaskSuccess`).
       orchestrator: sfnOrchestrator(
         { stateMachineArn: env.SEIFERT_STATE_MACHINE_ARN as string },

@@ -63,6 +63,18 @@
       "@moriyoshi/seifert-vault-kms/deployment": [
         "packages/adapters/vault-kms/src/deployment.ts"
       ],
+      "@moriyoshi/seifert-notifier-github-pr": [
+        "packages/adapters/notifier-github-pr/src/index.ts"
+      ],
+      "@moriyoshi/seifert-notifier-github-pr/deployment": [
+        "packages/adapters/notifier-github-pr/src/deployment.ts"
+      ],
+      "@moriyoshi/seifert-notifier-eventbridge": [
+        "packages/adapters/notifier-eventbridge/src/index.ts"
+      ],
+      "@moriyoshi/seifert-notifier-eventbridge/deployment": [
+        "packages/adapters/notifier-eventbridge/src/deployment.ts"
+      ],
       "@moriyoshi/seifert-blob-fs": ["packages/adapters/blob-fs/src/index.ts"],
       "@moriyoshi/seifert-blob-fs/deployment": [
         "packages/adapters/blob-fs/src/deployment.ts"

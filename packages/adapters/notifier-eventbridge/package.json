@@ -1,0 +1,36 @@
+{
+  "name": "@moriyoshi/seifert-notifier-eventbridge",
+  "version": "0.0.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "development": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./deployment": {
+      "development": "./src/deployment.ts",
+      "types": "./dist/deployment.d.ts",
+      "import": "./dist/deployment.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": "^22.18.0 || >=23.6.0"
+  },
+  "dependencies": {
+    "zod": "4.6.7",
+    "@moriyoshi/seifert-aws-signing": "workspace:*"
+  },
+  "peerDependencies": {
+    "@moriyoshi/seifert-core": "workspace:^"
+  },
+  "devDependencies": {
+    "@moriyoshi/seifert-core": "workspace:*",
+    "@moriyoshi/seifert-testing": "workspace:*"
+  }
+}

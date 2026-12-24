@@ -33,6 +33,7 @@ import { z } from "zod";
  * Environment the functions get (the deployed runtime reads it, `runtime.ts`): the adapters'
  * bindings, `SEIFERT_ROLES`, `SEIFERT_SOURCES` (each `sources` key's adapter and config, with the
  * GitHub App key's secret ARN), `SEIFERT_EXECUTORS` (steps: each executor's run-task settings),
+ * `SEIFERT_NOTIFIER` (steps: the notifier's adapter and config, when there is one),
  * `SEIFERT_ISSUERS` (api) and `SEIFERT_PROXY_AUTH` (dashboard) as JSON, `SEIFERT_BACKSTOP_MARGIN_MS`
  * when the deployment sets `backstopMargin`, and `SEIFERT_REGISTRY` / `SEIFERT_REGISTRY_SHA256`,
  * the compiled stack registry's content-addressed object.
@@ -45,6 +46,7 @@ export const ENV = {
   deployment: "SEIFERT_DEPLOYMENT",
   sources: "SEIFERT_SOURCES",
   executors: "SEIFERT_EXECUTORS",
+  notifier: "SEIFERT_NOTIFIER",
   issuers: "SEIFERT_ISSUERS",
   proxyAuth: "SEIFERT_PROXY_AUTH",
   backstopMargin: "SEIFERT_BACKSTOP_MARGIN_MS",
@@ -67,9 +69,10 @@ const SUPPORTED: Record<string, readonly string[]> = {
   blob: ["blob-s3"],
   vault: ["vault-kms"],
   signer: ["signer-aws-kms"],
+  notifier: ["notifier-eventbridge", "notifier-github-pr"],
 };
 /** Optional ports whose slices are not built yet. */
-const LATER: Record<string, string> = { notifier: "S7", reviewer: "S11" };
+const LATER: Record<string, string> = { reviewer: "S11" };
 
 const role = z.enum(FUNCTION_ROLES);
 const LOG_RETENTION_DAYS = [
@@ -196,8 +199,18 @@ function jsonEnvironmentOf(
   const environment: Record<string, InfraValue> = {
     [ENV.sources]: sourcesValue(view),
   };
-  if (fn.roles.includes("steps"))
+  if (fn.roles.includes("steps")) {
     environment[ENV.executors] = executorsValue(view);
+    // The workflow announces approval and job events (the Notify step).
+    const notifier = (view.selections ?? []).find(
+      (selection) => selection.kind === "notifier",
+    );
+    if (notifier)
+      environment[ENV.notifier] = {
+        adapter: notifier.id,
+        config: notifier.config as Record<string, InfraValue>,
+      };
+  }
   if (fn.roles.includes("api") && view.settings?.issuers !== undefined)
     environment[ENV.issuers] = view.settings.issuers as unknown as InfraValue;
   if (fn.roles.includes("dashboard") && view.settings?.proxyAuth !== undefined)
@@ -257,7 +270,14 @@ function slotIssues(deployment: DeploymentConfig): DeploymentValidationIssue[] {
         message: `The aws platform composes ${allowed.join(" or ")} here, not ${id}`,
       });
   };
-  for (const slot of ["store", "orchestrator", "blob", "vault", "signer"]) {
+  for (const slot of [
+    "store",
+    "orchestrator",
+    "blob",
+    "vault",
+    "signer",
+    "notifier",
+  ]) {
     const selection = (
       deployment as unknown as Record<string, { manifest: { id: string } }>
     )[slot];

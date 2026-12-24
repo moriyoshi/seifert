@@ -25,8 +25,10 @@
   "dependencies": {
     "@moriyoshi/seifert-aws-signing": "workspace:*",
     "@moriyoshi/seifert-core": "workspace:*",
-    "@moriyoshi/seifert-http": "workspace:*",
     "@moriyoshi/seifert-executor-ecs": "workspace:*",
+    "@moriyoshi/seifert-http": "workspace:*",
+    "@moriyoshi/seifert-notifier-eventbridge": "workspace:*",
+    "@moriyoshi/seifert-notifier-github-pr": "workspace:*",
     "@moriyoshi/seifert-orchestrator-sfn": "workspace:*",
     "@moriyoshi/seifert-source-github-app": "workspace:*",
     "@moriyoshi/seifert-source-s3": "workspace:*",

@@ -66,6 +66,14 @@ describe("the aws platform", () => {
       "SEIFERT_ISSUERS",
       "SEIFERT_SOURCES",
     ]);
+    // The workflow (steps) announces events through the example's EventBridge notifier.
+    expect(platform.json_environment.shared?.SEIFERT_NOTIFIER).toEqual({
+      adapter: "notifier-eventbridge",
+      config: {},
+    });
+    expect(platform.functions.shared?.environment).toMatchObject({
+      SEIFERT_NOTIFIER_EVENT_BUS: "${module.notifier.bus_arn}",
+    });
     expect(platform.json_environment.shared?.SEIFERT_EXECUTORS).toEqual({
       ecs: {
         adapter: "executor-ecs",

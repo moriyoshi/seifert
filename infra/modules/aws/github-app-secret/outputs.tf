@@ -4,5 +4,5 @@ output "secret_arn" {
 }
 output "policies" {
   value       = local.policies
-  description = "seifert-type=map(map(json-document)); seifert-keys=resolve.primary,mint.primary; secretsmanager:GetSecretValue on the one secret"
+  description = "seifert-type=map(map(json-document)); seifert-keys=resolve.primary,mint.primary,publish.primary; secretsmanager:GetSecretValue on the one secret"
 }

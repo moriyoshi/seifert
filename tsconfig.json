@@ -69,6 +69,12 @@
     },
     {
       "path": "./packages/platforms/standalone"
+    },
+    {
+      "path": "./packages/adapters/notifier-eventbridge"
+    },
+    {
+      "path": "./packages/adapters/notifier-github-pr"
     }
   ]
 }

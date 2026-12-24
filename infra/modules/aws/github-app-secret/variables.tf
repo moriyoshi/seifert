@@ -20,3 +20,12 @@ variable "protection" {
     error_message = "protection must be production or disposable."
   }
 }
+variable "secret_suffix" {
+  type        = string
+  description = "The secret's name after <name>-: one per GitHub App (the source's and the notifier's)."
+  default     = "github-app-private-key"
+  validation {
+    condition     = can(regex("^[a-z0-9][a-z0-9-]{0,63}$", var.secret_suffix))
+    error_message = "secret_suffix must be lowercase letters, digits or hyphens."
+  }
+}

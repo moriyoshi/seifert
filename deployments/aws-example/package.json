@@ -9,6 +9,7 @@
     "@moriyoshi/seifert-blob-s3": "workspace:*",
     "@moriyoshi/seifert-core": "workspace:*",
     "@moriyoshi/seifert-executor-ecs": "workspace:*",
+    "@moriyoshi/seifert-notifier-eventbridge": "workspace:*",
     "@moriyoshi/seifert-orchestrator-sfn": "workspace:*",
     "@moriyoshi/seifert-platform-aws": "workspace:*",
     "@moriyoshi/seifert-source-github-app": "workspace:*",

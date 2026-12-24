@@ -193,6 +193,9 @@ importers:
       '@moriyoshi/seifert-executor-ecs':
         specifier: workspace:*
         version: link:../../packages/adapters/executor-ecs
+      '@moriyoshi/seifert-notifier-eventbridge':
+        specifier: workspace:*
+        version: link:../../packages/adapters/notifier-eventbridge
       '@moriyoshi/seifert-orchestrator-sfn':
         specifier: workspace:*
         version: link:../../packages/adapters/orchestrator-sfn
@@ -258,6 +261,35 @@ importers:
         version: link:../../testing
 
   packages/adapters/executor-local:
+    dependencies:
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@moriyoshi/seifert-core':
+        specifier: workspace:*
+        version: link:../../core
+      '@moriyoshi/seifert-testing':
+        specifier: workspace:*
+        version: link:../../testing
+
+  packages/adapters/notifier-eventbridge:
+    dependencies:
+      '@moriyoshi/seifert-aws-signing':
+        specifier: workspace:*
+        version: link:../../aws-signing
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@moriyoshi/seifert-core':
+        specifier: workspace:*
+        version: link:../../core
+      '@moriyoshi/seifert-testing':
+        specifier: workspace:*
+        version: link:../../testing
+
+  packages/adapters/notifier-github-pr:
     dependencies:
       zod:
         specifier: 4.6.7
@@ -491,6 +523,12 @@ importers:
       '@moriyoshi/seifert-http':
         specifier: workspace:*
         version: link:../../http
+      '@moriyoshi/seifert-notifier-eventbridge':
+        specifier: workspace:*
+        version: link:../../adapters/notifier-eventbridge
+      '@moriyoshi/seifert-notifier-github-pr':
+        specifier: workspace:*
+        version: link:../../adapters/notifier-github-pr
       '@moriyoshi/seifert-orchestrator-sfn':
         specifier: workspace:*
         version: link:../../adapters/orchestrator-sfn

@@ -30,6 +30,8 @@ import { z } from "zod";
 export const PLATFORM_ID = "standalone";
 /** The selection id of the standalone archive source (`localArchiveSource`). */
 export const LOCAL_ARCHIVES_ID = "source-local-archives";
+/** The standalone platform's notifier: events as JSON lines in `<stateDirectory>/events.jsonl`. */
+export const LOCAL_EVENTS_ID = "notifier-local-events";
 
 const role = z.enum(FUNCTION_ROLES);
 export const configSchema = z.strictObject({
@@ -53,6 +55,7 @@ const SUPPORTED: Record<string, readonly string[]> = {
   sources: [LOCAL_ARCHIVES_ID],
   blob: ["blob-fs"],
   vault: ["vault-local"],
+  notifier: [LOCAL_EVENTS_ID],
 };
 
 export function deploymentIssues(
@@ -93,7 +96,9 @@ export function deploymentIssues(
       ]?.manifest.id ?? "",
       slot,
     );
-  for (const slot of ["notifier", "reviewer", "signer"])
+  if (deployment.notifier)
+    check("notifier", deployment.notifier.manifest.id, "notifier");
+  for (const slot of ["reviewer", "signer"])
     if ((deployment as unknown as Record<string, unknown>)[slot] !== undefined)
       issues.push({
         path: slot,
@@ -152,6 +157,32 @@ export function localArchiveSource(config: {
     },
     config: archiveSourceConfig.parse(config),
     runtimeModule: "@moriyoshi/seifert-source-s3",
+  };
+}
+
+/**
+ * The standalone platform's notifier (no cloud): each approval and job event appended once (by
+ * its id) as a JSON line to `<stateDirectory>/events.jsonl`, for local tools to follow.
+ */
+export function localEventsNotifier(): AdapterSelection {
+  return {
+    manifest: {
+      id: LOCAL_EVENTS_ID,
+      kind: "notifier",
+      configSchema: z.strictObject({}),
+      capabilities: { delivery: "at-least-once" },
+      runtimes: ["node"],
+      requires: ["writable-filesystem"],
+    },
+    infra: {
+      module: { provider: "local", component: "local-events", outputs: {} },
+      inputs: () => ({}),
+      resources: { primary: "local" },
+      capabilities: { publish: { primary: null } },
+      bindings: [],
+    },
+    config: {},
+    runtimeModule: "@moriyoshi/seifert-platform-standalone",
   };
 }
 

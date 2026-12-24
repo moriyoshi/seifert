@@ -4,11 +4,14 @@ export {
   deploymentIssues,
   infra,
   LOCAL_ARCHIVES_ID,
+  LOCAL_EVENTS_ID,
   localArchiveSource,
+  localEventsNotifier,
   manifest,
   PLATFORM_ID,
   standalonePlatform,
 } from "./deployment.js";
+export { localEventsFile } from "./local-events.js";
 export {
   type Standalone,
   type StandaloneOptions,

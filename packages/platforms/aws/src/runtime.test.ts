@@ -119,6 +119,27 @@ describe("the deployed runtime", () => {
     ).rejects.toThrow(/has SHA-256/);
   });
 
+  it("gives the workflow its notifier, and refuses an EventBridge notifier without its bus", async () => {
+    const notifier = JSON.stringify({
+      adapter: "notifier-eventbridge",
+      config: {},
+    });
+    await expect(
+      deployedRuntime(await environment({ SEIFERT_NOTIFIER: notifier }), {
+        fetch: fakeAws(),
+      }),
+    ).rejects.toThrow(/SEIFERT_NOTIFIER_EVENT_BUS/);
+    const runtime = await deployedRuntime(
+      await environment({
+        SEIFERT_NOTIFIER: notifier,
+        SEIFERT_NOTIFIER_EVENT_BUS:
+          "arn:aws:events:ap-northeast-1:111111111111:event-bus/seifert-example-events",
+      }),
+      { fetch: fakeAws() },
+    );
+    expect(runtime.steps).toBeDefined();
+  });
+
   it("serves the api over HTTP API events and the steps over step events", async () => {
     const runtime = await deployedRuntime(await environment(), {
       fetch: fakeAws(),
