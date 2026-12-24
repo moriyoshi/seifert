@@ -71,7 +71,7 @@ run "task_definition" {
     error_message = "Only ECS tasks of this account assume the roles."
   }
   assert {
-    condition     = aws_vpc_security_group_egress_rule.https.from_port == 443 && aws_vpc_security_group_egress_rule.https.to_port == 443 && aws_vpc_security_group_egress_rule.https.ip_protocol == "tcp"
+    condition     = aws_vpc_security_group_egress_rule.https["0.0.0.0/0"].from_port == 443 && aws_vpc_security_group_egress_rule.https["0.0.0.0/0"].to_port == 443 && aws_vpc_security_group_egress_rule.https["0.0.0.0/0"].ip_protocol == "tcp" && length(aws_vpc_security_group_egress_rule.prefix_lists) == 0
     error_message = "HTTPS egress only."
   }
   assert {

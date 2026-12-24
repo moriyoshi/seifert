@@ -30,7 +30,7 @@ export {
 } from "./deployment.js";
 export { InProcessOrchestrator, STOPPED_ERROR } from "./engine.js";
 
-/** The in-process `Orchestrator`. TODO(S6c): the standalone platform builds `steps` from its ports. */
+/** The in-process `Orchestrator` (the standalone platform builds `steps` from its ports). */
 export function create(
   config: Config,
   bindings: Bindings,

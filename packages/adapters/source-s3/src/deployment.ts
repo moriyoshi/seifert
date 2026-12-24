@@ -63,9 +63,8 @@ export const manifest: AdapterManifest<SelectionConfig> = {
  * operator's), only the policies over the configured locations. `resolve` is
  * `s3:GetBucketVersioning` on the buckets and `s3:GetObject` and `s3:GetObjectVersion` on the
  * prefixes (a HEAD without a version needs `GetObject`); `fetch` is `s3:GetObjectVersion` only, so
- * the runner can read nothing but named versions. TODO(S6): scope the runner's `fetch` to the
- * job's stack (`seifert:stack` session tag) once archive keys carry the stack name, and wire the
- * module into the generated root.
+ * the runner can read nothing but named versions, and only under `<prefix>${aws:PrincipalTag/
+ * seifert:stack}/`: the registry requires every stack's key to lie under `<prefix><stack>/`.
  */
 export const infra: InfraDescriptor<SelectionConfig> = {
   module: {

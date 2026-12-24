@@ -9,7 +9,9 @@
 #   cancellation (one SIGINT to Terraform, the hard stop after its cancel grace, then its report),
 #   and only after 120 s does ECS send SIGKILL.
 # - No public IP and no ingress; the security group allows HTTPS egress only (AWS endpoints and the
-#   source hosts; TODO(S6c): the per-job egress allow-list in front of it).
+#   source hosts: a security group allows addresses, not host names, so `egress_cidr_blocks` and
+#   `egress_prefix_list_ids` (the S3 prefix list) narrow it; a host-name allow-list for
+#   api.github.com and codeload.github.com needs a proxy or AWS Network Firewall: Later).
 # - The execution role can only pull the image and write this log group. The task role is the
 #   runner's base identity and may do one thing: assume the job role with the session tags
 #   `seifert:job`, `seifert:stack`, `seifert:plan` (ARCHITECTURE.md, "Runner writes", decided
@@ -126,12 +128,24 @@ resource "aws_security_group" "this" {
   tags        = var.tags
 }
 resource "aws_vpc_security_group_egress_rule" "https" {
+  for_each          = toset(var.egress_cidr_blocks)
   security_group_id = aws_security_group.this.id
   description       = "HTTPS to AWS endpoints and source hosts"
   ip_protocol       = "tcp"
   from_port         = 443
   to_port           = 443
-  cidr_ipv4         = "0.0.0.0/0"
+  cidr_ipv4         = each.value
+}
+# HTTPS to AWS-managed prefix lists (com.amazonaws.<region>.s3 for a gateway endpoint), so egress
+# can be narrowed below 0.0.0.0/0 where the network reaches the other endpoints privately.
+resource "aws_vpc_security_group_egress_rule" "prefix_lists" {
+  for_each          = toset(var.egress_prefix_list_ids)
+  security_group_id = aws_security_group.this.id
+  description       = "HTTPS to a managed prefix list"
+  ip_protocol       = "tcp"
+  from_port         = 443
+  to_port           = 443
+  prefix_list_id    = each.value
 }
 resource "aws_ecs_task_definition" "this" {
   family                   = local.family

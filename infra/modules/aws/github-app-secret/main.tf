@@ -2,7 +2,6 @@
 # The module creates the secret only; the operator puts the App's private key PEM into it, so no
 # credential passes through Terraform state. `resolve` (api) and `mint` (steps) read it to sign
 # App JWTs; the runner gets no access: it fetches with the installation token from the vault.
-# TODO(S6): wire the module into the generated root and the runner's egress allow-list.
 resource "aws_secretsmanager_secret" "this" {
   name                    = "${var.name}-github-app-private-key"
   description             = "Seifert ${var.name}: GitHub App private key (PEM)"

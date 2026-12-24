@@ -42,7 +42,7 @@ variable "subnet_ids" {
 }
 variable "image" {
   type        = string
-  description = "The runner image, pinned by digest (TODO(S6c): from seifert build)."
+  description = "The runner image, pinned by digest (the image seifert build's runner-image/ context builds)."
   validation {
     condition     = can(regex("@sha256:[0-9a-f]{64}$", var.image))
     error_message = "image must be pinned by digest (<repository>@sha256:<64 hex>)."
@@ -109,5 +109,25 @@ variable "states_run_task_template" {
   validation {
     condition     = can(jsondecode(var.states_run_task_template))
     error_message = "states_run_task_template must be JSON."
+  }
+}
+variable "egress_cidr_blocks" {
+  type        = list(string)
+  description = "IPv4 ranges the runner may reach over HTTPS (AWS endpoints, GitHub); 0.0.0.0/0 by default, since a security group cannot name hosts."
+  default     = ["0.0.0.0/0"]
+  nullable    = false
+  validation {
+    condition     = alltrue([for cidr in var.egress_cidr_blocks : can(cidrhost(cidr, 0))])
+    error_message = "egress_cidr_blocks must be IPv4 CIDR blocks."
+  }
+}
+variable "egress_prefix_list_ids" {
+  type        = list(string)
+  description = "Managed prefix lists the runner may reach over HTTPS (for example the S3 gateway endpoint's com.amazonaws.<region>.s3)."
+  default     = []
+  nullable    = false
+  validation {
+    condition     = alltrue([for id in var.egress_prefix_list_ids : can(regex("^pl-[0-9a-f]{8,17}$", id))])
+    error_message = "egress_prefix_list_ids must be prefix list IDs (pl-...)."
   }
 }

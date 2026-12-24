@@ -15,7 +15,7 @@ import {
  *
  * Only the default workspace is read (the runner selects no other), and a backend with custom
  * endpoints is refused: the runner would sign requests to wherever they point. Other backend
- * types are refused with a message (TODO(S6c): any that a deployment's stacks use).
+ * types are refused with a message (Later: any that a deployment's stacks use).
  */
 export interface BackendLockOptions {
   credentials: () => Promise<AwsCredentials>;

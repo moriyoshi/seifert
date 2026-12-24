@@ -60,8 +60,8 @@ export const manifest: AdapterManifest<SelectionConfig> = {
  * HCL module contract (`infra/modules/aws/github-app-secret`): a Secrets Manager secret the
  * operator puts the App's private key PEM into (the module creates no value), and one policy per
  * capability that needs it: `resolve` and `mint` are `secretsmanager:GetSecretValue` on that one
- * secret. `fetch` has no policy. TODO(S6): the egress allow-list for the runner (`api.github.com`
- * and the archive hosts), and the module's wiring into the generated root.
+ * secret. `fetch` has no policy. The runner's egress to `api.github.com` and the archive hosts is
+ * HTTPS to anywhere at the security group (hostnames need a proxy or a firewall: Later).
  */
 export const infra: InfraDescriptor<SelectionConfig> = {
   module: {

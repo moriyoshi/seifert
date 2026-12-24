@@ -51,8 +51,8 @@ runOrchestratorContract("orchestrator-sfn", () => {
 
 /**
  * `executor-ecs`'s `toStatesParameters(runTaskRequest(settings, STATE_MACHINE_RUN))` for one
- * cluster, written out (an adapter may not import another; the AWS platform composes the two,
- * TODO(S6c)).
+ * cluster, written out (an adapter may not import another: the descriptor embeds the
+ * `ecs-runner` module's `states_run_task` output, which `executor-ecs` renders).
  */
 const RUN_TASK = {
   Cluster: "arn:aws:ecs:ap-northeast-1:111111111111:cluster/seifert-runner",

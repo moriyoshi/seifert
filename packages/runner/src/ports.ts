@@ -156,7 +156,7 @@ export interface RunnerContext {
   source: RunnerSourceAccess;
   /** Bounds for extracting the source archive (defaults in `archive.ts`). */
   extractLimits?: Partial<ExtractLimits>;
-  /** The generators the image ships, by tool (in the image: TODO(S6)). */
+  /** The generators the image ships, by tool (none: generators are disabled, decided 2026-12-23). */
   generators?: GeneratorInstalls;
   /** The plan's saved `plan.bin` for an apply (`BlobStore.get` of `planBlobKey`). */
   fetchPlanFile(planId: string): Promise<Uint8Array>;

@@ -951,9 +951,9 @@ export function rawAuthSettings(config: {
  * Deployment-time validation of `issuers` and `proxyAuth`: config references must resolve (a
  * declared variable, a runtime environment value, or for a seifert issuer's `jwks` the signer's
  * public key set), and the settings must parse with references replaced by placeholders.
- * TODO(S6): deliver the settings to the api and dashboard functions as environment values, with
- * errtraq's size budget check, and refuse an `api` role without issuers or a `dashboard` role
- * without `proxyAuth` once the platform's roles are wired to entry points.
+ * The platforms deliver the settings to their entry points (aws: `SEIFERT_ISSUERS` and
+ * `SEIFERT_PROXY_AUTH` with the environment size budget); `inspect` refuses an `api` role without
+ * issuers and a `dashboard` role without `proxyAuth`.
  */
 export function authSettingsIssues(
   deployment: Pick<DeploymentConfig, "name" | "variables" | "signer"> & {

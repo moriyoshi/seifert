@@ -332,7 +332,7 @@ async function prepare(
       },
     ]);
   // The token's sha claim is checked by the API at submission and NEEDS_ATTENTION by the
-  // scheduler at acquisition; the caller identity below. TODO(S6c): required job tags.
+  // scheduler at acquisition; the caller identity below. TODO(S7): required job tags (requests carry no tags yet).
   // A force-unlock changes no infrastructure, so change windows do not hold it back.
   if (job.kind !== "unlock") {
     const windows = evaluateChangeWindows(merged.changeWindows, {

@@ -73,7 +73,7 @@ export const selectionConfigSchema = z
       .array(z.string().regex(/^subnet-[0-9a-f]{8,17}$/))
       .min(1)
       .max(16),
-    /** The runner image, pinned by digest (TODO(S6c): from `seifert build`). */
+    /** The runner image, pinned by digest (the image `seifert build`'s `runner-image/` builds). */
     image: z
       .string()
       .max(1024)
@@ -100,6 +100,19 @@ export const selectionConfigSchema = z
       .min(60)
       .max(7 * 86400)
       .default(86400),
+    /**
+     * Where the runner may connect over HTTPS. A security group allows addresses, not host names:
+     * `0.0.0.0/0` by default; narrow it to ranges and AWS prefix lists (the S3 gateway endpoint's)
+     * where the network reaches the AWS endpoints privately. Host names (api.github.com,
+     * codeload.github.com) need a proxy or a firewall in front (Later).
+     */
+    egressCidrBlocks: z
+      .array(z.string().regex(/^\d{1,3}(?:\.\d{1,3}){3}\/\d{1,2}$/))
+      .min(0)
+      .optional(),
+    egressPrefixListIds: z
+      .array(z.string().regex(/^pl-[0-9a-f]{8,17}$/))
+      .optional(),
     logRetentionDays: z
       .number()
       .int()
@@ -203,8 +216,8 @@ function runnerTaskEnvironment(
  * `seifert:plan`, none transitive (ARCHITECTURE.md, "Runner writes"). Its ARN reaches the runner
  * as `SEIFERT_JOB_ROLE_ARN` in the task definition.
  *
- * Policies by capability: `run` (the workflow engine, the state machine's role: TODO(S6c) the
- * `step-functions` module takes it) is `ecs:RunTask` on the task definition family in this
+ * Policies by capability: `run` (the workflow engine: the `step-functions` module attaches it to
+ * the state machine's role) is `ecs:RunTask` on the task definition family in this
  * cluster, `ecs:DescribeTasks` and `ecs:StopTask` on the cluster's tasks, `ecs:TagResource` at task
  * creation, and `iam:PassRole` of the task and execution roles to ECS only; `control` (the `steps`
  * role: `find`, `status`, `cancel`) is `ecs:ListTasks` in the cluster and `ecs:DescribeTasks`,
@@ -244,6 +257,12 @@ export const infra: InfraDescriptor<SelectionConfig> = {
       architecture: parsed.architecture === "arm64" ? "ARM64" : "X86_64",
       ephemeral_storage_gib: parsed.ephemeralDiskGiB,
       log_retention_days: parsed.logRetentionDays,
+      ...(parsed.egressCidrBlocks
+        ? { egress_cidr_blocks: [...parsed.egressCidrBlocks] }
+        : {}),
+      ...(parsed.egressPrefixListIds
+        ? { egress_prefix_list_ids: [...parsed.egressPrefixListIds] }
+        : {}),
       job_role_policies: runnerPolicies(deployment),
       // The same RunTask the adapter's `start` sends, with the job values as the state machine's
       // JSONata expressions; the module fills in its own ARNs (`states_run_task`).

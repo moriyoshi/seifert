@@ -17,7 +17,7 @@ export type SelectionConfig = z.input<typeof selectionConfigSchema>;
  * acquisition and status transitions are `BEGIN IMMEDIATE` transactions, so
  * `conditionalWrites` holds. Every role shares the process, so no requirement row needs an IAM
  * policy and the runner's `job-write` scope is the process boundary (the standalone runner is a
- * local child process; TODO(S6)). A platform without a writable filesystem and a long-lived,
+ * local child process of the standalone server, `executor-local`). A platform without a writable filesystem and a long-lived,
  * shared process refuses it at validation through `requires`.
  */
 export const manifest: AdapterManifest<SelectionConfig> = {

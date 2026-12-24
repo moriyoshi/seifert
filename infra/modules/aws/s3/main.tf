@@ -40,8 +40,8 @@ resource "aws_s3_bucket_policy" "tls" {
 # `plans/` by default because plan files hold sensitive values.
 # The runner's `job-read` and `job-write` are confined to its own plan's and job's directory by
 # the `seifert:plan` and `seifert:job` tags of its IAM session, and grant nothing when a tag is
-# absent (an unlock job has no plan). TODO(S6c): the audit export bucket with Object Lock, with
-# the exporter that writes it.
+# absent (an unlock job has no plan). TODO(S7): the audit export bucket with Object Lock, with
+# the exporter that writes it (with the approval decisions it must carry).
 resource "aws_s3_bucket_versioning" "this" {
   bucket = aws_s3_bucket.this.id
   versioning_configuration { status = "Enabled" }

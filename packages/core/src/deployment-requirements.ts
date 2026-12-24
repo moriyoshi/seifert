@@ -39,7 +39,7 @@ const row = (
  *   stores it in the vault, publishes events and invokes the managed reviewer.
  * - The workflow engine itself is not a function role. On AWS the state machine's execution role
  *   starts runners (`ecs:runTask.sync`) and invokes `steps`; the `step-functions` module builds it
- *   from the executors' `run` policies (TODO(S6c)). The in-process engine runs inside the
+ *   from the executors' `run` policies. The in-process engine runs inside the
  *   standalone process, which needs no IAM grants.
  * - `runner` writes only its own job's progress (`job-write`, scoped by session tag), reads and
  *   writes only its own plan's and job's artifacts (`job-read`, `job-write`, scoped by the

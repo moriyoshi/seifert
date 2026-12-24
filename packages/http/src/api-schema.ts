@@ -1,6 +1,6 @@
 /**
  * The Bearer-JWS API's request and response shapes (ARCHITECTURE.md, "Components" and
- * "Authorization"), in one place for the server (`api.ts`) and the CLI (TODO(S6c)). Requests are
+ * "Authorization"), in one place for the server (`api.ts`) and the CLI (`packages/cli/src/client.ts`). Requests are
  * strict: an unknown field is an error, never ignored.
  */
 import { z } from "zod";
