@@ -78,14 +78,75 @@ describe("stack registry", () => {
     ]);
     const none = parseStackRegistry({ net: entry() }, options);
     expect(none.ok && none.registry.get("net")?.approval).toBe("none");
-    // A policy is accepted by the registry and stays opaque until S7 (the API refuses it).
+    // A policy is parsed (S7); its issues carry their own paths.
+    expect(paths({ net: entry({ approval: { stages: [] } }) })).toEqual([
+      "stacks.net.approval.stages",
+    ]);
     const policy = parseStackRegistry(
-      { net: entry({ approval: { stages: [] } }) },
+      {
+        net: entry({
+          approval: {
+            stages: [
+              {
+                name: "owners",
+                obligations: [
+                  { id: "platform", scope: "all", require: { human: 1 } },
+                ],
+              },
+            ],
+          },
+        }),
+      },
       options,
     );
-    expect(policy.ok && policy.registry.get("net")?.approval).toEqual({
-      stages: [],
-    });
+    const parsed = policy.ok ? policy.registry.get("net")?.approval : undefined;
+    expect(parsed !== "none" && parsed?.timeout).toBe("48h");
+    expect(
+      paths({
+        net: entry({
+          approval: {
+            holdLeaseDuringApproval: true,
+            stages: [
+              {
+                name: "owners",
+                obligations: [
+                  { id: "platform", scope: "all", require: { human: 1 } },
+                ],
+              },
+            ],
+          },
+        }),
+      }),
+    ).toEqual(["stacks.net.approval"]);
+  });
+
+  it("refuses obligations a provider or provisioner exception names but the policy lacks", () => {
+    expect(
+      paths({
+        net: entry({
+          providers: {
+            allow: [
+              {
+                source: "registry.terraform.io/hashicorp/local",
+                requireObligation: "security",
+              },
+            ],
+          },
+          provisioners: {
+            allow: [
+              {
+                address: "terraform_data.x",
+                types: ["local-exec"],
+                requireObligation: "security",
+              },
+            ],
+          },
+        }),
+      }),
+    ).toEqual([
+      "stacks.net.providers.allow.0.requireObligation",
+      "stacks.net.provisioners.allow.0.requireObligation",
+    ]);
   });
 
   it("uses one stack name rule in the registry and in grants", () => {

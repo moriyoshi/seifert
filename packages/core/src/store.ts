@@ -36,8 +36,10 @@ export interface PrincipalSnapshot {
   subject: string;
   canonicalId: string;
   actor: Actor | "system";
-  /** TODO(S6): the verified claims, for the audit trail. */
+  /** The verified claims, for the audit trail and obligation eligibility. */
   claims?: Record<string, JsonValue>;
+  /** The source asserts only verified email addresses (proxies with `assumeEmailVerified`). */
+  emailTrusted?: boolean;
 }
 
 /** The scheduler's own identity, for events no principal caused (staleness, lease expiry). */
@@ -102,6 +104,21 @@ export interface JobRecord extends Job {
   idempotency?: { key: string; request: string };
   /** The executor run of the current phase, once the workflow knows it. */
   executor?: { key: string; handle?: ExecutorHandleRecord };
+  /**
+   * The approval gate (S7): when it and each stage opened, and the task token of the wait the
+   * gate is in (the API resumes it when a decision is recorded).
+   */
+  gate?: GateRecord;
+  /** A plan job's plan whose approvals may carry over to this one (`carryOverFrom`). */
+  carryOverFrom?: string;
+}
+
+export interface GateRecord {
+  openedAt: number;
+  stages: Record<string, number>;
+  token?: string;
+  /** Carry-over links were recorded (once, when the gate opened). */
+  linked?: boolean;
 }
 
 /** `ExecutorHandle` (`executor.ts`) as the store keeps it. */
@@ -130,8 +147,18 @@ export interface JobRunInputs {
     jsonSha256: string;
     fingerprint: string;
     obligationFingerprints: Record<string, string>;
+    /** The scopes the plan was fingerprinted with, so the apply checks the same ones. */
+    obligations?: ObligationScope[];
     generator?: GeneratorRecord;
   };
+  /** For a plan phase: the obligations of the stack's policy, for the runner to fingerprint. */
+  obligations?: ObligationScope[];
+}
+
+/** An obligation's id and change scope (`ChangeScope`), as the runner fingerprints it. */
+export interface ObligationScope {
+  id: string;
+  scope: JsonValue;
 }
 
 export interface QueueEntry {
@@ -205,11 +232,20 @@ export interface PlanRecord {
   /** The job that made it stale or applied it. */
   closedBy?: string;
   closedAt?: number;
-  /** TODO(S7): tier, obligations and approval state. */
+  /** The runner's change summary (`ChangeSummary`); the evaluator derives the tier from it. */
   summary?: JsonValue;
+  /** The changing instance addresses each obligation's scope matched. */
+  obligationChanges?: Record<string, string[]>;
+  /** Obligations the plan requires by id (allowed providers, provisioner exceptions). */
+  requiredObligations?: string[];
+  /** The scopes the runner fingerprinted, for the apply's check. */
+  obligationScopes?: ObligationScope[];
 }
 
-/** Append-only (ARCHITECTURE.md, "Approvals"). TODO(S7): carry-over links, stages. */
+/**
+ * Append-only (ARCHITECTURE.md, "Approvals"). A carried-over approval is a new record on the new
+ * plan (`carriedFrom`), bound to the new plan's hash and fingerprints, keeping the original time.
+ */
 export interface DecisionRecord {
   id: string;
   planId: string;
@@ -222,6 +258,9 @@ export interface DecisionRecord {
   planSha256: string;
   fingerprints: Record<string, string>;
   comment?: string;
+  carriedFrom?: { planId: string; decisionId: string; givenAt: number };
+  /** The client's idempotency key digest, when the decision was recorded with one. */
+  idempotency?: { request: string };
 }
 
 /** TODO(S8): validation results and the principal binding. */

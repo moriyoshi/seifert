@@ -3,13 +3,21 @@
  * every stack Seifert manages. S4 defines the parts the scheduler and the runner read (name rule,
  * limits, `plans` mode, `terraform.version`, declared `variables`, credential slots) and validates
  * them with path-named issues; S5 adds `source` and `generator` (`sources.ts`). `approval` is
- * required (`none` or a policy). Parts owned by later slices are kept opaque and marked: the
- * approval policy's content (TODO(S7)), the slot fields beyond `id` (TODO(S8)).
+ * required (`none` or a policy, `approval-policy.ts`, S7). Parts owned by later slices are kept
+ * opaque and marked: the slot fields beyond `id` (TODO(S8)).
  */
 import { z } from "zod";
+import {
+  type ApprovalPolicy,
+  approvalPolicySchema,
+  policyObligations,
+} from "./approval-policy.js";
 import type { DeploymentConfig } from "./deployment-model.js";
 import { preconditionsSchema } from "./preconditions.js";
-import { providerAllowEntrySchema } from "./provider-allowlist.js";
+import {
+  providerAllowEntrySchema,
+  validateProviderAllowList,
+} from "./provider-allowlist.js";
 import { provisionerPolicySchema } from "./provisioner-exclusion.js";
 import {
   type GeneratorSpec,
@@ -152,8 +160,8 @@ export const stackEntrySchema = z.strictObject({
   preconditions: preconditionsSchema.optional(),
   /**
    * Required (decided 2026-12-24, fail-closed): `none` (applies need no approval; `apply:create`
-   * suffices) or a policy object. A missing setting never means "no approval needed".
-   * TODO(S7): the policy's obligations, stages and quorum; it stays opaque until then.
+   * suffices) or a policy object (`approvalPolicySchema`, parsed in `parseStackRegistry` so its
+   * issues carry their own paths). A missing setting never means "no approval needed".
    */
   approval: z.union([z.literal("none"), z.record(z.string(), z.unknown())], {
     error: (issue) =>
@@ -176,8 +184,9 @@ export type StackEntry = z.output<typeof stackEntrySchema>;
 export type StackEntryInput = z.input<typeof stackEntrySchema>;
 
 export interface StackEntryView
-  extends Omit<StackEntry, "source" | "generator"> {
+  extends Omit<StackEntry, "source" | "generator" | "approval"> {
   name: string;
+  approval: "none" | ApprovalPolicy;
   source: StackSource;
   generator: GeneratorSpec | null;
   maxTimeoutMs: number;
@@ -279,6 +288,36 @@ export function parseStackRegistry(
       options.generators,
     );
     if (!generator.ok) issues.push(...generator.issues);
+    let approval: "none" | ApprovalPolicy = "none";
+    if (entry.approval !== "none") {
+      const policy = approvalPolicySchema.safeParse(entry.approval);
+      if (policy.success) approval = policy.data;
+      else issues.push(...zodIssues(policy.error, `${at}.approval`));
+    }
+    const obligationIds =
+      approval === "none"
+        ? new Set<string>()
+        : new Set(policyObligations(approval).map((e) => e.obligation.id));
+    for (const issue of validateProviderAllowList(
+      entry.providers.allow,
+      obligationIds,
+    ))
+      issues.push({
+        path: `${at}.${issue.path.replace(/\[(\d+)\]/g, ".$1")}`,
+        message:
+          approval === "none" && issue.message.startsWith("unknown obligation")
+            ? `${issue.message}: a stack with approval: none has no obligations`
+            : issue.message,
+      });
+    for (const [i, exception] of entry.provisioners.allow.entries())
+      if (
+        exception.requireObligation !== undefined &&
+        !obligationIds.has(exception.requireObligation)
+      )
+        issues.push({
+          path: `${at}.provisioners.allow.${i}.requireObligation`,
+          message: `unknown obligation ${exception.requireObligation}${approval === "none" ? ": a stack with approval: none has no obligations" : ""}`,
+        });
     if (
       source.ok &&
       source.source.kind !== "github" &&
@@ -370,6 +409,7 @@ export function parseStackRegistry(
     if (issues.length === before && source.ok && generator.ok)
       registry.set(name, {
         ...entry,
+        approval,
         source: source.source,
         generator: generator.generator,
         name,

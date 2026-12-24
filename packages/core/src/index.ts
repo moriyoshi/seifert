@@ -1,3 +1,5 @@
+export * from "./approval-policy.js";
+export * from "./approvals.js";
 export * from "./auth-settings.js";
 export * from "./authorization.js";
 export * from "./blob.js";
