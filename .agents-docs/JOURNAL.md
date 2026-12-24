@@ -703,3 +703,92 @@ Found wrong or underspecified in ARCHITECTURE.md:
 The user chose fail-closed for stacks without an approval policy: `approval` is required in every registry entry,
 either `none` (apply without approval) or a policy; an entry with neither is refused at `stacks.<name>.approval`. A
 missing setting never means "no approval needed". Implemented in S6c.
+
+## 2026-12-24 — S6c: platforms, deployed runtime, CLI, deployment modules, runner image, standalone end to end
+
+Built (commits 62f9ec8 to the docs commit after 84ce339):
+
+- Fail-closed approval: `approval` is required in every registry entry (`none` or a policy object, refused at
+  `stacks.<name>.approval` otherwise); the placeholder gate arms only `approval: none`, the API still refuses a
+  policy until S7.
+- `core`: `PlatformManifest.deploymentIssues`, the `api` / `issuers` and `dashboard` / `proxyAuth` checks, the
+  deployment's `backstopMargin`, `DeploymentView.name`, `.selections`, `.settings`, `REGISTRY_ARTIFACT`,
+  `deploymentRegistryOptions`, executors' `minBackstopMarginSec` in the registry compile, the S3 key convention
+  `<prefix><stack>/`, `STATE_MACHINE_RUN` moved from `orchestrator-sfn`.
+- `packages/platforms/aws`: manifest, checks, the `lambda-app` descriptor, the deployed runtime (`runtime.ts`), the
+  Lambda handler for api, steps and the dashboard placeholder, the registry role check.
+- `packages/platforms/standalone`: one process with the API, the in-process workflow, the archive server and the
+  Terraform http backend; `packages/adapters/executor-local` (process and docker modes, contract suite); the
+  runner's `SEIFERT_BACKEND=local`.
+- `packages/cli` (`seifert`): `validate`, `build`, `infra generate`, `plan`, `apply`, `status`, `cancel`, `unlock`.
+- HCL: `lambda-app` adapted, `api-gateway`, `step-functions`, `target-roles` (new); `ecs-runner` (fixed job role
+  name, the target role assumption, `states_run_task`, narrowable egress), `kms-vault` (`runner_role_suffixes`),
+  `s3-source` (stack-scoped `fetch`, a test suite).
+- `deployments/aws-example` (a workspace package: deployment config and registry).
+- `images/runner/Dockerfile` pinned; its context is `seifert build`'s `runner-image/`.
+
+Decisions where ARCHITECTURE.md was silent (recorded in "Platforms, the deployed runtime and the CLI (S6c)" and the
+sections they touch):
+
+- The deployed runtime is each platform's own composition from its environment, not errtraq's generic
+  `constructDeployedStack`: Seifert adapters take runtime configs that differ from their selection configs.
+- One handler for every control-plane function, dispatching by event; api and steps may share a function.
+- The registry travels as `registry/<sha256>.json` in the blob bucket, written by `lambda-app` from the file the CLI
+  writes; functions check its digest.
+- Module cycles are broken by names (the steps function, `<deployment>-runner-job`), so the aws platform takes one
+  ECS executor; target and plan roles live at `/seifert/<deployment>/` and the platform refuses others.
+- ECS needs a margin of at least 240 s (exit grace 60, `stopTimeout` 120, Finalize 60).
+- Authentication settings on aws are rendered by Terraform: literals, `variable()`, `signerPublicJwks()`.
+- `executor-local` replaces the planned `executor-local-docker` name (two modes); the subprocess mode is what makes a
+  daemon-free and a docker-free end-to-end run possible. The standalone source is an S3-compatible archive server
+  reached by `source-s3`'s code (`source-local-archives`), not a new source kind: the Source port, pinning and the
+  runner's fetch stay the real ones, and the aws platform refuses the selection. Remote state in standalone is an
+  http backend the process serves, since the runner refuses local state.
+- `static-site` is not needed (kept until S10); `verified-access` moves to S10; the audit export to S7.
+- Egress: the security group can narrow by CIDR and prefix list only; host names need a proxy or a firewall (Later).
+
+Dependencies: none new. `esbuild` 0.28.2 (already in the workspace for the runner bundle) is now also a dependency of
+`packages/cli` (deployment loading, Lambda bundles) and a dev dependency of the standalone platform's e2e test; ZIPs
+come from a small writer over `node:zlib`, not a library.
+
+Verified:
+
+- `pnpm install --frozen-lockfile`, `pnpm typecheck`, `pnpm lint`, `pnpm build` exit 0; `pnpm test` twice: 69 files
+  (67 passed, 2 skipped), 861 tests passed, 29 skipped, both runs (S6b ended at 818 passed).
+- Opt-in: `SEIFERT_TEST_E2E=1 npx vitest run packages/platforms/standalone` passes (the real runner bundle as a child
+  process, terraform 1.15.8, a `terraform_data` stack pulled from the archive server: plan ARMED, apply SUCCEEDED,
+  the plan job SUCCEEDED, lease released, queue empty, the state's output in the http backend, about 0.8 s);
+  `SEIFERT_TEST_TERRAFORM=1` runner test passes.
+- Terraform 1.15.8, hashicorp/aws 6.75.0 (plugin cache under `.agents-workspace/tmp`): `terraform fmt -check
+  -recursive infra` clean; `terraform test` lambda-app 4/4, api-gateway 2/2, step-functions 3/3, ecs-runner 6/6,
+  target-roles 3/3, kms-vault 5/5, s3 6/6, s3-source 1/1, dynamodb 3/3, kms-signing-key 6/6, private-network 7/7,
+  alb-lambda-target 15/15, static-site 24/24; `terraform validate` github-app-secret. The root generated by `seifert
+  infra generate --vendor` from `deployments/aws-example` passes `terraform validate`, and a throwaway mock-provider
+  `terraform test` of it (`command = apply`, not committed) passes, so the definition, the environments and their
+  4 KB preconditions evaluate.
+- Terraform release: `terraform_1.15.8_SHA256SUMS` and its `.sig` from releases.hashicorp.com, HashiCorp's key from
+  https://www.hashicorp.com/.well-known/pgp-key.txt (fingerprint C874 011F 0AB4 0511 0D02 1055 3436 5D94 72D7 468F,
+  matching the one HashiCorp publishes); `gpg --verify`: good signature by subkey 374E C75B 4859 1360 4A83 1CC7 C820
+  C6D5 CD27 AB87 (the key is not certified in a web of trust: trust is the HTTPS fetch and the fingerprint). Base
+  images pinned to their index digests (`docker buildx imagetools inspect`).
+- Image: `seifert build --lock-providers terraform` locked aws 6.75.0, random, time, tls for linux_amd64 and
+  linux_arm64; `docker build` succeeded (arm64; terraform checksum `OK`, every provider set initialized
+  `-lockfile=readonly` against the mirror; image 259 MB, manifest list
+  sha256:76e19ef627a416421c57b5c5a31f76e0fe79624311ebf838f22ae370e8b0f656, local build, not pushed). Run with
+  `--read-only --tmpfs /tmp --cap-drop ALL`: without settings it refuses to start (exit 2); with the local backend
+  and the state directory mounted it opens the SQLite store and refuses an unknown job; there is no `/bin/sh`.
+  (The gcloud credential helper in `~/.docker/config.json` needed a temporary `DOCKER_CONFIG` without it.)
+
+Not verified (no cloud): everything AWS-side listed in TODO.md (Step Functions with real ECS, the trust and key
+policies, Fargate, Lambda, the HTTP API, cross-account STS with `aws:RequestTag` equal to `aws:PrincipalTag`); the
+amd64 image; the docker-mode executor end to end (the standalone services listen on loopback only).
+
+Found wrong or underspecified in ARCHITECTURE.md:
+
+- "Nothing imports from a platform": the CLI does (CLAUDE.md says so); the line now matches.
+- A generic deployed runtime does not fit adapters whose runtime config differs from their selection config.
+- The module graph forbids the platform/orchestrator and vault/runner references the design implied; names fix it.
+- `issuers` "as environment values" cannot carry runtime `env()` references when Terraform renders them.
+- The job role's assumption of registry roles had no source of ARNs in the generated root; a path convention does.
+- `executor-local-docker` alone cannot give a daemon-free end-to-end run, and a containerized runner cannot reach a
+  loopback-only standalone server.

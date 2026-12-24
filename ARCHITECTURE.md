@@ -46,7 +46,7 @@ L3  Apps (Hono)      api app | dashboard BFF app | steps (workflow step handlers
 L2  Core services    auth & grants, policy, scheduler (queue/lease/fencing), plan analysis, preconditions,
                      provisioner exclusion, approvals (obligations/quorum/carry-over), credential slots, audit
 L1  Ports            Store, Orchestrator, Executor, Source, Blob, Vault, Notifier, Reviewer, Signer; Clock/Id/Logger
-L0  Adapters         dynamodb/sqlite · step-functions/in-process · lambda/ecs/codebuild/local-docker ·
+L0  Adapters         dynamodb/sqlite · step-functions/in-process · lambda/ecs/codebuild/local ·
                      github-app/s3-versioned · s3/fs · kms/local · eventbridge/github-pr/slack · lambda/http · aws-kms/secret
 ```
 
@@ -82,7 +82,7 @@ packages/
   adapters/
     store-dynamodb/ store-sqlite/
     orchestrator-sfn/ orchestrator-inprocess/
-    executor-lambda/ executor-ecs/ executor-codebuild/ executor-local-docker/
+    executor-lambda/ executor-ecs/ executor-codebuild/ executor-local/
     source-github-app/ source-s3/
     blob-s3/ blob-fs/
     vault-kms/ vault-local/
@@ -129,7 +129,7 @@ deployments/       example deployment configs
 |---|---|---|
 | `Store` | Jobs, queue entries, leases, plans, approvals, credential records, audit events. Conditional writes are part of the contract. | `store-dynamodb`, `store-sqlite` (standalone) |
 | `Orchestrator` | Start a job workflow, resume a waiting gate, stop a job. | `orchestrator-sfn`, `orchestrator-inprocess` (standalone) |
-| `Executor` | `start(job)`, `status(handle)`, `cancel(handle)`, and a manifest stating `maxTimeout`, disk and network capabilities. | `executor-lambda`, `executor-ecs`, `executor-codebuild`, `executor-local-docker` |
+| `Executor` | `start(job)`, `status(handle)`, `cancel(handle)`, and a manifest stating `maxTimeout`, disk and network capabilities. | `executor-lambda`, `executor-ecs`, `executor-codebuild`, `executor-local` (standalone: a child process or `docker run`) |
 | `Source` | `resolve(ref) -> pinned version` at submit time; `fetch(pinned) -> tarball` in the runner. | `source-github-app`, `source-s3` |
 | `Blob` | Plan files, plan JSON, results, redacted logs (`BlobStore` in TypeScript: `Blob` is the Web-standard global). The S3 bucket is versioned; old versions expire per prefix, configurable, by default after 1 day for `plans/` (plan files hold sensitive values) and 30 days for `jobs/`. | `blob-s3`, `blob-fs` |
 | `Vault` | Encrypt and decrypt short-lived secrets (approver credentials, GitHub installation tokens) bound to an encryption context; MAC plan digests with the deployment's fingerprint key (a KMS `HMAC_256` key, `GenerateMac`), which never leaves the vault. | `vault-kms`, `vault-local` |
@@ -161,8 +161,9 @@ with a `MemoryOrchestrator`).
     (`HMAC_SHA_256`) on a separate `HMAC_256` key. Module `kms-vault`: `encrypt` (api, dashboard, steps) needs a
     `jobId` and only known context keys; `decrypt` (runner) needs `kms:EncryptionContext:jobId` equal to the
     session's `seifert:job` tag; `mac` (runner, requirement row `vault runner mac`). The key policy also denies every
-    decrypt outside the caller's own job tag, so no identity policy can let the API decrypt; with the runner role
-    ARNs given (`decrypt_role_arns`, `mac_role_arns`, TODO(S6c)) it denies every other role as well.
+    decrypt outside the caller's own job tag, so no identity policy can let the API decrypt, and denies decrypt and
+    MAC to every role but the runner's job role, named `<deployment>-runner-job` (`runner_role_suffixes`; by name,
+    since the job role holds the vault's policies and an ARN input would make the two modules depend on each other).
   - `vault-local`: AES-256-GCM with the canonical context as additional data and HMAC-SHA-256, both derived with
     HKDF from one master secret (at least 32 bytes, base64). Every role reads the same key, so the API could
     decrypt; it requires `long-lived-process` and is meant for the standalone platform only.
@@ -246,7 +247,7 @@ with a `MemoryOrchestrator`).
 - **`orchestrator-sfn`**: `StartExecution` named by the job ID with `{ jobId }` as input (`ExecutionAlreadyExists`
   is the same job's), `SendTaskSuccess` or, for an outcome `{ failure: { error, cause } }`, `SendTaskFailure`
   (`TaskTimedOut` is `conflict`, `TaskDoesNotExist` and `InvalidToken` `not-found`), `StopExecution`
-  (`ExecutionDoesNotExist` is a no-op); JSON 1.0 over fetch and SigV4. Module `step-functions` (TODO(S6c)).
+  (`ExecutionDoesNotExist` is a no-op); JSON 1.0 over fetch and SigV4. Module `step-functions` (S6c, below).
 - **`orchestrator-inprocess`**: the same steps with timers in the standalone process (`long-lived-process`,
   `shared-process-state`); workflows do not survive the process.
 - **Cancellation.** Stopping a Step Functions execution runs none of its Catch blocks, so the API stops a workflow
@@ -273,7 +274,7 @@ with a `MemoryOrchestrator`).
   the workflow engine's: on AWS the state machine's execution role holds the executor's `run` policy (`ecs:RunTask`,
   `iam:PassRole` of the task and execution roles), `ecs:StopTask`, `ecs:DescribeTasks`, `events:PutTargets`,
   `events:PutRule`, `events:DescribeRule` on `StepFunctionsGetEventsForECSTaskRule` and `lambda:InvokeFunction` on
-  `steps`; the `step-functions` module builds it (TODO(S6c)), since rows grant function roles only.
+  `steps`; the `step-functions` module builds it, since rows grant function roles only.
 
 ## Authentication
 
@@ -419,7 +420,8 @@ an entry without it is refused at `stacks.<name>.approval` (S6c); the policy's c
 - `github`: `repoId` (the identity), `repo` (`owner/name`, where the API is asked), `path`, optional `scope`.
 - `s3`: `bucket` (no dots), `key` of one `.tar.gz` or `.tgz` object, `path`, optional `scope`. The form with
   `prefix` is refused at `stacks.<name>.source.prefix`: a prefix of many objects cannot be pinned by one
-  `versionId`. The key must lie inside one of the selection's `locations`.
+  `versionId`. The key must lie inside one of the selection's `locations`, under `<prefix><stack name>/` (S6c), so
+  the runner's `fetch` policy is scoped to its job's stack (`<prefix>${aws:PrincipalTag/seifert:stack}/*`).
 - `path` is the root module (or the generator's working directory); `scope` is what the runner extracts, `path`
   by default (confirmed 2026-12-23: extracting less is safer), or an ancestor of it when the root calls local modules
   elsewhere in the repository; without it such an `init` fails.
@@ -623,8 +625,11 @@ Facts of the layout (S4, `packages/adapters/store-dynamodb`, `core/store.ts`):
   a held lock). The plan role (`planAccess`, plan phase) or the target role (apply phase, `unlock`) is assumed from
   the job session with the same tags and `SourceIdentity` set to the requester's canonical ID, or, when that does
   not fit STS's 2 to 64 characters of `[\w+=,.@-]`, the ID with every other character replaced by `_` and 8 hex
-  digits of its SHA-256 appended (`gha_repo_123_<hex>`). The job role's permission to assume those roles and their
-  trust policies come with `target-roles` (TODO(S6c)).
+  digits of its SHA-256 appended (`gha_repo_123_<hex>`). The job role may assume any role at the path
+  `/seifert/<deployment>/` (in any account) with exactly its own three tags (`aws:RequestTag/<key>` equal to
+  `aws:PrincipalTag/<key>`) and a SourceIdentity; the `target-roles` module creates the plan and target roles there in
+  each target account, trusting only `<deployment>-runner-job` with the tags and a SourceIdentity (S6c). The aws
+  platform refuses a registry role outside that path or outside the stack's `target.accountId`.
 
 Statuses:
 
@@ -668,8 +673,10 @@ Killing Terraform mid-apply can leave the state lock held and the state unwritte
    while it still runs and releases the lease only once it has stopped; the executor run sits in a Parallel state
    beside the Watch branch, so a cancellation is the runner's graceful stop rather than an abort. The lease's
    `expiresAt` (deadline plus the backstop margin) remains the last resort: the margin should cover the exit grace
-   (60 s), ECS's `stopTimeout` (120 s) and Finalize's checks (TODO(S6c): refuse an ECS stack whose `backstopMargin`
-   is below that).
+   (60 s), ECS's `stopTimeout` (120 s) and Finalize's checks: an executor states the least margin it needs
+   (`minBackstopMarginSec`, ECS 240 s: 60 + 120 + 60 for four checks at 15 s), and the registry compile refuses a
+   stack whose margin (its own, else the deployment's `backstopMargin`) is below it, at `stacks.<name>.backstopMargin`
+   (S6c).
 
 ```
 effectiveTimeout = min(request.timeout, stack.maxTimeout, executor.maxTimeout, minOverSlots(credentialExpiry) - now - margin)
@@ -1053,12 +1060,84 @@ a subset of the HCL modules). Each forked file starts with a provenance note nam
 - **Replaced:** the port kinds and the role-by-port requirement table now describe Seifert's ports and roles: `api`,
   `steps` (the workflow step handlers), `runner`, `dashboard`, `reviewer`. Grants are derived from the requirement rows; nothing
   is hand-written.
-- **HCL modules.** Forked: `lambda-app`, `dynamodb`, `s3`, `kms-signing-key`, `alb-lambda-target`, `static-site`,
-  `private-network`. New: `step-functions`, `ecs-runner`, `codebuild-runner`, `lambda-runner`, `api-gateway`,
-  `verified-access`, `github-app-secret`, `s3-source`, `kms-vault`, and `target-roles` (installed in each target
-  account: the read-only plan role, the target role, and the slot roles' trust policies).
-- **Build.** `seifert build` produces the Lambda bundles, the runner image context, and the dashboard via a pinned `og`.
-  `seifert infra generate` writes the Terraform root.
+- **HCL modules.** Forked: `lambda-app` (adapted in S6c), `dynamodb`, `s3`, `kms-signing-key`, `alb-lambda-target`,
+  `static-site` (not needed: the dashboard function serves its own assets; kept until S10), `private-network`. New:
+  `step-functions`, `ecs-runner`, `api-gateway`, `github-app-secret`, `s3-source`, `kms-vault`, and `target-roles`
+  (installed in each target account: the read-only plan role, the target role, and the slot roles' trust policy);
+  `codebuild-runner` and `lambda-runner` come with S9, `verified-access` with the dashboard (S10).
+- **Build.** `seifert build` produces the Lambda bundles, the runner image context, and (S10) the dashboard.
+  `seifert infra generate` writes the Terraform root. See [Platforms, the deployed runtime and the CLI
+  (S6c)](#platforms-the-deployed-runtime-and-the-cli-s6c).
+
+### Platforms, the deployed runtime and the CLI (S6c)
+
+`packages/platforms/aws`, `packages/platforms/standalone`, `packages/adapters/executor-local`, `packages/cli`,
+`deployments/aws-example`.
+
+- **Validation hooks.** A platform manifest may carry `deploymentIssues(deployment)`, run after the generic checks
+  of a structurally valid deployment; issues name their setting. Generic: an `api` role without `issuers` (an empty
+  list counts as none) is refused at `issuers`, a `dashboard` role without `proxyAuth` at `proxyAuth`. The
+  `DeploymentView` gives descriptors the deployment's `name`, its other `selections` (path, id, kind, config) and
+  `settings` (`issuers`, `proxyAuth`, `backstopMargin`), so a descriptor can wire other selections' outputs
+  without their code.
+- **`backstopMargin`** (deployment, optional, at least `1m`, `10m` by default) is the scheduler's default margin;
+  `deploymentRegistryOptions` carries it and the executors' `minBackstopMarginSec` into the registry compile.
+- **The aws platform** composes exactly `store-dynamodb`, `orchestrator-sfn`, one `executor-ecs` (the job role's
+  name is fixed), `source-github-app` and `source-s3`, `blob-s3`, `vault-kms` and optionally `signer-aws-kms`;
+  anything else is refused at its slot (`executors.<key>`, `sources.<key>`, ...), as are the notifier (S7), the
+  reviewer (S11), an exposed dashboard (S10), and a deployment margin below the ECS stop path at `backstopMargin`. It
+  deploys `api`, `steps` and (a placeholder until S10 that authenticates the proxy assertion and answers 501)
+  `dashboard` as Lambda functions `<deployment>-<function id>` (`lambda-app`), the api behind an HTTP API
+  (`api-gateway`); the runner role is no function, `executor-ecs` gives its grants to the job role.
+- **The deployed runtime** is the platform's own composition, not errtraq's generic `constructDeployedStack`:
+  Seifert's adapters take a runtime config (`create(config, bindings)`) that differs from their selection config,
+  so the platform builds each from the environment its module sets. Every control-plane function runs one handler
+  that dispatches by event (an HTTP API event to the api app, `{ step, state }` to the workflow) for the roles in
+  `SEIFERT_ROLES`. Environment: the adapters' bindings, `SEIFERT_DEPLOYMENT`, `SEIFERT_SOURCES` (each `sources`
+  key's adapter and config, with the App key's secret ARN), `SEIFERT_EXECUTORS` (steps: each executor's
+  `run_task_settings`), `SEIFERT_ISSUERS` (api) and `SEIFERT_PROXY_AUTH` (dashboard) as JSON,
+  `SEIFERT_BACKSTOP_MARGIN_MS`, and `SEIFERT_REGISTRY` / `SEIFERT_REGISTRY_SHA256`. A missing or malformed value
+  stops the start, naming it. Lambda allows 4 KB of environment per function: the platform counts each function's
+  (references as 256 bytes) and refuses more, and the authentication settings alone may take 3072 bytes. They are
+  rendered by Terraform, so they may hold literals, `variable()` and `signerPublicJwks()`, never `env()`.
+- **The registry** is compiled by the CLI (`parseStackRegistry` with `deploymentRegistryOptions`: the executors,
+  the sources, the default margin, the runner image's Terraform version and `generators: {}`), then the platform's
+  checks (aws: every role at `/seifert/<deployment>/` in the stack's account), written as canonical JSON next to the
+  generated root (`registry.json`, the platform's `artifact(REGISTRY_ARTIFACT)` input) and delivered by
+  `lambda-app` as the object `registry/<sha256>.json` in the blob bucket. Each function may read exactly that
+  object, checks its SHA-256 and parses it again; a new registry is a new object and a new configuration.
+- **Module wiring without cycles.** The function platform takes the state machine's ARN, so the state machine
+  invokes the steps function by its name; the job role holds the vault's policies, so the vault names the job role.
+  `executor-ecs` renders the state machine's `ecs:runTask.sync` arguments (`toStatesParameters(runTaskRequest(...,
+  STATE_MACHINE_RUN))`, `STATE_MACHINE_RUN` now in `core`) with placeholders the `ecs-runner` module replaces
+  (`states_run_task`), which `orchestrator-sfn`'s descriptor embeds in the definition.
+- **Runner egress.** A security group allows addresses and prefix lists, not host names: `ecs-runner` allows HTTPS
+  to `0.0.0.0/0` by default and can be narrowed (`egressCidrBlocks`, `egressPrefixListIds`, for example the S3
+  gateway endpoint's list) where the network reaches the AWS endpoints privately. An allow-list of
+  `api.github.com` and `codeload.github.com` needs an egress proxy or AWS Network Firewall (Later).
+- **The standalone platform** is one Node process: the api on a loopback port, `orchestrator-inprocess`,
+  `store-sqlite`, `blob-fs`, `vault-local` (its key from a runtime environment value, written to a 0600 key file
+  for the runner) and `executor-local`. It serves on a second loopback port an S3-compatible archive server
+  (`<state>/archives/<bucket>/<key>`, versioned by content, old versions kept once reported) that the
+  `source-local-archives` selection reaches with `source-s3`'s code, so the runner pulls a pinned version through
+  the Source port, and a Terraform `http` backend (`/_state/<stack>`, with `LOCK`/`UNLOCK`), so stacks keep remote
+  state. It has no cloud: the runner's `SEIFERT_BACKEND=local` uses the same SQLite file, blob directory and key
+  file, assumes no job role, lends Terraform no credentials and makes no caller-identity check. GitHub sources are
+  refused there.
+- **`executor-local`** (named for both of its modes) starts the runner as a child process (`process`) or as `docker
+  run` of the runner image with a read-only root, a tmpfs `/tmp`, no capabilities and the values passed by name
+  (`docker`); the child's environment is built from nothing; `cancel` is SIGTERM, then SIGKILL after a grace; runs
+  live in the process's memory.
+- **The CLI** (`seifert`): `validate`, `build` (the handler bundled by esbuild into deterministic ZIPs, the runner
+  bundle, and the image context: the Dockerfile, the bundle and one provider set per distinct allowed provider and
+  constraint, locked for linux_amd64 and linux_arm64 with `--lock-providers`), `infra generate` (the root, the
+  registry, optionally the vendored modules); and the API client `plan`, `apply`, `status`, `cancel`, `unlock` over
+  `http/api-schema.ts` with a Bearer token from `--token`, `--token-file`, `SEIFERT_TOKEN` or `SEIFERT_TOKEN_FILE`
+  (https only, plain http to loopback). A deployment or registry module is loaded by bundling it with esbuild; a
+  registry may also be JSON (YAML would need a parser dependency).
+- **The runner image** pins both base images by the digest of their index and terraform by the checksums of its
+  signed `SHA256SUMS`; `RUNNER_IMAGE_TERRAFORM_VERSION` (`packages/runner/src/image.ts`) is what the registry is
+  compiled against, and a test keeps the Dockerfile in step.
 
 ### Self-management
 
