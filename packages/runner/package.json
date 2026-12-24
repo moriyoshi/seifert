@@ -9,6 +9,16 @@
       "development": "./src/index.ts",
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./main": {
+      "development": "./src/main.ts",
+      "types": "./dist/main.d.ts",
+      "import": "./dist/main.js"
+    },
+    "./image": {
+      "development": "./src/image.ts",
+      "types": "./dist/image.d.ts",
+      "import": "./dist/image.js"
     }
   },
   "files": [

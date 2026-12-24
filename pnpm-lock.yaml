@@ -408,6 +408,34 @@ importers:
         specifier: 1.0.20
         version: 1.0.20
 
+  packages/cli:
+    dependencies:
+      '@moriyoshi/seifert-core':
+        specifier: workspace:*
+        version: link:../core
+      '@moriyoshi/seifert-http':
+        specifier: workspace:*
+        version: link:../http
+      '@moriyoshi/seifert-infra-gen':
+        specifier: workspace:*
+        version: link:../infra-gen
+      '@moriyoshi/seifert-platform-aws':
+        specifier: workspace:*
+        version: link:../platforms/aws
+      '@moriyoshi/seifert-runner':
+        specifier: workspace:*
+        version: link:../runner
+      esbuild:
+        specifier: 0.28.2
+        version: 0.28.2
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@moriyoshi/seifert-deployment-aws-example':
+        specifier: workspace:*
+        version: link:../../deployments/aws-example
+
   packages/core:
     dependencies:
       zod:

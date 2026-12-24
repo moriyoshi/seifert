@@ -4,6 +4,7 @@ export * from "./backend-lock.js";
 export * from "./credentials-endpoint.js";
 export * from "./environment.js";
 export * from "./generator.js";
+export * from "./image.js";
 export * from "./job.js";
 export * from "./module-sources.js";
 export type * from "./ports.js";

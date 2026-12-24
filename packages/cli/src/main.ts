@@ -1,0 +1,223 @@
+import { parseArgs } from "node:util";
+import { ApiClientError, resolveToken, SeifertClient } from "./client.js";
+import {
+  build,
+  CliError,
+  compileRegistry,
+  generateRoot,
+  loadDefault,
+  loadDeployment,
+  validate,
+} from "./operator.js";
+
+/**
+ * `seifert <command>`. Operator commands take the deployment config (`--deployment`, a TypeScript
+ * or JavaScript module whose default export is the config) and the stack registry (`--registry`,
+ * JSON or a module); client commands take the API (`--url` or `SEIFERT_URL`) and a Bearer token.
+ */
+export const USAGE = `usage:
+  seifert validate --deployment <file> [--registry <file>]
+  seifert build --deployment <file> --registry <file> --out <dir> [--lock-providers <terraform>]
+  seifert infra generate --deployment <file> --registry <file> --out <dir> [--functions <dir>] [--vendor]
+  seifert plan <stack> [--ref <ref>] [--sha <sha>] [--version-id <id>] [--var name=json]... [--timeout 30m] [--idempotency-key <key>]
+  seifert apply <stack> --plan <planId> [--timeout 30m] [--idempotency-key <key>]
+  seifert status <jobId>
+  seifert cancel <jobId> [--reason <text>]
+  seifert unlock <stack> [--reason <text>]
+client options: --url <api> (SEIFERT_URL), --token <jws> | --token-file <file> (SEIFERT_TOKEN, SEIFERT_TOKEN_FILE)`;
+
+export interface Io {
+  out(line: string): void;
+  err(line: string): void;
+  environment: Readonly<Record<string, string | undefined>>;
+  fetch?: typeof fetch;
+}
+
+function variables(pairs: readonly string[] | undefined) {
+  if (!pairs?.length) return undefined;
+  const result: Record<string, unknown> = {};
+  for (const pair of pairs) {
+    const at = pair.indexOf("=");
+    if (at <= 0) throw new CliError(`--var ${pair}: expected name=value`);
+    const raw = pair.slice(at + 1);
+    let value: unknown;
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      value = raw;
+    }
+    result[pair.slice(0, at)] = value;
+  }
+  return result;
+}
+
+async function operator(command: string, args: string[], io: Io) {
+  const { values } = parseArgs({
+    args,
+    strict: true,
+    options: {
+      deployment: { type: "string" },
+      registry: { type: "string" },
+      out: { type: "string" },
+      functions: { type: "string" },
+      vendor: { type: "boolean" },
+      "lock-providers": { type: "string" },
+    },
+  });
+  if (!values.deployment) throw new CliError("--deployment is required");
+  const deployment = await loadDeployment(values.deployment);
+  validate(deployment);
+  const registry =
+    values.registry === undefined
+      ? undefined
+      : compileRegistry(deployment, await loadDefault(values.registry));
+  if (command === "validate") {
+    io.out(
+      `deployment ${deployment.name} is valid${registry ? `; registry ${registry.sha256} with ${registry.registry.size} stacks` : ""}`,
+    );
+    return;
+  }
+  if (!registry) throw new CliError("--registry is required");
+  if (!values.out) throw new CliError("--out is required");
+  if (command === "build") {
+    await build(deployment, registry, {
+      out: values.out,
+      ...(values["lock-providers"]
+        ? { terraform: values["lock-providers"] }
+        : {}),
+      log: (line) => io.out(line),
+    });
+    return;
+  }
+  const written = await generateRoot(deployment, registry, {
+    out: values.out,
+    functionsDirectory: values.functions ?? `${values.out}/functions`,
+    ...(values.vendor ? { vendor: true } : {}),
+  });
+  for (const name of written) io.out(name);
+}
+
+async function client(command: string, args: string[], io: Io) {
+  const { values, positionals } = parseArgs({
+    args,
+    strict: true,
+    allowPositionals: true,
+    options: {
+      url: { type: "string" },
+      token: { type: "string" },
+      "token-file": { type: "string" },
+      ref: { type: "string" },
+      sha: { type: "string" },
+      "version-id": { type: "string" },
+      plan: { type: "string" },
+      var: { type: "string", multiple: true },
+      timeout: { type: "string" },
+      "idempotency-key": { type: "string" },
+      reason: { type: "string" },
+    },
+  });
+  const target = positionals[0];
+  if (!target || positionals.length !== 1)
+    throw new CliError(`${command} takes exactly one argument`);
+  const url = values.url ?? io.environment.SEIFERT_URL;
+  if (!url) throw new CliError("--url or SEIFERT_URL is required");
+  const token = await resolveToken({
+    ...(values.token ? { token: values.token } : {}),
+    ...(values["token-file"] ? { tokenFile: values["token-file"] } : {}),
+    environment: io.environment,
+  });
+  const api = new SeifertClient({
+    url,
+    token,
+    ...(io.fetch ? { fetch: io.fetch } : {}),
+  });
+  const key = values["idempotency-key"];
+  const reason = values.reason === undefined ? {} : { reason: values.reason };
+  let result: { status: number; body: unknown };
+  switch (command) {
+    case "plan": {
+      const vars = variables(values.var);
+      result = await api.submit(
+        target,
+        {
+          kind: "plan",
+          ...(values.ref ? { ref: values.ref } : {}),
+          ...(values.sha ? { sha: values.sha } : {}),
+          ...(values["version-id"] ? { versionId: values["version-id"] } : {}),
+          ...(vars ? { variables: vars as never } : {}),
+          ...(values.timeout ? { timeout: values.timeout } : {}),
+        },
+        key,
+      );
+      break;
+    }
+    case "apply":
+      if (!values.plan) throw new CliError("apply needs --plan <planId>");
+      result = await api.submit(
+        target,
+        {
+          kind: "apply",
+          planId: values.plan,
+          ...(values.timeout ? { timeout: values.timeout } : {}),
+        },
+        key,
+      );
+      break;
+    case "status":
+      result = await api.job(target);
+      break;
+    case "cancel":
+      result = await api.cancel(target, reason);
+      break;
+    default:
+      result = await api.unlock(target, reason);
+  }
+  io.out(JSON.stringify(result.body, null, 2));
+}
+
+/** Run one command; the exit code is 0, 1 (refused or failed) or 2 (usage). */
+export async function main(argv: readonly string[], io: Io): Promise<number> {
+  const [command, ...rest] = argv;
+  try {
+    if (command === "validate" || command === "build") {
+      await operator(command, rest, io);
+      return 0;
+    }
+    if (command === "infra" && rest[0] === "generate") {
+      await operator("generate", rest.slice(1), io);
+      return 0;
+    }
+    if (
+      command &&
+      ["plan", "apply", "status", "cancel", "unlock"].includes(command)
+    ) {
+      await client(command, rest, io);
+      return 0;
+    }
+    io.err(USAGE);
+    return 2;
+  } catch (error) {
+    if (error instanceof CliError) {
+      io.err(`seifert: ${error.message}`);
+      for (const issue of error.issues)
+        io.err(`  ${issue.path}: ${issue.message}`);
+      return 1;
+    }
+    if (error instanceof ApiClientError) {
+      io.err(`seifert: ${error.status} ${error.code}: ${error.message}`);
+      for (const issue of error.issues)
+        io.err(`  ${issue.path}: ${issue.message}`);
+      if (error.jobId) io.err(`  job: ${error.jobId}`);
+      return 1;
+    }
+    if (error instanceof TypeError && "code" in error) {
+      // parseArgs: an unknown option or a missing value.
+      io.err(`seifert: ${error.message}\n${USAGE}`);
+      return 2;
+    }
+    io.err(
+      `seifert: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return 1;
+  }
+}

@@ -60,6 +60,9 @@
     },
     {
       "path": "./packages/platforms/aws"
+    },
+    {
+      "path": "./packages/cli"
     }
   ]
 }

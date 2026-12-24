@@ -90,6 +90,9 @@
       "@moriyoshi/seifert-orchestrator-sfn/deployment": [
         "packages/adapters/orchestrator-sfn/src/deployment.ts"
       ],
+      "@moriyoshi/seifert-cli": ["packages/cli/src/index.ts"],
+      "@moriyoshi/seifert-runner/image": ["packages/runner/src/image.ts"],
+      "@moriyoshi/seifert-runner/main": ["packages/runner/src/main.ts"],
       "@moriyoshi/seifert-platform-aws": [
         "packages/platforms/aws/src/index.ts"
       ],
