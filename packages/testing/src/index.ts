@@ -1,3 +1,4 @@
+export * from "./audit-archive-contract.js";
 export * from "./blob-contract.js";
 export * from "./deployment-example.js";
 export * from "./executor-contract.js";

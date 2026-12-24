@@ -98,7 +98,7 @@ export function deploymentIssues(
     );
   if (deployment.notifier)
     check("notifier", deployment.notifier.manifest.id, "notifier");
-  for (const slot of ["reviewer", "signer"])
+  for (const slot of ["reviewer", "signer", "audit"])
     if ((deployment as unknown as Record<string, unknown>)[slot] !== undefined)
       issues.push({
         path: slot,

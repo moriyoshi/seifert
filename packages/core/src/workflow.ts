@@ -36,6 +36,7 @@ import {
   carriedApprovals,
   evaluateApproval,
 } from "./approvals.js";
+import type { AuditExporter } from "./audit-export.js";
 import {
   type Executor,
   type ExecutorHandle,
@@ -216,6 +217,8 @@ export interface WorkflowOptions {
   maxStopChecks?: number;
   /** Approval and job events (optional: without one, nothing is announced). */
   notifier?: Notifier;
+  /** The audit export (optional: a deployment with an `audit` archive). */
+  auditExporter?: Pick<AuditExporter, "exportStack">;
   /**
    * For GateWait to resume its own wait when a decision landed while it stored its token (the
    * API resumes the waits it sees). Required for stacks with an approval policy.
@@ -353,9 +356,9 @@ export class JobWorkflow {
       case "watch":
         return this.watch(state);
       case "finalize":
-        return this.finalize(state);
+        return this.exported(state.jobId, await this.finalize(state));
       case "gate":
-        return this.gate(state);
+        return this.exported(state.jobId, await this.gate(state));
       case "gateWait":
         return this.gateWait(state, context);
       case "notify":
@@ -365,6 +368,25 @@ export class JobWorkflow {
       case "poll":
         return this.poll(state);
     }
+  }
+
+  /**
+   * After Finalize and the gate: export the job's stack's new audit and decision records (best
+   * effort; the export's cursor lets the next run catch up).
+   */
+  private async exported<T>(jobId: string, result: T): Promise<T> {
+    const exporter = this.options.auditExporter;
+    if (!exporter) return result;
+    try {
+      const job = await this.job(jobId);
+      if (job) await exporter.exportStack(job.stack);
+    } catch (error) {
+      this.options.logger?.warn("audit export failed", {
+        jobId,
+        class: error instanceof Error ? error.name : "unknown",
+      });
+    }
+    return result;
   }
 
   private async job(jobId: string): Promise<JobRecord | null> {

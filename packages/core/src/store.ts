@@ -204,6 +204,8 @@ export interface StackState {
   attention?: Attention;
   /** TODO(S6): the standing "N excluded changes pending" count. */
   excludedChanges?: number;
+  /** The audit export's position: the last exported audit key (`<ts>#<id>`). */
+  auditCursor?: string;
 }
 
 export type PlanState = "valid" | "stale" | "applied";

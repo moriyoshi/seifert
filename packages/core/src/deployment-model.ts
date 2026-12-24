@@ -19,7 +19,8 @@ export type PortKind =
   | "vault"
   | "notifier"
   | "reviewer"
-  | "signer";
+  | "signer"
+  | "audit";
 export const PORT_KINDS: readonly PortKind[] = [
   "platform",
   "store",
@@ -31,6 +32,7 @@ export const PORT_KINDS: readonly PortKind[] = [
   "notifier",
   "reviewer",
   "signer",
+  "audit",
 ];
 /**
  * `steps` is the step handlers the job workflow invokes (the workflow engine itself is the
@@ -74,6 +76,7 @@ export const SLOT_KINDS: Readonly<Record<string, PortKind>> = {
   notifier: "notifier",
   reviewer: "reviewer",
   signer: "signer",
+  audit: "audit",
 };
 /**
  * The slots that hold several selections by key. `executors.ecs` is flattened to the selection path
@@ -550,6 +553,8 @@ export interface DeploymentConfig {
   reviewer?: AdapterSelection;
   /** Signs Seifert-issued tokens (later: machine clients). */
   signer?: AdapterSelection;
+  /** The audit archive (S3 with Object Lock) the workflow exports audit and decision records to. */
+  audit?: AdapterSelection;
   /** Trusted JWT issuers of the API entry point (at most 20, distinct). */
   issuers?: IssuerSettingsInput[];
   /** The identity-aware proxy in front of the dashboard entry point. */

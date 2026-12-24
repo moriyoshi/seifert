@@ -75,6 +75,9 @@
     },
     {
       "path": "./packages/adapters/notifier-github-pr"
+    },
+    {
+      "path": "./packages/adapters/audit-s3"
     }
   ]
 }

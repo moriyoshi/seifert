@@ -40,6 +40,9 @@
     },
     {
       "path": "../../adapters/notifier-github-pr"
+    },
+    {
+      "path": "../../adapters/audit-s3"
     }
   ]
 }

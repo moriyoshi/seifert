@@ -70,6 +70,7 @@ const SUPPORTED: Record<string, readonly string[]> = {
   vault: ["vault-kms"],
   signer: ["signer-aws-kms"],
   notifier: ["notifier-eventbridge", "notifier-github-pr"],
+  audit: ["audit-s3"],
 };
 /** Optional ports whose slices are not built yet. */
 const LATER: Record<string, string> = { reviewer: "S11" };
@@ -277,6 +278,7 @@ function slotIssues(deployment: DeploymentConfig): DeploymentValidationIssue[] {
     "vault",
     "signer",
     "notifier",
+    "audit",
   ]) {
     const selection = (
       deployment as unknown as Record<string, { manifest: { id: string } }>

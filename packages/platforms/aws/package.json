@@ -23,6 +23,7 @@
     "node": "^22.18.0 || >=23.6.0"
   },
   "dependencies": {
+    "@moriyoshi/seifert-audit-s3": "workspace:*",
     "@moriyoshi/seifert-aws-signing": "workspace:*",
     "@moriyoshi/seifert-core": "workspace:*",
     "@moriyoshi/seifert-executor-ecs": "workspace:*",

@@ -73,7 +73,12 @@ describe("the aws platform", () => {
     });
     expect(platform.functions.shared?.environment).toMatchObject({
       SEIFERT_NOTIFIER_EVENT_BUS: "${module.notifier.bus_arn}",
+      // The workflow exports the audit trail to the Object Lock archive.
+      SEIFERT_AUDIT_BUCKET: "${module.audit.bucket_name}",
     });
+    expect(platform.functions.api?.environment).not.toHaveProperty(
+      "SEIFERT_AUDIT_BUCKET",
+    );
     expect(platform.json_environment.shared?.SEIFERT_EXECUTORS).toEqual({
       ecs: {
         adapter: "executor-ecs",

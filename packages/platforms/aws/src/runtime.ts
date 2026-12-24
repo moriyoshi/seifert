@@ -1,8 +1,10 @@
+import { create as auditS3 } from "@moriyoshi/seifert-audit-s3";
 import {
   type AwsCredentials,
   awsRequest,
 } from "@moriyoshi/seifert-aws-signing";
 import {
+  AuditExporter,
   type Clock,
   type Executor,
   JobWorkflow,
@@ -106,6 +108,7 @@ export const runtimeEnvironmentSchema = z.looseObject({
     }),
   ).optional(),
   SEIFERT_NOTIFIER_EVENT_BUS: z.string().optional(),
+  SEIFERT_AUDIT_BUCKET: z.string().optional(),
   [ENV.issuers]: json(z.array(z.unknown())).optional(),
   [ENV.proxyAuth]: json(z.record(z.string(), z.unknown())).optional(),
 });
@@ -340,6 +343,19 @@ export async function deployedRuntime(
       scheduler,
       stacks,
       sources,
+      // The audit export after Finalize and the gate, when the deployment has an archive.
+      ...(env.SEIFERT_AUDIT_BUCKET
+        ? {
+            auditExporter: new AuditExporter({
+              store,
+              clock,
+              archive: auditS3(
+                { bucket: env.SEIFERT_AUDIT_BUCKET, region },
+                { ...aws, environment },
+              ),
+            }),
+          }
+        : {}),
       ...(notifier
         ? {
             notifier:

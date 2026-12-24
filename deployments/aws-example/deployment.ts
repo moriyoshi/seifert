@@ -3,6 +3,7 @@
  * generate` take this file). Replace the network IDs, the runner image (`seifert build` prints the
  * digest after pushing), the GitHub App and the issuer's grants with your own.
  */
+import { auditS3 } from "@moriyoshi/seifert-audit-s3/deployment";
 import { s3Blob } from "@moriyoshi/seifert-blob-s3/deployment";
 import type { DeploymentConfig } from "@moriyoshi/seifert-core";
 import { ecsExecutor } from "@moriyoshi/seifert-executor-ecs/deployment";
@@ -50,6 +51,8 @@ const deployment: DeploymentConfig = {
   vault: kmsVault(),
   // Approval and job events on the deployment's own bus (`<name>-events`); route them with rules.
   notifier: eventBridgeNotifier(),
+  // Audit events and approval decisions, exported write-once to an Object Lock bucket.
+  audit: auditS3(),
   backstopMargin: "10m",
   issuers: [
     {

@@ -63,6 +63,12 @@
       "@moriyoshi/seifert-vault-kms/deployment": [
         "packages/adapters/vault-kms/src/deployment.ts"
       ],
+      "@moriyoshi/seifert-audit-s3": [
+        "packages/adapters/audit-s3/src/index.ts"
+      ],
+      "@moriyoshi/seifert-audit-s3/deployment": [
+        "packages/adapters/audit-s3/src/deployment.ts"
+      ],
       "@moriyoshi/seifert-notifier-github-pr": [
         "packages/adapters/notifier-github-pr/src/index.ts"
       ],
