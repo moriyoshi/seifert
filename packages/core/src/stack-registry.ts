@@ -270,6 +270,7 @@ export function parseStackRegistry(
       entry.source,
       `${at}.source`,
       options.sources,
+      name,
     );
     if (!source.ok) issues.push(...source.issues);
     const generator = parseGenerator(

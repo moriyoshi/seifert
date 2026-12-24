@@ -193,6 +193,11 @@ export function parseStackSource(
   raw: unknown,
   at: string,
   sources?: Readonly<Record<string, RegistrySourceOptions>>,
+  /**
+   * The stack's name. With it, an S3 source's key must lie under `<location prefix><stack>/`, so
+   * the runner's `fetch` policy can be scoped to its job's stack (`seifert:stack`).
+   */
+  stackName?: string,
 ): { ok: true; source: StackSource } | { ok: false; issues: RegistryIssue[] } {
   const fail = (path: string, message: string) => ({
     ok: false as const,
@@ -249,6 +254,18 @@ export function parseStackSource(
       return fail(
         `${at}.key`,
         `s3://${bucket}/${key} is outside the locations of source ${JSON.stringify(type)}`,
+      );
+    if (
+      stackName !== undefined &&
+      !options.locations.some(
+        (location) =>
+          location.bucket === bucket &&
+          key.startsWith(`${location.prefix}${stackName}/`),
+      )
+    )
+      return fail(
+        `${at}.key`,
+        `must lie under <location prefix>${stackName}/ (the stack's own prefix): the runner may read only its job's stack's archives`,
       );
   }
   return { ok: true, source };

@@ -123,6 +123,33 @@ describe("stack sources", () => {
     );
   });
 
+  it("keeps a stack's S3 archive under its own prefix, so fetch can be scoped by stack", () => {
+    const sources = {
+      archives: {
+        kind: "s3" as const,
+        locations: [{ bucket: "infra-src", prefix: "prod/" }],
+      },
+    };
+    const of = (key: string) =>
+      parseStackSource(
+        { ...s3, type: "archives", key },
+        "stacks.net.source",
+        sources,
+        "net",
+      );
+    expect(of("prod/net/stack.tar.gz").ok).toBe(true);
+    expect(of("prod/network/stack.tar.gz")).toEqual({
+      ok: false,
+      issues: [
+        {
+          path: "stacks.net.source.key",
+          message:
+            "must lie under <location prefix>net/ (the stack's own prefix): the runner may read only its job's stack's archives",
+        },
+      ],
+    });
+  });
+
   it("reads the registry's view of the deployment's sources from selections", () => {
     expect(
       registrySourceOptions({
