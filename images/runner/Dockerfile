@@ -6,23 +6,26 @@
 # non-root user and writes only below /tmp, so the root filesystem can be read-only (mount /tmp as
 # a tmpfs or an ephemeral volume).
 #
-# Build from the repository root after `pnpm build`:
-#   docker build -f images/runner/Dockerfile -t seifert-runner .
+# The build context is what `seifert build` writes to `<out>/runner-image/`: this file, the
+# runner bundle (`runner.mjs`) and the provider sets (`providers/<set>/main.tf` with its
+# `.terraform.lock.hcl`, generated from the union of the stacks' allow-lists and locked with
+# `--lock-providers`):
+#   seifert build --deployment <file> --registry <file> --out out --lock-providers terraform
+#   docker build -t seifert-runner out/runner-image
 #
-# Not built yet: S3 had no network. Before the first build, pin the two base images by digest
-# and fill in the terraform checksums (TODO(S6)); the build refuses to run with the placeholders.
+# Pins (checked 2026-12-24): both base images by the digest of their multi-platform index, and
+# terraform by the checksums of terraform_1.15.8_SHA256SUMS, whose signature was verified with
+# HashiCorp's key (fingerprint C874 011F 0AB4 0511 0D02 1055 3436 5D94 72D7 468F, signing subkey
+# 374E C75B 4859 1360 4A83 1CC7 C820 C6D5 CD27 AB87). Update all three together.
 
-# TODO(S6): pin by digest, for example debian:12-slim@sha256:<digest>.
-ARG BUILDER_IMAGE=debian:12-slim
-# TODO(S6): pin by digest, for example gcr.io/distroless/nodejs22-debian12:nonroot@sha256:<digest>.
-ARG RUNTIME_IMAGE=gcr.io/distroless/nodejs22-debian12:nonroot
+ARG BUILDER_IMAGE=debian:12-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+ARG RUNTIME_IMAGE=gcr.io/distroless/nodejs22-debian12:nonroot@sha256:13593b7570658e8477de39e2f4a1dd25db2f836d68a0ba771251572d23bb4f8e
 
 FROM ${BUILDER_IMAGE} AS terraform
 ARG TARGETARCH
 ARG TERRAFORM_VERSION=1.15.8
-# TODO(S6): from terraform_1.15.8_SHA256SUMS, after checking its signature with HashiCorp's key.
-ARG TERRAFORM_SHA256_AMD64=TODO
-ARG TERRAFORM_SHA256_ARM64=TODO
+ARG TERRAFORM_SHA256_AMD64=d25ce7b6902013ad905db3d2eab0be4cd905887fe88b81a6171b8d5503c31f3d
+ARG TERRAFORM_SHA256_ARM64=8891e9dcedc9e3b8950bc6af9d4d8af1f4cfade3062f53b9dc403a89f6ce8c9c
 RUN set -eu; \
     case "${TARGETARCH}" in \
       amd64) sum="${TERRAFORM_SHA256_AMD64}" ;; \
@@ -44,7 +47,7 @@ RUN set -eu; \
 # One directory per provider set, each with a configuration and its .terraform.lock.hcl (locked
 # for linux_amd64 and linux_arm64). Every set is mirrored into the same directory, so the mirror
 # holds every version some set locks; stacks must lock versions the mirror has.
-COPY images/runner/providers/ /mirror-src/
+COPY providers/ /mirror-src/
 RUN set -eu; \
     found=0; \
     for set in /mirror-src/*/; do \
@@ -65,8 +68,8 @@ RUN set -eu; \
 FROM ${RUNTIME_IMAGE}
 COPY --from=terraform /out/bin/terraform /opt/seifert/bin/terraform
 COPY --from=terraform /out/providers /opt/seifert/providers
-COPY packages/runner/bundle/runner.mjs /opt/seifert/runner.mjs
-# TODO(S6): generator steps (ARCHITECTURE.md, "Sources"). Each supported tool is baked in at the
+COPY runner.mjs /opt/seifert/runner.mjs
+# Later (generators are disabled, decided 2026-12-23): generator steps (ARCHITECTURE.md, "Sources"). Each supported tool is baked in at the
 # versions stacks may pin, never downloaded at job time: for `errtraq`, its CLI bundled into one
 # file at a pinned release (/opt/seifert/generators/errtraq/<version>/cli.mjs), run by
 # /nodejs/bin/node without a shell, and listed for the entry point (SEIFERT_GENERATORS, a JSON map
@@ -75,9 +78,9 @@ COPY packages/runner/bundle/runner.mjs /opt/seifert/runner.mjs
 # which the bundle must provide (see the S5 journal entry).
 # The entry point reads these with the rest of its SEIFERT_* settings and refuses unknown ones
 # (packages/runner/src/settings.ts); the task definition adds the deployment's (SEIFERT_REGION,
-# SEIFERT_STORE_TABLE, SEIFERT_BLOB_BUCKET, SEIFERT_VAULT_*, SEIFERT_SOURCES, SEIFERT_JOB_ROLE_ARN;
-# TODO(S6c): from the generated root) and RunTask the job's (SEIFERT_JOB_ID, SEIFERT_STACK,
-# SEIFERT_PLAN_ID).
+# SEIFERT_STORE_TABLE, SEIFERT_BLOB_BUCKET, SEIFERT_VAULT_*, SEIFERT_SOURCES from the generated
+# root, SEIFERT_JOB_ROLE_ARN from the ecs-runner module) and RunTask the job's (SEIFERT_JOB_ID,
+# SEIFERT_STACK, SEIFERT_PLAN_ID).
 ENV SEIFERT_TERRAFORM=/opt/seifert/bin/terraform \
     SEIFERT_PROVIDER_MIRROR=/opt/seifert/providers \
     SEIFERT_WORK_ROOT=/tmp/seifert \
