@@ -9,7 +9,7 @@ import { RECORD_ID } from "./store.js";
  *
  * - **What the runner gets.** The job ID and nothing else: the environment variable
  *   {@link RUNNER_JOB_ID_ENV} (an ECS container override, a CodeBuild environment override; the
- *   Lambda executor's invocation payload `{ "jobId": ... }` in S9). The runner loads its job from
+ *   Lambda executor's invocation payload, {@link runnerInvocationSchema}). The runner loads its job from
  *   the store with its own session. Nothing secret travels in a start request: RunTask overrides
  *   are readable by anyone with `ecs:DescribeTasks`.
  * - **Idempotent start.** Starting the same job again returns the same run (ECS `clientToken`
@@ -80,6 +80,21 @@ export function runnerEnvironment(job: {
     { name: RUNNER_PLAN_ID_ENV, value: job.planId ?? NO_PLAN_ID },
   ];
 }
+
+/**
+ * The Lambda executor's invocation payload (S9): the same three values as
+ * {@link runnerEnvironment}, the phase and the run's idempotency token. Nothing secret: an
+ * invocation's payload is visible to whoever may read the function's logs or the state machine's
+ * history. The runner refuses any other shape.
+ */
+export const runnerInvocationSchema = z.strictObject({
+  jobId: z.string().regex(RECORD_ID).max(80),
+  stack: z.string().regex(STACK_NAME_RULE),
+  planId: z.union([z.literal(NO_PLAN_ID), z.string().regex(RECORD_ID)]),
+  phase: z.enum(["plan", "apply"]),
+  runId: z.string().min(1).max(96),
+});
+export type RunnerInvocation = z.output<typeof runnerInvocationSchema>;
 
 export interface ExecutorJob {
   jobId: string;

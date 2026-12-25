@@ -1,7 +1,20 @@
-import { readFileSync } from "node:fs";
+import {
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmdirSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { create as blobFs } from "@moriyoshi/seifert-blob-fs";
 import { create as blobS3 } from "@moriyoshi/seifert-blob-s3";
-import type { LentCredentials, Source } from "@moriyoshi/seifert-core";
+import {
+  type LentCredentials,
+  RunnerJournalConflictError,
+  type RunnerStartRecord,
+  type Source,
+} from "@moriyoshi/seifert-core";
 import { create as githubSource } from "@moriyoshi/seifert-source-github-app";
 import { create as s3Source } from "@moriyoshi/seifert-source-s3";
 import { create as dynamoStore } from "@moriyoshi/seifert-store-dynamodb";
@@ -18,7 +31,23 @@ import {
 } from "./aws-session.js";
 import { backendLockId } from "./backend-lock.js";
 import type { AwsCredentials } from "./credentials-endpoint.js";
-import { runApplyJob, runPlanJob, runUnlockJob } from "./job.js";
+import {
+  type RunnerReport,
+  runApplyJob,
+  runPlanJob,
+  runUnlockJob,
+} from "./job.js";
+import {
+  BASE_CREDENTIALS_FILE_ENV,
+  exposedEnvirons,
+  handOver,
+  initError,
+  needsHandOver,
+  pollStopRequests,
+  RUNTIME_API_ENV,
+  runtimeLoop,
+  takeOver,
+} from "./lambda.js";
 import {
   type AwsRunnerSettings,
   type LocalRunnerSettings,
@@ -43,8 +72,15 @@ import {
  * the credentials endpoint. The report goes to the job's runner records, where Finalize reads it.
  *
  * SIGTERM (ECS stopping the task, `Executor.cancel`) and SIGINT start the graceful-stop path:
- * Terraform gets one interrupt, then the hard stop after the cancel grace. TODO(S9): the Lambda
- * runtime API loop for the Lambda executor (the job values in the payload).
+ * Terraform gets one interrupt, then the hard stop after the cancel grace.
+ *
+ * As a Lambda container image (`AWS_LAMBDA_RUNTIME_API` set, S9, `lambda.ts`) the runner first
+ * hands its base credentials over to a re-executed image of itself without them in its
+ * environment, refuses to start while any readable `/proc/<pid>/environ` still holds them, then
+ * serves invocations through the runtime API: the job values come in the payload, the runner
+ * claims the phase (`START#<phase>`; a second invocation for it does nothing), polls for a stop
+ * request (`STOP#<phase>`, the Lambda executor's cancel) and stops gracefully before Lambda's own
+ * deadline.
  *
  * With `SEIFERT_BACKEND=local` (the standalone platform's executor) the runner uses the standalone
  * process's `store-sqlite`, `blob-fs` and `vault-local` instead, has no job role and no target
@@ -217,49 +253,252 @@ function localSessions(): RunnerSessions {
   };
 }
 
-async function main(): Promise<number> {
+interface RunOptions {
+  settings: RunnerSettings;
+  /** Where the base credentials are read from (the process environment, or the handed-over ones). */
+  credentialEnvironment: Readonly<Record<string, string | undefined>>;
+  signal: AbortSignal;
+  /** Lambda: claim the phase before any work, and refuse a payload of another phase. */
+  claim?: RunnerStartRecord;
+  /** Lambda: poll for a stop request this often. */
+  stopPollMs?: number;
+}
+
+/** One run of the job the settings name; `duplicate` when another invocation claimed the phase. */
+async function runJob(
+  options: RunOptions,
+): Promise<{ report: RunnerReport } | { duplicate: true }> {
+  const { settings } = options;
+  const local = settings.SEIFERT_BACKEND === "local";
+  const sessions = local
+    ? localSessions()
+    : awsSessions(settings, options.credentialEnvironment);
+  const backends = local
+    ? await openLocalBackends(settings)
+    : awsBackends(settings);
+  const controller = new AbortController();
+  const forward = () => controller.abort();
+  if (options.signal.aborted) controller.abort();
+  else options.signal.addEventListener("abort", forward, { once: true });
+  const done = new AbortController();
+  try {
+    const wired = await wireRun({
+      settings,
+      backends,
+      sessions,
+      inheritedEnv: process.env,
+      now: Date.now,
+      signal: controller.signal,
+    });
+    const { job, context } = wired;
+    if (options.claim) {
+      if (wired.phase !== options.claim.phase)
+        throw new RunnerRefusal(
+          `job ${settings.SEIFERT_JOB_ID} is in its ${wired.phase} phase, not ${options.claim.phase} as the invocation said`,
+        );
+      try {
+        await wired.journal.started(options.claim);
+      } catch (error) {
+        if (error instanceof RunnerJournalConflictError)
+          return { duplicate: true };
+        throw error;
+      }
+    }
+    if (options.stopPollMs) {
+      const store = backends.store(sessions.job);
+      const phase = wired.phase;
+      pollStopRequests({
+        stopRequested: async () =>
+          (await store.readRunnerRecords(settings.SEIFERT_JOB_ID)).stops?.[
+            phase
+          ] !== undefined,
+        intervalMs: options.stopPollMs,
+        controller,
+        done: done.signal,
+      });
+    }
+    if (job.kind === "unlock" && !local)
+      context.backendLock = (backend) =>
+        backendLockId(backend, {
+          credentials: () => context.credentials.credentials(),
+          region: job.stack.region ?? settings.SEIFERT_REGION,
+        });
+    const report =
+      job.kind === "plan"
+        ? await runPlanJob(job, context)
+        : job.kind === "apply"
+          ? await runApplyJob(job, context)
+          : await runUnlockJob(job, context);
+    await wired.record(report);
+    return { report };
+  } finally {
+    done.abort();
+    options.signal.removeEventListener("abort", forward);
+  }
+}
+
+function refuseSettings(issues: { path: string; message: string }[]): string {
+  return `refusing to start: ${issues.map((i) => `${i.path}: ${i.message}`).join("; ")}`;
+}
+
+/** A container run (ECS, `executor-local`): the job values in the environment. */
+async function containerMain(): Promise<number> {
   const controller = new AbortController();
   for (const signal of ["SIGTERM", "SIGINT"] as const)
     process.once(signal, () => controller.abort());
   const parsed = parseRunnerSettings(process.env);
   if (!parsed.ok) {
-    process.stderr.write(
-      `seifert-runner: refusing to start: ${parsed.issues.map((i) => `${i.path}: ${i.message}`).join("; ")}\n`,
-    );
+    process.stderr.write(`seifert-runner: ${refuseSettings(parsed.issues)}\n`);
     return 2;
   }
-  const { settings } = parsed;
-  const local = settings.SEIFERT_BACKEND === "local";
-  const sessions = local ? localSessions() : awsSessions(settings, process.env);
-  const backends = local
-    ? await openLocalBackends(settings)
-    : awsBackends(settings);
-  const wired = await wireRun({
-    settings,
-    backends,
-    sessions,
-    inheritedEnv: process.env,
-    now: Date.now,
+  const result = await runJob({
+    settings: parsed.settings,
+    credentialEnvironment: process.env,
     signal: controller.signal,
   });
-  const { job, context } = wired;
-  if (job.kind === "unlock" && !local)
-    context.backendLock = (backend) =>
-      backendLockId(backend, {
-        credentials: () => context.credentials.credentials(),
-        region: job.stack.region ?? settings.SEIFERT_REGION,
-      });
-  const report =
-    job.kind === "plan"
-      ? await runPlanJob(job, context)
-      : job.kind === "apply"
-        ? await runApplyJob(job, context)
-        : await runUnlockJob(job, context);
-  await wired.record(report);
+  if (!("report" in result)) return 2;
+  const { report } = result;
   process.stdout.write(
     `${JSON.stringify({ status: report.status, issues: report.issues })}\n`,
   );
   return report.status === "FAILED" ? 1 : 0;
+}
+
+/** How often the Lambda runner looks for a stop request. */
+const STOP_POLL_MS = 10_000;
+/** The job values come per invocation; the function's environment must not set them. */
+const PER_RUN_SETTINGS = [
+  "SEIFERT_JOB_ID",
+  "SEIFERT_STACK",
+  "SEIFERT_PLAN_ID",
+] as const;
+
+/** The Lambda runtime (after the handover): check the exposure, then serve invocations. */
+async function lambdaMain(): Promise<number> {
+  const api = process.env[RUNTIME_API_ENV] as string;
+  const fail = async (type: string, message: string) => {
+    process.stderr.write(`seifert-runner: ${message}\n`);
+    await initError(api, { type, message }).catch(() => undefined);
+    return 2;
+  };
+  let taken: ReturnType<typeof takeOver>;
+  try {
+    taken = takeOver(process.env, {
+      readFile: (path) => readFileSync(path, "utf8"),
+      unlink: unlinkSync,
+      rmdir: rmdirSync,
+    });
+  } catch (error) {
+    return fail("Runtime.HandOverFailed", (error as Error).message);
+  }
+  const { credentials, environment } = taken;
+  let exposed: string[];
+  try {
+    exposed = exposedEnvirons(
+      [
+        credentials.accessKeyId,
+        credentials.secretAccessKey,
+        ...(credentials.sessionToken ? [credentials.sessionToken] : []),
+      ],
+      {
+        list: () => readdirSync("/proc"),
+        environ: (pid) => {
+          try {
+            return readFileSync(`/proc/${pid}/environ`, "latin1");
+          } catch {
+            return null;
+          }
+        },
+      },
+    );
+  } catch (error) {
+    return fail("Runtime.CredentialsCheckFailed", (error as Error).message);
+  }
+  if (exposed.length)
+    return fail(
+      "Runtime.CredentialsExposed",
+      `the base credentials are readable in /proc/<pid>/environ of process ${exposed.join(", ")}, so Terraform could read them: refusing to run`,
+    );
+  for (const name of PER_RUN_SETTINGS)
+    if (environment[name] !== undefined)
+      return fail(
+        "Runtime.ConfigInvalid",
+        `${name} comes with each invocation; the function must not set it`,
+      );
+  const credentialEnvironment = {
+    AWS_ACCESS_KEY_ID: credentials.accessKeyId,
+    AWS_SECRET_ACCESS_KEY: credentials.secretAccessKey,
+    ...(credentials.sessionToken
+      ? { AWS_SESSION_TOKEN: credentials.sessionToken }
+      : {}),
+  };
+  await runtimeLoop({
+    api,
+    log: (message) => process.stderr.write(`seifert-runner: ${message}\n`),
+    handle: async ({ requestId, deadlineMs, payload }) => {
+      const parsed = parseRunnerSettings({
+        ...environment,
+        SEIFERT_JOB_ID: payload.jobId,
+        SEIFERT_STACK: payload.stack,
+        SEIFERT_PLAN_ID: payload.planId,
+      });
+      if (!parsed.ok) throw new Error(refuseSettings(parsed.issues));
+      const { settings } = parsed;
+      if (settings.SEIFERT_BACKEND !== "aws")
+        throw new Error("the Lambda runner uses the aws backends only");
+      // A warm execution environment keeps /tmp: nothing of an earlier job may be left.
+      rmSync(settings.SEIFERT_WORK_ROOT, { recursive: true, force: true });
+      const controller = new AbortController();
+      // Stop gracefully before Lambda's own deadline: the cancel grace, the kill grace and the report.
+      const lead = (settings.SEIFERT_CANCEL_GRACE_SEC + 30) * 1000;
+      const timer = setTimeout(
+        () => controller.abort(),
+        Math.max(0, deadlineMs - Date.now() - lead),
+      );
+      try {
+        const result = await runJob({
+          settings,
+          credentialEnvironment,
+          signal: controller.signal,
+          claim: {
+            phase: payload.phase,
+            at: Date.now(),
+            invocation: requestId,
+            deadlineAt: deadlineMs,
+          },
+          stopPollMs: STOP_POLL_MS,
+        });
+        if (!("report" in result)) return { status: "DUPLICATE" };
+        return {
+          status: result.report.status,
+          issues: result.report.issues,
+        };
+      } finally {
+        clearTimeout(timer);
+        rmSync(settings.SEIFERT_WORK_ROOT, { recursive: true, force: true });
+      }
+    },
+  });
+  return 0;
+}
+
+async function main(): Promise<number> {
+  if (needsHandOver(process.env))
+    handOver(process.env, {
+      mkdtemp: (prefix) => mkdtempSync(prefix),
+      writeFile: (path, data, mode) =>
+        writeFileSync(path, data, { mode, flag: "wx" }),
+      execve: (file, args, env) => {
+        if (!process.execve)
+          throw new Error("this Node has no process.execve (22.15 or later)");
+        return process.execve(file, args, env) as never;
+      },
+      execPath: process.execPath,
+      args: [...process.execArgv, ...process.argv.slice(1)],
+      tmp: "/tmp",
+    });
+  if (process.env[BASE_CREDENTIALS_FILE_ENV] !== undefined) return lambdaMain();
+  return containerMain();
 }
 
 main().then(
