@@ -6,11 +6,14 @@
 // `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`) exposes them to configuration even though Terraform's own
 // environment is built from nothing. The runner's mitigation is to re-exec itself (`process.execve`) with a
 // scrubbed environment before any job work, handing the credentials over in a 0600 file it unlinks at once.
+// This script shows the mechanism with its own code; the runner's entry point itself is run by
+// verify-lambda-runtime.mjs (Lambda) and verify-ecs-handover.mjs (ECS, the runner as PID 1).
 //
 // It runs in the runner image (Linux, the image's Node and terraform, uid 65532, read-only root, /tmp a
 // tmpfs), with fake credentials only; no network and no cloud account. Scenarios:
 //   plain        the parent keeps the credentials in its environment (no mitigation): expected to leak
-//   plain-init   the same under an init process as PID 1 (ECS's initProcessEnabled): expected to leak
+//   plain-init   the same under an init process as PID 1 (what ECS's initProcessEnabled ran before the S9
+//                follow-up turned it off): expected to leak
 //   execve       the parent re-execs itself with a scrubbed environment: expected not to leak
 //   execve-init  the same under an init process: the init's own environment still leaks (see the journal)
 // In each, Terraform (environment built from nothing, as the runner builds it) plans outputs that read

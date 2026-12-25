@@ -35,8 +35,8 @@ run "task_definition" {
     error_message = "A Fargate task definition with the configured size."
   }
   assert {
-    condition     = jsondecode(aws_ecs_task_definition.this.container_definitions)[0].readonlyRootFilesystem && jsondecode(aws_ecs_task_definition.this.container_definitions)[0].stopTimeout == 120 && jsondecode(aws_ecs_task_definition.this.container_definitions)[0].linuxParameters.initProcessEnabled && jsondecode(aws_ecs_task_definition.this.container_definitions)[0].linuxParameters.capabilities.drop == ["ALL"] && jsondecode(aws_ecs_task_definition.this.container_definitions)[0].mountPoints == [{ sourceVolume = "tmp", containerPath = "/tmp", readOnly = false }] && one(aws_ecs_task_definition.this.volume).name == "tmp"
-    error_message = "Read-only root, a writable /tmp volume, an init process, no capabilities and the longest stop timeout."
+    condition     = jsondecode(aws_ecs_task_definition.this.container_definitions)[0].readonlyRootFilesystem && jsondecode(aws_ecs_task_definition.this.container_definitions)[0].stopTimeout == 120 && jsondecode(aws_ecs_task_definition.this.container_definitions)[0].linuxParameters.initProcessEnabled == false && aws_ecs_task_definition.this.pid_mode == null && jsondecode(aws_ecs_task_definition.this.container_definitions)[0].linuxParameters.capabilities.drop == ["ALL"] && jsondecode(aws_ecs_task_definition.this.container_definitions)[0].mountPoints == [{ sourceVolume = "tmp", containerPath = "/tmp", readOnly = false }] && one(aws_ecs_task_definition.this.volume).name == "tmp"
+    error_message = "Read-only root, a writable /tmp volume, no init process (the runner is PID 1) and no shared PID namespace, no capabilities and the longest stop timeout."
   }
   assert {
     condition     = jsondecode(aws_ecs_task_definition.this.container_definitions)[0].environment == [{ name = "SEIFERT_JOB_ROLE_ARN", value = "arn:aws:iam::111111111111:role/example-runner-job" }, { name = "SEIFERT_LOG_LEVEL", value = "info" }] && jsondecode(aws_ecs_task_definition.this.container_definitions)[0].logConfiguration.options["awslogs-group"] == "/seifert/example/runner"

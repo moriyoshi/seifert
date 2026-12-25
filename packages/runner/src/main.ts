@@ -32,21 +32,24 @@ import {
 import { backendLockId } from "./backend-lock.js";
 import type { AwsCredentials } from "./credentials-endpoint.js";
 import {
+  BASE_CREDENTIALS_FILE_ENV,
+  exposedEnvirons,
+  type HandedOver,
+  handOver,
+  needsHandOver,
+  takeOver,
+} from "./handover.js";
+import {
   type RunnerReport,
   runApplyJob,
   runPlanJob,
   runUnlockJob,
 } from "./job.js";
 import {
-  BASE_CREDENTIALS_FILE_ENV,
-  exposedEnvirons,
-  handOver,
   initError,
-  needsHandOver,
   pollStopRequests,
   RUNTIME_API_ENV,
   runtimeLoop,
-  takeOver,
 } from "./lambda.js";
 import {
   type AwsRunnerSettings,
@@ -72,11 +75,18 @@ import {
  * the credentials endpoint. The report goes to the job's runner records, where Finalize reads it.
  *
  * SIGTERM (ECS stopping the task, `Executor.cancel`) and SIGINT start the graceful-stop path:
- * Terraform gets one interrupt, then the hard stop after the cancel grace.
+ * Terraform gets one interrupt, then the hard stop after the cancel grace. The handlers stay
+ * installed for the whole run: on ECS the runner is the container's PID 1 (no init process, S9
+ * follow-up), and the kernel delivers to a namespace's init only the signals it handles.
  *
- * As a Lambda container image (`AWS_LAMBDA_RUNTIME_API` set, S9, `lambda.ts`) the runner first
- * hands its base credentials over to a re-executed image of itself without them in its
- * environment, refuses to start while any readable `/proc/<pid>/environ` still holds them, then
+ * Wherever the platform puts base credentials, or the way to them, in the runner's environment
+ * (Lambda's `AWS_*` keys, ECS's `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` and metadata variables),
+ * the runner first hands them over to a re-executed image of itself without them in its
+ * environment and refuses to start while any readable `/proc/<pid>/environ` still holds them
+ * (`handover.ts`). On ECS it then keeps the container credentials URI in memory and fetches fresh
+ * base credentials from it whenever the job session is re-assumed.
+ *
+ * As a Lambda container image (`AWS_LAMBDA_RUNTIME_API` set, S9, `lambda.ts`) the runner then
  * serves invocations through the runtime API: the job values come in the payload, the runner
  * claims the phase (`START#<phase>`; a second invocation for it does nothing), polls for a stop
  * request (`STOP#<phase>`, the Lambda executor's cancel) and stops gracefully before Lambda's own
@@ -341,19 +351,28 @@ function refuseSettings(issues: { path: string; message: string }[]): string {
   return `refusing to start: ${issues.map((i) => `${i.path}: ${i.message}`).join("; ")}`;
 }
 
-/** A container run (ECS, `executor-local`): the job values in the environment. */
-async function containerMain(): Promise<number> {
+/**
+ * A container run (ECS, `executor-local`): the job values in the environment. `credentialEnvironment`
+ * is where the base credentials come from: the handed-over variables on ECS (kept in memory only,
+ * so the container credentials URI serves every refresh), the environment itself otherwise.
+ */
+async function containerMain(
+  environment: Readonly<Record<string, string | undefined>>,
+  credentialEnvironment: Readonly<Record<string, string | undefined>>,
+): Promise<number> {
   const controller = new AbortController();
+  // `on`, not `once`: removing the last listener restores the default action, which PID 1 ignores
+  // and any other process dies of; a later signal changes nothing once the stop has begun.
   for (const signal of ["SIGTERM", "SIGINT"] as const)
-    process.once(signal, () => controller.abort());
-  const parsed = parseRunnerSettings(process.env);
+    process.on(signal, () => controller.abort());
+  const parsed = parseRunnerSettings(environment);
   if (!parsed.ok) {
     process.stderr.write(`seifert-runner: ${refuseSettings(parsed.issues)}\n`);
     return 2;
   }
   const result = await runJob({
     settings: parsed.settings,
-    credentialEnvironment: process.env,
+    credentialEnvironment,
     signal: controller.signal,
   });
   if (!("report" in result)) return 2;
@@ -373,14 +392,31 @@ const PER_RUN_SETTINGS = [
   "SEIFERT_PLAN_ID",
 ] as const;
 
-/** The Lambda runtime (after the handover): check the exposure, then serve invocations. */
-async function lambdaMain(): Promise<number> {
-  const api = process.env[RUNTIME_API_ENV] as string;
-  const fail = async (type: string, message: string) => {
-    process.stderr.write(`seifert-runner: ${message}\n`);
-    await initError(api, { type, message }).catch(() => undefined);
-    return 2;
-  };
+/** Report a failure to start: on stderr, and to the runtime API as an init error on Lambda. */
+async function refuseStart(
+  lambda: boolean,
+  type: string,
+  message: string,
+): Promise<number> {
+  process.stderr.write(`seifert-runner: refusing to start: ${message}\n`);
+  if (lambda)
+    await initError(process.env[RUNTIME_API_ENV] as string, {
+      type,
+      message,
+    }).catch(() => undefined);
+  return 2;
+}
+
+/**
+ * The re-executed image: take the handed-over variables and check that no readable
+ * `/proc/<pid>/environ` holds any of them (fail closed) before anything else runs.
+ */
+function takeOverAndCheck():
+  | {
+      handed: HandedOver;
+      environment: Record<string, string | undefined>;
+    }
+  | { type: string; message: string } {
   let taken: ReturnType<typeof takeOver>;
   try {
     taken = takeOver(process.env, {
@@ -389,49 +425,51 @@ async function lambdaMain(): Promise<number> {
       rmdir: rmdirSync,
     });
   } catch (error) {
-    return fail("Runtime.HandOverFailed", (error as Error).message);
+    return {
+      type: "Runtime.HandOverFailed",
+      message: (error as Error).message,
+    };
   }
-  const { credentials, environment } = taken;
   let exposed: string[];
   try {
-    exposed = exposedEnvirons(
-      [
-        credentials.accessKeyId,
-        credentials.secretAccessKey,
-        ...(credentials.sessionToken ? [credentials.sessionToken] : []),
-      ],
-      {
-        list: () => readdirSync("/proc"),
-        environ: (pid) => {
-          try {
-            return readFileSync(`/proc/${pid}/environ`, "latin1");
-          } catch {
-            return null;
-          }
-        },
+    exposed = exposedEnvirons(taken.secrets, {
+      list: () => readdirSync("/proc"),
+      environ: (pid) => {
+        try {
+          return readFileSync(`/proc/${pid}/environ`, "latin1");
+        } catch {
+          return null;
+        }
       },
-    );
+    });
   } catch (error) {
-    return fail("Runtime.CredentialsCheckFailed", (error as Error).message);
+    return {
+      type: "Runtime.CredentialsCheckFailed",
+      message: (error as Error).message,
+    };
   }
   if (exposed.length)
-    return fail(
-      "Runtime.CredentialsExposed",
-      `the base credentials are readable in /proc/<pid>/environ of process ${exposed.join(", ")}, so Terraform could read them: refusing to run`,
-    );
+    return {
+      type: "Runtime.CredentialsExposed",
+      message: `the base credentials are readable in /proc/<pid>/environ of process ${exposed.join(", ")}, so Terraform could read them`,
+    };
+  return { handed: taken.handed, environment: taken.environment };
+}
+
+/** The Lambda runtime (after the handover and the check): serve invocations. */
+async function lambdaMain(
+  environment: Readonly<Record<string, string | undefined>>,
+  credentialEnvironment: HandedOver,
+): Promise<number> {
+  const api = process.env[RUNTIME_API_ENV] as string;
+  const fail = (type: string, message: string) =>
+    refuseStart(true, type, message);
   for (const name of PER_RUN_SETTINGS)
     if (environment[name] !== undefined)
       return fail(
         "Runtime.ConfigInvalid",
         `${name} comes with each invocation; the function must not set it`,
       );
-  const credentialEnvironment = {
-    AWS_ACCESS_KEY_ID: credentials.accessKeyId,
-    AWS_SECRET_ACCESS_KEY: credentials.secretAccessKey,
-    ...(credentials.sessionToken
-      ? { AWS_SESSION_TOKEN: credentials.sessionToken }
-      : {}),
-  };
   await runtimeLoop({
     api,
     log: (message) => process.stderr.write(`seifert-runner: ${message}\n`),
@@ -483,7 +521,10 @@ async function lambdaMain(): Promise<number> {
 }
 
 async function main(): Promise<number> {
-  if (needsHandOver(process.env))
+  const lambda = process.env[RUNTIME_API_ENV] !== undefined;
+  // A Lambda runtime always hands over (and so reports missing credentials); a container only when
+  // its platform put credential or metadata variables in its environment (ECS, not executor-local).
+  if (needsHandOver(process.env, lambda))
     try {
       handOver(process.env, {
         mkdtemp: (prefix) => mkdtempSync(prefix),
@@ -499,16 +540,19 @@ async function main(): Promise<number> {
         tmp: "/tmp",
       });
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      process.stderr.write(`seifert-runner: ${message}\n`);
-      await initError(process.env[RUNTIME_API_ENV] as string, {
-        type: "Runtime.HandOverFailed",
-        message,
-      }).catch(() => undefined);
-      return 2;
+      return refuseStart(
+        lambda,
+        "Runtime.HandOverFailed",
+        error instanceof Error ? error.message : String(error),
+      );
     }
-  if (process.env[BASE_CREDENTIALS_FILE_ENV] !== undefined) return lambdaMain();
-  return containerMain();
+  if (process.env[BASE_CREDENTIALS_FILE_ENV] === undefined)
+    return containerMain(process.env, process.env);
+  const ready = takeOverAndCheck();
+  if ("type" in ready) return refuseStart(lambda, ready.type, ready.message);
+  return lambda
+    ? lambdaMain(ready.environment, ready.handed)
+    : containerMain(ready.environment, ready.handed);
 }
 
 main().then(

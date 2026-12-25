@@ -4,7 +4,17 @@
 # `runTaskRequest`, shared with the state machine).
 #
 # - The container's root filesystem is read-only; `/tmp` is a writable volume on the task's
-#   ephemeral storage (the runner's `workRoot`). An init process reaps orphans and forwards signals.
+#   ephemeral storage (the runner's `workRoot`).
+# - No init process (`initProcessEnabled = false`, S9 follow-up): the runner is the container's
+#   PID 1. ECS puts the task role's `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` and the metadata
+#   endpoints in the container's environment, and an init would keep them in its own
+#   `/proc/1/environ`, which Terraform's `file()` can read. The runner hands them over to a
+#   re-executed image of itself and refuses to start while any readable environ still holds one
+#   (ARCHITECTURE.md, "Base credentials per executor"). As PID 1 it handles SIGTERM itself (the
+#   kernel delivers to a namespace's init only the signals it handles); Node does not reap
+#   re-parented orphans, which stay zombies until the task ends (one job per task; see the journal).
+#   No `pidMode`: the container has its own PID namespace, so no other container's process is
+#   visible.
 # - `stopTimeout` is 120 s, Fargate's maximum: StopTask sends SIGTERM, which the runner treats as
 #   cancellation (one SIGINT to Terraform, the hard stop after its cancel grace, then its report),
 #   and only after 120 s does ECS send SIGKILL.
@@ -132,7 +142,7 @@ resource "aws_ecs_task_definition" "this" {
     readonlyRootFilesystem = true
     stopTimeout            = 120
     linuxParameters = {
-      initProcessEnabled = true
+      initProcessEnabled = false
       capabilities       = { drop = ["ALL"] }
     }
     mountPoints = [{ sourceVolume = "tmp", containerPath = "/tmp", readOnly = false }]

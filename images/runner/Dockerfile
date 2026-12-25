@@ -87,8 +87,10 @@ ENV SEIFERT_TERRAFORM=/opt/seifert/bin/terraform \
     NODE_ENV=production
 USER 65532:65532
 WORKDIR /tmp
-# One entry point for every executor: ECS runs it with the job values in the environment; as a Lambda
-# container image (AWS_LAMBDA_RUNTIME_API set) it hands its base credentials over to a re-executed image
-# of itself and serves the runtime API (packages/runner/src/lambda.ts). CodeBuild cannot run this image:
-# it needs a shell in the build image (ARCHITECTURE.md, "The CodeBuild executor (S9)").
+# One entry point for every executor: ECS runs it as the container's PID 1 (no init process) with the job
+# values in the environment; as a Lambda container image (AWS_LAMBDA_RUNTIME_API set) it serves the runtime
+# API (packages/runner/src/lambda.ts). On both it first hands its base credentials (Lambda's keys, ECS's
+# container credentials URI) over to a re-executed image of itself and refuses to start while any readable
+# /proc/<pid>/environ still holds them (packages/runner/src/handover.ts). CodeBuild is not supported: it
+# needs a shell in the build image (ARCHITECTURE.md, "Executors not supported").
 ENTRYPOINT ["/nodejs/bin/node", "/opt/seifert/runner.mjs"]

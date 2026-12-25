@@ -196,8 +196,9 @@ function runnerTaskEnvironment(
 
 /**
  * HCL module contract (`infra/modules/aws/ecs-runner`): a cluster, the runner's task definition
- * (Fargate, read-only root filesystem, a writable `/tmp` volume on ephemeral storage, an init
- * process, `stopTimeout` 120 s, logs to its own log group), and a security group with HTTPS egress
+ * (Fargate, read-only root filesystem, a writable `/tmp` volume on ephemeral storage, no init
+ * process so that the runner is PID 1 and no init keeps the task role's credentials URI in a
+ * readable environ, `stopTimeout` 120 s, logs to its own log group), and a security group with HTTPS egress
  * only. Two roles: the execution role (pull the image, write the logs) and the task role (the
  * runner's base identity, `base_role_arn`, which may only `sts:AssumeRole` and `sts:TagSession` on
  * the deployment's job role). The job role is shared by every executor (S9): the platform's module
