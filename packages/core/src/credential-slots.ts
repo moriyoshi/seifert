@@ -298,15 +298,28 @@ export function supplierIssues(input: {
   principal: PrincipalSnapshot;
   requester: string;
 }): string[] {
-  const { slot, policy, principal } = input;
+  const { slot, principal } = input;
   if (principal.actor !== slot.actor)
     return [
       `slot ${slot.id} is supplied by a ${slot.actor} principal, not a ${principal.actor} one`,
     ];
+  // Eligibility first, so its reasons (separation of duties) win over the binding's.
+  const ineligible = eligibilityIssues(input);
+  if (ineligible.length) return ineligible;
   if (!bindingAdmits(slot.principalBinding, principal.canonicalId))
     return [
       `slot ${slot.id}'s principal binding maps no caller to ${principal.canonicalId}`,
     ];
+  return [];
+}
+
+function eligibilityIssues(input: {
+  slot: CredentialSlot;
+  policy: "none" | ApprovalPolicy;
+  principal: PrincipalSnapshot;
+  requester: string;
+}): string[] {
+  const { slot, policy, principal } = input;
   if (policy === "none") return [];
   const obligations = new Map<string, ObligationPolicy>(
     policyObligations(policy).map((e) => [e.obligation.id, e.obligation]),

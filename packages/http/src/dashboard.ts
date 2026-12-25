@@ -75,6 +75,12 @@ export function createDashboardApp(options: DashboardOptions): Hono {
     await next();
     for (const [name, value] of Object.entries(SECURITY_HEADERS))
       c.res.headers.set(name, value);
+    // Answers under /api the API app did not produce (its fallbacks here) are not cached either.
+    if (
+      new URL(c.req.url).pathname.startsWith("/api/") &&
+      !c.res.headers.has("cache-control")
+    )
+      c.res.headers.set("cache-control", "no-store");
     // Never any CORS: the dashboard is same-origin only.
     for (const name of [
       "access-control-allow-origin",

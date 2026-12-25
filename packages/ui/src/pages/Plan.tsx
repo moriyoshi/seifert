@@ -182,7 +182,12 @@ function Decide({
         Reject
       </button>
       {withdrawable.length > 0 && (
-        <button type="button" onClick={() => send("withdraw")}>
+        <button
+          type="button"
+          disabled={!chosen.some((id) => withdrawable.includes(id))}
+          title={`withdraws your approval of ${withdrawable.join(", ")}`}
+          onClick={() => send("withdraw")}
+        >
           Withdraw my approval
         </button>
       )}
@@ -271,8 +276,9 @@ export default function Plan(props: {
     return detail.error ? <Failure error={detail.error} /> : <Loading />;
   const { plan, job, policy } = detail.data;
   const a = approval.data;
-  // The approval view is polled, so its job status is the fresher one.
-  const status = a?.job.status ?? job.status;
+  // The approval view is polled; a failed poll keeps its old data, so take the newer of the two.
+  const status =
+    a && a.job.updatedAt >= job.updatedAt ? a.job.status : job.status;
   // A decision arms the plan asynchronously: look again shortly after, not only at the next poll.
   const decided = () => {
     approval.reload();

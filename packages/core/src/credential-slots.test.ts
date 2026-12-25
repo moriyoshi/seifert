@@ -167,6 +167,14 @@ describe("suppliers", () => {
         principal: principal(),
       }),
     ).toEqual([expect.stringContaining("principal binding")]);
+    // Eligibility's reason wins: the requester outside the binding hears separation of duties.
+    expect(
+      supplierIssues({
+        ...input,
+        requester: "gha:repo/1",
+        principal: principal({ canonicalId: "gha:repo/1" }),
+      }),
+    ).toEqual([expect.stringContaining("separation of duties")]);
     // Separation of duties: the requester supplies nothing.
     expect(
       supplierIssues({

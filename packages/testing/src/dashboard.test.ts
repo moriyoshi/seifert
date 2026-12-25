@@ -102,7 +102,12 @@ function fakeVerifier(): CredentialVerifier {
   };
 }
 
-function dashboard() {
+/** `principals`: the `prod` slot's mapping (alice's own ARN by default). */
+function dashboard(
+  principals: Record<string, string[]> = {
+    "email:alice@example.com": [ALICE_ARN],
+  },
+) {
   const w = workflowWorld({
     stacks: {
       gated: stackEntry({
@@ -123,10 +128,7 @@ function dashboard() {
               accountId: "111111111111",
               mode: "direct",
               suppliedBy: { obligations: ["platform"] },
-              principalBinding: {
-                type: "mapping",
-                principals: { "email:alice@example.com": [ALICE_ARN] },
-              },
+              principalBinding: { type: "mapping", principals },
             },
           ],
         },
@@ -327,6 +329,10 @@ describe("the dashboard BFF", () => {
     expect(js.headers.get("content-type")).toBe("text/javascript");
     expect((await d.call("GET", "/assets/missing.js")).status).toBe(404);
     expect((await d.call("GET", "/favicon.ico")).status).toBe(404);
+    // The dashboard's own fallback under /api is not cached either.
+    const unknown = await d.call("GET", "/api/nothing-here");
+    expect(unknown.status).toBe(404);
+    expect(unknown.headers.get("cache-control")).toBe("no-store");
     // API answers are never cached by the browser.
     const me = await d.call("GET", "/api/v1/me");
     expect(me.headers.get("cache-control")).toBe("no-store");
@@ -468,6 +474,45 @@ describe("the dashboard BFF", () => {
       before: { password: SENSITIVE, size: 10 },
       after: { password: SENSITIVE, size: 20, arn: "(known after apply)" },
     });
+  });
+
+  it("offers no slot, drop code or lending to a principal the slot's binding cannot map a caller to", async () => {
+    const d = dashboard({
+      "email:bob@example.com": [
+        "arn:aws:sts::111111111111:assumed-role/Approver/bob",
+      ],
+    });
+    const { planId } = await d.plan();
+    const queue = myQueueResponseSchema.parse(
+      (await d.call("GET", "/api/v1/me/queue")).body,
+    );
+    expect(queue.approvals).toEqual([
+      expect.objectContaining({ planId, obligations: ["platform"] }),
+    ]);
+    expect(queue.credentials).toEqual([]);
+    const issued = await d.call("POST", `/api/v1/plans/${planId}/drop-codes`, {
+      slot: "prod",
+    });
+    expect(issued.status).toBe(403);
+    expect(errorOf(issued.body).issues?.[0]?.message).toMatch(
+      /principal binding maps no caller to email:alice@example\.com/,
+    );
+    const lent = await d.call("POST", `/api/v1/plans/${planId}/credentials`, {
+      slot: "prod",
+      credentials: {
+        accessKeyId: "ASIAALICEALICEALICE0",
+        secretAccessKey: "s".repeat(40),
+        sessionToken: "t".repeat(200),
+        expiration: new Date(d.clock.now() + 2 * 3_600_000).toISOString(),
+      },
+    });
+    expect(lent.status).toBe(403);
+    expect(errorOf(lent.body).issues?.[0]?.message).toMatch(
+      /principal binding/,
+    );
+    expect(
+      await d.store.getCredential(planId, "prod", d.clock.now()),
+    ).toBeNull();
   });
 
   it("issues a single-use drop code the CLI redeems with credentials bound to the same principal", async () => {

@@ -1351,3 +1351,21 @@ Verified: typecheck, lint, build exit 0; `pnpm test` 1000 passed, 32 skipped; `S
 the browser pass repeated on the new build (heading ARMED after approving, no withdraw button, `no-store` on `/api`,
 the lent slot gone from carol's queue, no console errors). There is still no command that starts the standalone
 dashboard (TODO.md).
+
+## 2026-12-25 — S10 follow-up: review of the browser-pass fixes
+
+A review (a separate agent reading 4b2cf9c without its author's conclusions) found no severe defect and five small
+ones, all fixed:
+
+- `supplierIssues` checked the binding before eligibility, so a requester outside the binding heard about the binding
+  instead of separation of duties. Eligibility now comes first (`eligibilityIssues`), the binding last.
+- The dashboard's own fallback 404s under `/api` (outside the API app's middleware) had no `Cache-Control`: the
+  dashboard middleware now sets `no-store` on every `/api/` answer without one.
+- "Withdraw my approval" with none of the viewer's approved obligations ticked did nothing silently: it is disabled
+  then, with a title naming what it would withdraw.
+- The plan heading preferred the approval view's status even when a failed poll had left that view older than the
+  plan detail: it takes the job view with the later `updatedAt`.
+- The early binding refusal was tested only in core: a dashboard test now checks the queue omits the slot, and that
+  drop code issuance and lending answer 403 naming the binding, with nothing stored.
+
+Verified: typecheck, lint, build exit 0; `pnpm test` 1001 passed, 32 skipped; `SEIFERT_TEST_E2E=1` standalone 7 of 7.
