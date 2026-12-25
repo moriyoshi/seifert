@@ -82,7 +82,7 @@ packages/
   adapters/
     store-dynamodb/ store-sqlite/
     orchestrator-sfn/ orchestrator-inprocess/
-    executor-lambda/ executor-ecs/ executor-codebuild/ executor-local/
+    executor-lambda/ executor-ecs/ executor-local/   (executor-codebuild: not built, S9)
     source-github-app/ source-s3/
     blob-s3/ blob-fs/
     vault-kms/ vault-local/
@@ -110,7 +110,7 @@ deployments/       example deployment configs
  api / dashboard ── StartExecution ──▶ Step Functions (one execution per job)
       Prepare ─▶ WaitForLease ─▶ BeforeRun ─▶ RunExecutor(.sync) ∥ Watch ─▶ Finalize ─▶ [ApprovalGate] ─▶ ...
                                                    │
-                         Lambda Invoke | ECS RunTask.sync | CodeBuild StartBuild.sync
+                         Lambda Invoke | ECS RunTask.sync   (CodeBuild: not built, S9)
                                                    │
                          seifert-runner: pull pinned source, checks, terraform, artifacts
 ```
@@ -119,8 +119,8 @@ deployments/       example deployment configs
   starts its Step Functions execution. It never runs Terraform.
 - **Step Functions** owns each job's lifecycle: queueing, the stack lease, the executor call with its timeout, the
   approval gate, and releasing the lease on every exit path through Catch blocks.
-- **runner** is one container image used by all three executors (as a Lambda container image, an ECS task and a
-  CodeBuild custom image). It reads its job, does the work, writes progress and artifacts, and exits.
+- **runner** is one container image used by the executors (as a Lambda container image and an ECS task; a CodeBuild
+  custom image would need a shell, S9). It reads its job, does the work, writes progress and artifacts, and exits.
 - **dashboard** is the human interface. It is a separate entry point over the same core services and never accepts
   Bearer tokens.
 
@@ -183,10 +183,10 @@ with a `MemoryOrchestrator`).
 - **Executor.** `start(job) -> handle`, `status(handle)`, `cancel(handle)`. Manifest capabilities checked at
   validation: `maxTimeoutSec`, `ephemeralDiskGiB`, `network` (`private-subnets` or `host`), `gracefulCancel: true`.
   - **The job ID, stack and plan** are all the runner gets from the executor: `SEIFERT_JOB_ID`, `SEIFERT_STACK` and
-    `SEIFERT_PLAN_ID` (`-` for a job without a plan) in its environment (ECS container override, CodeBuild
-    environment override; the Lambda invocation payload in S9), `runnerEnvironment` in `core/executor.ts`. The
-    runner loads everything else from the store. Nothing secret is in a start request (RunTask overrides are readable
-    with `ecs:DescribeTasks`).
+    `SEIFERT_PLAN_ID` (`-` for a job without a plan) in its environment (ECS container override;
+    `runnerEnvironment` in `core/executor.ts`), or in the Lambda invocation's payload with the phase and the run's
+    token (`runnerInvocationSchema`, S9). The runner loads everything else from the store. Nothing secret is in a
+    start request (RunTask overrides are readable with `ecs:DescribeTasks`).
   - `start` is idempotent per job phase (ECS `clientToken` = `<jobId>.<phase>`, 12 hours; an `auto` job runs the
     runner once per phase, S6b). `status` reports `starting`, `running`, `stopping`, `stopped` (with the exit code)
     or `gone`; the job's outcome is the runner's report, not the exit code. `cancel` of a stopped or unknown run does
@@ -204,6 +204,8 @@ with a `MemoryOrchestrator`).
     as cancellation: one SIGINT to Terraform, the hard stop after the cancel grace (60 s by default), SIGKILL to its
     process group 10 s later, then its report. 120 s covers that with about 50 s for the report; the runner's
     cancel grace must stay below about 100 s for ECS's SIGKILL never to come first.
+  - **Lambda (S9)** and **CodeBuild (S9, not built)**: see [The Lambda executor (S9)](#the-lambda-executor-s9) and
+    [The CodeBuild executor (S9)](#the-codebuild-executor-s9).
 - **Orchestrator.** `start({ jobId })` is idempotent (Step Functions: the execution name is the job ID, so job
   IDs are at most 80 characters); `resume({ jobId, token, outcome })` completes a waiting gate once (a used token
   is `conflict`, an unknown one `not-found`); `stop({ jobId }, reason)` ends a workflow and is a no-op for a
@@ -248,8 +250,10 @@ with a `MemoryOrchestrator`).
   `toStatesParameters(runTaskRequest(settings, STATE_MACHINE_RUN))`, which always ends in a Fail state so the Watch
   branch is aborted, and the Watch loop), Finalize with its Wait, Gate, GateWait
   (`lambda:invoke.waitForTaskToken`, S7), Notify (S7), Done. Every Task and the Parallel catch
-  `States.ALL` into Finalize; Finalize retries ten times and then fails, leaving the lease to its expiry. Lambda
-  and CodeBuild executors are refused (`stateMachineIssues`, at `executors.<key>`) until S9.
+  `States.ALL` into Finalize; Finalize retries ten times and then fails, leaving the lease to its expiry. A Lambda
+  executor's `Run_<key>` runs `lambda:invoke` (a synchronous `RequestResponse` invocation with `executor-lambda`'s
+  `statesInvokeArguments`, S9) in place of `ecs:runTask.sync`; neither has a Retry. CodeBuild executors are refused
+  (`stateMachineIssues`, at `executors.<key>`): see [The CodeBuild executor (S9)](#the-codebuild-executor-s9).
 - **`orchestrator-sfn`**: `StartExecution` named by the job ID with `{ jobId }` as input (`ExecutionAlreadyExists`
   is the same job's), `SendTaskSuccess` or, for an outcome `{ failure: { error, cause } }`, `SendTaskFailure`
   (`TaskTimedOut` is `conflict`, `TaskDoesNotExist` and `InvalidToken` `not-found`), `StopExecution`
@@ -276,11 +280,116 @@ with a `MemoryOrchestrator`).
   with another request is 422 `idempotency-key-reused`. With a key, a workflow that could not start leaves the job
   queued for the retry.
 - **Requirement rows.** `orchestrator` `start`, `signal` and `stop` for `api` and `dashboard`; `executor` `control`
-  (`find`, `status`, `cancel`: `ecs:ListTasks`, `ecs:DescribeTasks`, `ecs:StopTask`) for `steps`. Starting runners is
-  the workflow engine's: on AWS the state machine's execution role holds the executor's `run` policy (`ecs:RunTask`,
-  `iam:PassRole` of the task and execution roles), `ecs:StopTask`, `ecs:DescribeTasks`, `events:PutTargets`,
-  `events:PutRule`, `events:DescribeRule` on `StepFunctionsGetEventsForECSTaskRule` and `lambda:InvokeFunction` on
-  `steps`; the `step-functions` module builds it, since rows grant function roles only.
+  (`find`, `status`, `cancel`: `ecs:ListTasks`, `ecs:DescribeTasks`, `ecs:StopTask`; for Lambda no cloud access,
+  `accessFreeCapabilities`, since they read and write the runner's records in the store) for `steps`. Starting
+  runners is the workflow engine's: on AWS the state machine's execution role holds each executor's `run` policy
+  (ECS: `ecs:RunTask`, `iam:PassRole` of the task and execution roles; Lambda: `lambda:InvokeFunction` on the runner
+  function), `ecs:StopTask`, `ecs:DescribeTasks`, `events:PutTargets`, `events:PutRule`, `events:DescribeRule` on
+  `StepFunctionsGetEventsForECSTaskRule` and `lambda:InvokeFunction` on `steps`; the `step-functions` module builds
+  it, since rows grant function roles only.
+
+### The Lambda executor (S9)
+
+`packages/adapters/executor-lambda`, `packages/runner/src/lambda.ts`, modules `lambda-runner` and `runner-job-role`.
+Decided in S9 where the above was silent (the ones marked * need the user's confirmation):
+
+- **The runner image as a Lambda container image.** The image's entry point is unchanged: with
+  `AWS_LAMBDA_RUNTIME_API` set it is a Lambda runtime (the runtime API at `2018-06-01`, one invocation at a time;
+  https://docs.aws.amazon.com/lambda/latest/dg/runtimes-api.html). The payload is `runnerInvocationSchema` (`jobId`,
+  `stack`, `planId`, `phase`, `runId`), so the function's environment must not set `SEIFERT_JOB_ID`,
+  `SEIFERT_STACK` or `SEIFERT_PLAN_ID`. The response is `{ status, issues }`; the job's outcome is still the report.
+  The runner clears its work root (`/tmp/seifert`) before and after each invocation, since a warm execution
+  environment keeps `/tmp`.
+- **The state machine invokes synchronously** (`lambda:invoke`, `RequestResponse`): the Task state ends when the
+  invocation does, Lambda does not retry it, and no API could report on an asynchronous one. The adapter's own
+  `start` (in-process engines only) is an asynchronous `Invoke` (`Event`); the module sets no asynchronous retries and
+  a 60 s maximum event age.
+- **Timeouts.** The function's timeout is `maxTimeoutSec` plus the exit grace (60 s), at most 900 s, so
+  `maxTimeoutSec` is at most 840 s (14 minutes, not 15): the registry refuses a longer `stacks.<name>.maxTimeout` on
+  a Lambda executor. The runner also stops gracefully before Lambda's own deadline for the invocation
+  (`Lambda-Runtime-Deadline-Ms` less the cancel grace and 30 s). `minBackstopMarginSec` is 240 s: the exit grace
+  (60 s), the cooperative stop below (a 10 s poll, a cancel grace of at most 90 s, the 10 s kill grace, the report:
+  120 s) and Finalize's checks (60 s).
+- **Phase claims.** The runner claims its phase in the store before any work (`RUN#<jobId>` / `START#<phase>`, with
+  the request ID and Lambda's deadline, written once: `RunnerJournal.started`). A second invocation for a claimed
+  phase (Lambda's at-least-once delivery) answers `DUPLICATE` and does nothing. Lambda has no API that lists or
+  describes an invocation, so the executor's `find` and `status` read these records: a claimed run without a report
+  is `running` until Lambda's deadline for it has passed (then `stopped`, `function-timeout`), `stopping` once a stop
+  request exists, `stopped` once the phase's report exists; there is no exit code. An unclaimed run the adapter
+  invoked itself is `starting` for 5 minutes, then `gone`; `find` returns only claimed runs. A runner that starts
+  after Finalize has ended its job refuses it (the job is no longer `RUNNING`).
+- **Cancel is a stop request** (`Store.requestRunnerStop`, `RUN#<jobId>` / `STOP#<phase>`, the first one kept):
+  Lambda has no API that stops an invocation. The runner looks for one right after it claims the phase and then every
+  10 s, and takes the same path as SIGTERM (one SIGINT to Terraform, the hard stop after the cancel grace, the
+  report). Lambda's function timeout is the hard stop behind it. So `gracefulCancel: true` holds while the runner is
+  alive and reachable to its store; a runner stuck before its claim is ended by the function timeout.
+- **Storage and file system.** Lambda's root file system is read-only; `/tmp` is the function's ephemeral storage,
+  `ephemeralStorageMiB` 1024 to 10240 (4096 by default; Terraform's data directory holds a copy of every provider),
+  stated as `ephemeralDiskGiB` (whole GiB). The image must be in ECR, pinned by digest.
+- **Base credentials: handed over, then checked.** Lambda gives the function role's credentials to the runtime as
+  `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`. Terraform's environment never has them (the
+  allow-list), but Terraform's `file()` reads `/proc/<pid>/environ` of any process with its uid, and every process in
+  the execution environment has one uid. Verified (`scripts/verify-runner-environ.mjs`, the runner image): a plan's
+  outputs carry the values of the runner's environ, of its parent's and of PID 1's. So the runner (`lambda.ts`)
+  first writes the three values to a 0600 file in a fresh 0700 directory under `/tmp`, re-executes itself
+  (`process.execve`, Node 22.15 or later; same PID) without them, reads and unlinks the file before anything else
+  runs, and then refuses to start (`Runtime.CredentialsExposed`, an init error) while any `/proc/<pid>/environ` it
+  can read still holds one of them. Terraform can read exactly what the runner can, so this check, made on the real
+  platform at every start, is what the claim rests on: Lambda's own process tree (whether its init keeps them in a
+  readable environ) was not observed. Under the Lambda Runtime Interface Emulator the check refuses (the emulator,
+  PID 1, holds them); under an init that keeps none it passes and the runner serves invocations
+  (`scripts/verify-lambda-runtime.mjs`). * If real Lambda's init keeps them readable, the Lambda executor cannot run
+  at all; there is no fallback.
+- **The Lambda metadata endpoint** (`AWS_LAMBDA_METADATA_API`, `AWS_LAMBDA_METADATA_TOKEN`) serves the Availability
+  Zone ID only (https://docs.aws.amazon.com/lambda/latest/dg/configuration-metadata-endpoint.html); Terraform's
+  allow-list strips both.
+- **Requirement rows and modules.** `control` needs no cloud access (the runner's records, which `steps` may read
+  and write); `run` is `lambda:InvokeFunction` on the runner function, for the state machine's role. Module
+  `lambda-runner`: the function `<deployment>-runner` (`package_type = Image`), its log group, a security group with
+  HTTPS egress only (narrowable as ECS's), and its role (the base identity: logs, network interfaces, assuming the job
+  role). No binding: `steps` gets the function's ARN in `SEIFERT_EXECUTORS`.
+
+### The CodeBuild executor (S9)
+
+**Not built: CodeBuild needs a shell in the build image.** CodeBuild runs a buildspec's commands with a shell
+(`env.shell` accepts `bash` or `/bin/sh` on Linux: https://docs.aws.amazon.com/codebuild/latest/userguide/build-spec-ref.html),
+and "The Bourne shell (`sh`) must exist in build images ... CodeBuild needs `sh` to run build commands and scripts"
+(https://docs.aws.amazon.com/codebuild/latest/userguide/troubleshooting.html#troubleshooting-sh-build-images). The
+runner image has no shell, a defense the provisioner rules rely on (Terraform's `local-exec` runs `/bin/sh -c` by
+default), so a shell-free image cannot run on CodeBuild at all. Options, for the user's decision:
+
+1. Drop CodeBuild: ECS Fargate already has no runtime limit, so CodeBuild's 36 hours add nothing ECS lacks.
+2. A CodeBuild-only image variant with `/bin/sh` (static busybox) that execs the runner, which removes the shell
+   before Terraform starts (unlink `/bin/sh` from a writable root): CodeBuild's own later phases (`post_build`,
+   artifact upload) would then fail, and a root file system Terraform can write is a weaker sandbox.
+3. The variant with a shell, relying on the provisioner check alone (no "no shell" defense in depth on CodeBuild).
+4. CodeBuild in privileged mode running the shell-free image with `docker run`: needs privileged mode, refused.
+
+Not established either, because the executor stopped here: how CodeBuild delivers the base credentials
+(`AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` and the container endpoint, as the troubleshooting page shows, and whether
+the host's IMDS is reachable), and what signal and grace `StopBuild` gives the build
+(https://docs.aws.amazon.com/codebuild/latest/APIReference/API_StopBuild.html says only "Attempts to stop running a
+build"), hence its `minBackstopMarginSec`. The state machine and the aws platform refuse a CodeBuild executor at
+`executors.<key>`; there is no `executor-codebuild` package and no `codebuild-runner` module.
+
+### Several executors (S9)
+
+- **One job role, shared** (decided in S9, *: to confirm). The runner's job role is no longer `ecs-runner`'s: the
+  platform's module (`lambda-app`) creates it through `runner-job-role`, named `<deployment>-runner-job` as before
+  (so `kms-vault`'s `runner_role_suffixes` and every target account's `target-roles` are unchanged), trusting the
+  `base_role_arn` of every executor (the ECS task role, the Lambda function's role) with the same tag conditions,
+  and holding the runner role's derived policies and the target-role assumption. The executor modules name it (no
+  module depends on another for it). Per-executor job roles were the alternative: each target account would have
+  to trust every executor's role and the vault's key policies list each.
+- **One executor of each adapter.** The aws platform composes at most one `executor-ecs` and one `executor-lambda`
+  (refused at `executors.<key>`): each module names its resources after the deployment (`<deployment>-runner` is the
+  cluster and the function). The `steps` function's environment holds every executor's settings
+  (`SEIFERT_EXECUTORS`) within Lambda's 4 KB; the example's two executors fit, a third of the same size would not.
+- **Margins.** The deployment's `backstopMargin` must cover every executor's `minBackstopMarginSec` (named per
+  executor at `backstopMargin`); the registry already checks each stack against its own executor's.
+- **The state machine** chooses `Run_<key>` by the stack's `executor` (`RunOn`), with `ecs:runTask.sync` or
+  `lambda:invoke` by adapter; the execution role holds every executor's `run` policy. The example deployment has an
+  `ecs` and a `small` (Lambda) executor; `shared-dns` runs on `small` with `maxTimeout: 14m`.
 
 ## Authentication
 
@@ -546,7 +655,7 @@ DynamoDB, single table:
 | Approval | `APPROVAL#<decisionId>` | Append-only decision records |
 | Credential | `CRED#<planId>#<slot>` | Vault ciphertext, plan job, principal, caller ARN, mode, account, expiry; TTL at expiry |
 | Audit | `AUDIT#<stack>` / `<ts>#<id>` | Append-only, exported to S3 with Object Lock |
-| Runner records | `RUN#<jobId>` / `P#…`, `W#…`, `A#<name>`, `REPORT` | The runner's progress, warnings, artifact pointers and report |
+| Runner records | `RUN#<jobId>` / `P#…`, `W#…`, `A#<name>`, `REPORT#<phase>`, `START#<phase>`, `STOP#<phase>` | The runner's progress, warnings, artifact pointers and report; its phase claim and stop requests (S9) |
 | Valid-plan index | `STACK#<name>` / `PLAN#<planId>` | The stack's plans in state `valid`, for staleness |
 | Decision index | `PLAN#<planId>` / `D#<ts>#<decisionId>` | The plan's decisions in order (a copy of each record) |
 
@@ -623,10 +732,13 @@ Facts of the layout (S4, `packages/adapters/store-dynamodb`, `core/store.ts`):
   holds only the job session, not a fully compromised runner (which already holds target credentials; Terraform
   cannot reach the base credentials, see "Runner"). The session is role chaining (1 hour); the runner re-assumes
   before expiry from its base credentials.
-  **Implemented (S6b).** The `ecs-runner` module's job role trusts only the task role, for `sts:AssumeRole` and
+  **Implemented (S6b; shared since S9).** The job role (module `runner-job-role`, called by the platform's
+  `lambda-app` since S9; `ecs-runner`'s before) trusts only the executors' base roles (the ECS task role, the Lambda
+  function's role), for `sts:AssumeRole` and
   `sts:TagSession`, with `aws:RequestTag/<key>` non-empty for each of the three keys, `aws:TagKeys` within them and
-  no `sts:TransitiveTagKeys`; the task role may do nothing else, and the job role holds the runner role's derived
-  policies (`SEIFERT_JOB_ROLE_ARN` in the task definition). The runner (`aws-session.ts`) names the session
+  no `sts:TransitiveTagKeys`; a base role may do nothing else (the Lambda function's role also writes its logs and
+  manages its network interfaces), and the job role holds the runner role's derived policies
+  (`SEIFERT_JOB_ROLE_ARN` in the task definition and the function's environment). The runner (`aws-session.ts`) names the session
   `seifert-<jobId>` (shortened to 64 characters), re-assumes a session with less than 10 minutes left, reads its job
   through it and refuses a record whose stack or plan differs (and reports the refusal, so Finalize does not assume
   a held lock). The plan role (`planAccess`, plan phase) or the target role (apply phase, `unlock`) is assumed from
@@ -681,7 +793,8 @@ Killing Terraform mid-apply can leave the state lock held and the state unwritte
    beside the Watch branch, so a cancellation is the runner's graceful stop rather than an abort. The lease's
    `expiresAt` (deadline plus the backstop margin) remains the last resort: the margin should cover the exit grace
    (60 s), ECS's `stopTimeout` (120 s) and Finalize's checks: an executor states the least margin it needs
-   (`minBackstopMarginSec`, ECS 240 s: 60 + 120 + 60 for four checks at 15 s), and the registry compile refuses a
+   (`minBackstopMarginSec`, ECS 240 s: 60 + 120 + 60 for four checks at 15 s; Lambda 240 s, S9: 60 + 120 for the
+   cooperative stop + 60), and the registry compile refuses a
    stack whose margin (its own, else the deployment's `backstopMargin`) is below it, at `stacks.<name>.backstopMargin`
    (S6c).
 
@@ -695,9 +808,9 @@ apply waits for the lease only until its slots' deadline (see [Credential slots 
 
 | Executor | Max runtime | Native hard limit | Notes |
 |---|---|---|---|
-| Lambda | 15 min | function timeout | small stacks; validation refuses `maxTimeout` above 15 min |
+| Lambda | 14 min (S9) | function timeout (`maxTimeoutSec` + 60 s, at most 900 s) | small stacks; validation refuses `maxTimeout` above the executor's `maxTimeoutSec` (840 s at most); cancel is a stop request the runner polls |
 | ECS Fargate | unlimited | none (Step Functions stops it) | default |
-| CodeBuild | 36 h | `timeoutInMinutes` | long applies |
+| CodeBuild | (36 h) | (`timeoutInMinutes`) | not built: CodeBuild needs a shell in the image (S9, see [The CodeBuild executor (S9)](#the-codebuild-executor-s9)) |
 
 ## Preconditions and safety checks
 
@@ -839,7 +952,9 @@ exclusion, upload artifacts; or, for an apply: fetch, verify the plan hash, re-c
   `SEIFERT_VAULT_KEY_ID`, `SEIFERT_VAULT_MAC_KEY_ID`, `SEIFERT_SOURCES` (JSON: each `sources` key's adapter and
   config, for `fetch`). From the image, with defaults: `SEIFERT_TERRAFORM`, `SEIFERT_PROVIDER_MIRROR`,
   `SEIFERT_WORK_ROOT`, `SEIFERT_GRACE_SEC` (120), `SEIFERT_CANCEL_GRACE_SEC` (60, at most 90),
-  `SEIFERT_LOCK_TIMEOUT_SEC` (300). Any other `SEIFERT_*` variable is refused.
+  `SEIFERT_LOCK_TIMEOUT_SEC` (300). Any other `SEIFERT_*` variable is refused. As a Lambda runtime (S9) the three
+  per-run values come in each invocation's payload instead (the function's environment must not set them), and
+  `SEIFERT_BASE_CREDENTIALS_FILE` is the runner's own handover between its two images, never a setting.
 - **Inputs (S6b).** The runner reads only `JOB#<jobId>` and `RUN#<jobId>`, so the workflow copies onto the job what
   it needs (`JobRecord.run`: the stack's registry entry, an apply phase's plan record, the encrypted source token).
   Plan files go to `plans/<planId>/plan.bin` and `plan.json`, everything else to `jobs/<jobId>/<phase>-<name>`.
@@ -877,8 +992,27 @@ exclusion, upload artifacts; or, for an apply: fetch, verify the plan hash, re-c
     credentials file pointed at `/dev/null`; without slots `AWS_EC2_METADATA_DISABLED=true` and the shared config file
     at `/dev/null`, with slots the slots' config file and `AWS_PROFILE`, and IMDS left enabled) is set by the runner. So the runner's own
     credentials (the Lambda function role's `AWS_*` variables, the ECS task-role URI, CodeBuild's variables) never
-    reach Terraform, and a final check refuses any `AWS_*`, `ECS_CONTAINER_METADATA_*`, Lambda, CodeBuild, `TF_*`
+    reach Terraform's environment, and a final check refuses any `AWS_*`, `ECS_CONTAINER_METADATA_*`, Lambda, CodeBuild, `TF_*`
     (`TF_LOG`, `TF_CLI_ARGS`, `TF_VAR_*`) or `SEIFERT_*` variable the runner did not set.
+  - **Base credentials per executor (S9).** Terraform's environment is not the only way to the runner's base
+    credentials: `file("/proc/<pid>/environ")` reads any process environment with Terraform's uid, and its value
+    reaches the plan JSON (verified, `scripts/verify-runner-environ.mjs`: the runner's, its parent's and PID 1's).
+    - Lambda: the credentials themselves are in the runtime's environment. Handed over and checked at every start
+      (see [The Lambda executor (S9)](#the-lambda-executor-s9)); verified offline in the runner image.
+    - ECS: the task role's `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` is in the runner's environment and in the init
+      process's (`initProcessEnabled`, PID 1), so configuration can put it into a plan. It is not a credential: the
+      credentials are served at `169.254.170.2<URI>`, reachable from the task only. Verified with the real provider
+      (`scripts/verify-container-endpoint.mjs`, 7 of 7): configuration cannot point the AWS provider there. Its IMDS
+      client, whether through the `ec2_metadata_service_endpoint` argument or a profile key in a config file of the
+      stack's own (`shared_config_files`), keeps only the endpoint's host and asks `/latest/api/token` and
+      `/latest/meta-data/...`; `credential_source = EcsContainer` reads only the container variables, which
+      Terraform's environment does not carry (without slots they are the runner's own loopback endpoint). But a stack
+      allowed the `http` provider (or `external`, which needs a security obligation too) could fetch
+      `169.254.170.2<URI>` during a plan and so the task role's credentials, which may assume the job role with any
+      job's tags. * Open for the user: refuse `http` and `external` on ECS stacks, or hand the URI over on ECS as on
+      Lambda (that needs the init process gone: the runner as PID 1, which then reaps orphans itself), or accept it
+      behind the security obligation.
+    - CodeBuild: not established (the executor is not built).
   - **Several credential slots: verified and implemented in S8.** Each provider alias needs its own credentials; the
     options considered were:
     - Per-slot container endpoints: impossible, `AWS_CONTAINER_CREDENTIALS_FULL_URI` is one variable for every
@@ -1255,7 +1389,8 @@ a subset of the HCL modules). Each forked file starts with a provenance note nam
   `step-functions`, `ecs-runner`, `api-gateway`, `github-app-secret`, `s3-source`, `kms-vault`, `eventbridge-notifier`
   and `audit-export` (S7), and `target-roles`
   (installed in each target account: the read-only plan role, the target role, and the slot roles' trust policy);
-  `codebuild-runner` and `lambda-runner` come with S9, `verified-access` with the dashboard (S10).
+  `lambda-runner` and `runner-job-role` (S9; `codebuild-runner` is not built, see [The CodeBuild executor
+  (S9)](#the-codebuild-executor-s9)), `verified-access` with the dashboard (S10).
 - **Build.** `seifert build` produces the Lambda bundles, the runner image context, and (S10) the dashboard.
   `seifert infra generate` writes the Terraform root. See [Platforms, the deployed runtime and the CLI
   (S6c)](#platforms-the-deployed-runtime-and-the-cli-s6c).
@@ -1273,13 +1408,13 @@ a subset of the HCL modules). Each forked file starts with a provenance note nam
   without their code.
 - **`backstopMargin`** (deployment, optional, at least `1m`, `10m` by default) is the scheduler's default margin;
   `deploymentRegistryOptions` carries it and the executors' `minBackstopMarginSec` into the registry compile.
-- **The aws platform** composes exactly `store-dynamodb`, `orchestrator-sfn`, one `executor-ecs` (the job role's
-  name is fixed), `source-github-app` and `source-s3`, `blob-s3`, `vault-kms` and optionally `signer-aws-kms`;
+- **The aws platform** composes exactly `store-dynamodb`, `orchestrator-sfn`, at most one `executor-ecs` and one
+  `executor-lambda` (S9, see [Several executors (S9)](#several-executors-s9)), `source-github-app` and `source-s3`, `blob-s3`, `vault-kms` and optionally `signer-aws-kms`;
   optionally (S7) `notifier-eventbridge` or `notifier-github-pr` and `audit-s3`; anything else is refused at its
   slot (`executors.<key>`, `sources.<key>`, ...), as are the reviewer (S11), an exposed dashboard (S10), and a deployment margin below the ECS stop path at `backstopMargin`. It
   deploys `api`, `steps` and (a placeholder until S10 that authenticates the proxy assertion and answers 501)
   `dashboard` as Lambda functions `<deployment>-<function id>` (`lambda-app`), the api behind an HTTP API
-  (`api-gateway`); the runner role is no function, `executor-ecs` gives its grants to the job role.
+  (`api-gateway`); the runner role is no function, its grants go to the shared job role (`runner-job-role`, S9).
 - **The deployed runtime** is the platform's own composition, not errtraq's generic `constructDeployedStack`:
   Seifert's adapters take a runtime config (`create(config, bindings)`) that differs from their selection config,
   so the platform builds each from the environment its module sets. Every control-plane function runs one handler
@@ -1403,5 +1538,13 @@ to destroy its table, its KMS keys and the audit bucket.
 - Is AWS IAM Identity Center how approvers obtain credentials? S8 implements both bindings (`identity-center` with
   an email or prefix mapping, and an explicit `mapping`); a slot must name one. Which one deployments use, and
   whether Identity Center user names are email addresses there, is still open.
+- (S9) CodeBuild cannot run the shell-free runner image: drop it (ECS has no runtime limit), or which of the options
+  in [The CodeBuild executor (S9)](#the-codebuild-executor-s9)?
+- (S9) On ECS the task role's relative URI is readable by configuration (`/proc/<pid>/environ`), and a stack allowed
+  `http` or `external` could fetch the base credentials with it: refuse those providers on ECS, hand the URI over
+  as on Lambda without the init process, or accept it behind their security obligation?
+- (S9) To confirm: one job role shared by the executors; at most one executor per adapter; Lambda jobs up to 14
+  minutes (the function's 15 less the exit grace); the Lambda executor refusing to run when its init keeps the base
+  credentials readable, with no fallback.
 - Do any stacks routinely apply for longer than an hour? Until answered, an `assume` mode slot is refused for a stack
   whose `maxTimeout` exceeds 1 hour (S8); such stacks need `direct` mode.

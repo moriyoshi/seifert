@@ -1015,3 +1015,119 @@ Found wrong or underspecified in ARCHITECTURE.md:
 The user confirmed the S8 decisions (plan-job vault binding, `suppliedBy` as eligibility, no default principal
 binding, refusing `assume` slots on stacks over 1 hour, temporary credentials only up to 36 hours, one apply per
 lending). Whether approvers obtain credentials through IAM Identity Center stays open; both bindings exist.
+
+## 2026-12-25 — S9: the Lambda executor, several executors, base credential exposure; CodeBuild stopped
+
+Built (commits 7007bf9 to the docs commit after 3342596):
+
+- Store port: a runner's phase claim (`RunnerJournal.started`, `RUN#<jobId>` / `START#<phase>`, written once) and
+  stop requests (`Store.requestRunnerStop`, `STOP#<phase>`, the first kept), optional `starts` and `stops` in
+  `RunnerRecords`; in the memory, SQLite (two additive tables, no schema bump) and DynamoDB stores; a contract case.
+- Runner (`lambda.ts`, `main.ts`): Lambda mode when `AWS_LAMBDA_RUNTIME_API` is set: the base credentials handed
+  over to a re-executed image (`process.execve`, a 0600 file unlinked at once), the fail-closed `/proc/<pid>/environ`
+  check, the runtime API loop (`runnerInvocationSchema` payloads, invocation and init errors), the phase claim, stop
+  request polling (at once, then every 10 s) and a graceful stop before Lambda's deadline; the work root cleared
+  around each invocation. ECS and local runs are unchanged.
+- `executor-lambda`: `invokePayload` and `statesInvokeArguments` (one payload for the adapter and the state
+  machine), `start` as an asynchronous Invoke over fetch and SigV4, `find` / `status` / `cancel` over the runner's
+  records, the selection (ECR image by digest, memory, `/tmp` 1024 to 10240 MiB, `maxTimeoutSec` at most 840), the
+  `lambda-runner` module with `terraform test`; the executor contract passes (exit codes optional in the contract,
+  Lambda has none).
+- Several executors: the shared job role (`runner-job-role`, called by `lambda-app`; `ecs-runner` gives up its job
+  role and exports `base_role_arn`), `lambda:invoke` in the state machine, the aws platform composing one ECS and one
+  Lambda executor (runtime included), per-executor margin checks; the example has `ecs` and `small` (Lambda,
+  `shared-dns` at 14m).
+- Harnesses: `scripts/verify-runner-environ.mjs`, `scripts/verify-lambda-runtime.mjs` (both in the runner image),
+  `scripts/verify-container-endpoint.mjs` (the real provider).
+
+CodeBuild (stopped, needs the user's decision): CodeBuild runs buildspec commands with a shell (`env.shell`: `bash` or
+`/bin/sh` on Linux, https://docs.aws.amazon.com/codebuild/latest/userguide/build-spec-ref.html) and "The Bourne shell
+(sh) must exist in build images ... CodeBuild needs sh to run build commands and scripts"
+(https://docs.aws.amazon.com/codebuild/latest/userguide/troubleshooting.html#troubleshooting-sh-build-images). The
+runner image has none by design (local-exec defense), so no shell was added and `executor-codebuild` and
+`codebuild-runner` were not built. Options are in ARCHITECTURE.md "The CodeBuild executor (S9)". `StopBuild`'s
+documentation (https://docs.aws.amazon.com/codebuild/latest/APIReference/API_StopBuild.html) says only "Attempts to
+stop running a build": no signal or grace is documented, so no `minBackstopMarginSec` could be derived.
+
+Base credential exposure (fake credentials only, no cloud):
+
+- `node scripts/verify-runner-environ.mjs seifert-runner:s9` (the runner image, uid 65532, read-only root, no
+  network), 4 of 4 as expected: a plan's planned outputs carry the fake `AWS_ACCESS_KEY_ID`,
+  `AWS_SECRET_ACCESS_KEY` and `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` read from `/proc/<ppid>/environ`,
+  `/proc/1/environ` and `fileset("/proc", "*/environ")` when the parent keeps them (with and without `--init`);
+  after the `execve` handover none, unless an init process (PID 1) kept them. (`terraform apply` refuses such reads,
+  "function returned an inconsistent result"; plans are what matter.)
+- `node scripts/verify-lambda-runtime.mjs seifert-runner:s9`, 2 of 2: with an init that keeps no credentials, the
+  runner hands over, passes the check, takes the invocation and posts an invocation error (no AWS reachable); while
+  it waits for the next, no `/proc/<pid>/environ` holds the values. With PID 1 holding them the runner posts the init
+  error `Runtime.CredentialsExposed` and takes no invocation.
+- The real Lambda Runtime Interface Emulator (`/usr/local/bin/aws-lambda-rie` copied out of
+  `public.ecr.aws/lambda/nodejs:22`, image id sha256:18cfc842..., not added to the repo; run with the runner image,
+  the current bundle mounted): RIE passes the credentials and its own environ (PID 1) is readable and holds them, so
+  the runner refuses: `{"errorType":"Runtime.CredentialsExposed"}` to the invoke. RIE also sets
+  `AWS_LAMBDA_METADATA_API` and `AWS_LAMBDA_METADATA_TOKEN`: the metadata endpoint serves the AZ ID only
+  (https://docs.aws.amazon.com/lambda/latest/dg/configuration-metadata-endpoint.html). Whether real Lambda's init
+  keeps them readable is not known (no account); the runtime check decides there.
+- `node scripts/verify-container-endpoint.mjs .agents-workspace/tmp/tf/plugin-cache /opt/homebrew/bin/terraform`
+  (hashicorp/aws 6.75.0, Terraform 1.15.8), 7 of 7, exit 0: a decoy agent serving credentials at exactly its
+  relative URI was never used. The `ec2_metadata_service_endpoint` argument and profile key (in a stack-supplied
+  `shared_config_files`) drop the path: the agent saw only `PUT /latest/api/token` and `GET
+  /latest/meta-data/iam/security-credentials/` ("No valid credential sources found"); `credential_source =
+  EcsContainer` failed without container variables ("neither AWS_CONTAINER_CREDENTIALS_RELATIVE_URI or ..._FULL_URI
+  was set") or, without slots, used the runner's own loopback endpoint.
+- Finding for ECS (shipped in S6, needs the user's decision, in TODO.md): the relative URI is readable by
+  configuration (runner and init environ), and a stack allowed `http` or `external` (each needs a security
+  obligation) could fetch the task role's credentials, which may assume the job role with any job's tags.
+
+Decisions where ARCHITECTURE.md was silent (recorded there; * to confirm):
+
+- * One job role shared by the executors, owned by the platform's module through `runner-job-role` (its name, the
+  vault's key policies and the target roles unchanged), trusting each executor's `base_role_arn`.
+- * At most one executor per adapter (module resource names); Lambda jobs at most 840 s (900 less the exit grace).
+- * The Lambda runner refuses to run when any readable environ holds its base credentials, with no fallback.
+- The state machine invokes Lambda synchronously (`RequestResponse`), without Retry; the adapter's own `start` is
+  asynchronous (in-process engines only).
+- Lambda cancel is a stop request in the store, polled by the runner; `find` and `status` read the runner's claim
+  and report (no exit code); `minBackstopMarginSec` 240 s for Lambda.
+- The Lambda descriptor has no env binding (`SEIFERT_EXECUTORS` carries its settings): the `steps` function's 4 KB
+  environment fits two executors, not three of that size.
+- A failed handover is reported as an init error (`Runtime.HandOverFailed`).
+
+Dependencies: none new. `@moriyoshi/seifert-executor-lambda` is a new workspace package (a dependency of the aws
+platform and the example). The RIE binary was used from a pulled AWS image and is not in the repository.
+
+Verified:
+
+- `pnpm install --frozen-lockfile`, `pnpm typecheck`, `pnpm lint`, `pnpm build` exit 0; `pnpm test` twice: 81 files
+  (78 passed, 3 skipped), 965 tests passed, 31 skipped, both runs (S8 ended at 939 passed).
+- `SEIFERT_TEST_E2E=1 npx vitest run packages/platforms/standalone` 5 of 5; `SEIFERT_TEST_TERRAFORM=1` real-terraform
+  1 of 1; the opt-in real-provider test 1 of 1.
+- Terraform 1.15.8, hashicorp/aws 6.75.0 (plugin cache under `.agents-workspace/tmp`), on a copy of
+  `infra/modules/aws`: `terraform test` lambda-runner 7/7, runner-job-role 2/2, ecs-runner 6/6, lambda-app 5/5 and
+  the other suites as before; `terraform fmt -check -recursive infra` clean. The example root regenerated with
+  `seifert infra generate --vendor` (both executors) passes `terraform validate`, and a throwaway mock-provider
+  `terraform test` of it (`command = apply`, placeholder ZIPs, not committed) passes.
+- Image: `seifert build --lock-providers terraform` and `docker build` succeeded (arm64, terraform checksum OK, the
+  provider sets initialized against the mirror; manifest list
+  sha256:80d60f89d408835abf57221b86a7c18334e337de0483fc460d01a20b3ac5a3b9, local, not pushed). Container mode
+  still refuses to start without settings (exit 2); there is no `/bin/sh`.
+- A flaky "Unrecognized remote plugin message" from the provider once after the plugin cache file was rewritten
+  (macOS scanning the new 769 MB binary); it passed on retry.
+
+Not verified (no cloud; in TODO.md): real Lambda's process tree and environ readability, a container image function
+running the runner (`execve` included), `lambda:invoke` with JSONata from Step Functions and its error names, the
+Invoke request ID matching the runtime's, the shared job role's trust with two base roles, Lambda's VPC attachment
+with the inline ENI policy, Lambda setting the ECR repository policy; the amd64 image; anything of CodeBuild.
+
+Found wrong or underspecified in ARCHITECTURE.md:
+
+- "The runner is one container image used by all three executors (... a CodeBuild custom image)" cannot hold:
+  CodeBuild needs a shell in the image, and the image's lack of one is a defense the provisioner rules rely on.
+- "Terraform cannot reach the base credentials" was argued from Terraform's environment only; `file()` reads other
+  processes' `/proc/<pid>/environ`. On Lambda that is the credentials themselves (now handed over and checked); on
+  ECS the relative URI (open, above).
+- The Lambda row's 15 minutes does not leave the exit grace: 14 minutes (840 s) is the most a job can have.
+- `Executor.cancel` "must lead to the runner's graceful-stop path" had no mechanism for an executor without a stop
+  API; and `status`/`find` assumed a backend view of runs, which Lambda has not.
+- The job role's fixed name and its trust in one task role tied the platform to one executor; nothing said which
+  module owns a role several executors share.

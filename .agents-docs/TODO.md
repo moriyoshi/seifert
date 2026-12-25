@@ -12,7 +12,6 @@
 - Later (decided 2026-12-23): generators as a separate executor run with no cloud credentials beyond writing its own
   artifact prefix; the plan job takes the generated root checked by its digest. Package errtraq (its packages and
   `errtraq build` output) then. Until then the CLI passes `generators: {}` to `parseStackRegistry` (S6).
-- S9: the Lambda runtime API loop for the runner image as a Lambda container.
 - Later: recover locals in the source scan, so `config-graph` need not treat each module's locals as one opaque node.
 - Later: follow provider configurations in `config-graph` (plan JSON `configuration.provider_config` and each
   resource's `provider_config_key`); today the exclusion verification round catches a dependency missed that way.
@@ -37,8 +36,26 @@
   (needs a parser dependency); token acquisition in the CLI (device-code flows, GitHub Actions' OIDC request); the
   standalone platform's docker-mode e2e (its archive and state servers listen on loopback only, which a container
   cannot reach); reading the lock of backends other than `s3` in the force-unlock job.
-- S9: the state machine's Lambda and CodeBuild tasks (refused at `executors.<key>` until then); the aws platform takes
-  one ECS executor (the job role's fixed name `<deployment>-runner-job`) until per-executor runner roles exist.
+- Decision needed (S9): CodeBuild needs a shell in the build image, which the runner image has none of (see
+  ARCHITECTURE.md "The CodeBuild executor (S9)" for the options; dropping CodeBuild is one). Until then the state
+  machine and the aws platform refuse a CodeBuild executor, and there is no `executor-codebuild` or
+  `codebuild-runner`. If it is built: establish its base credential delivery (container endpoint, host IMDS) and
+  `StopBuild`'s signal and grace (its `minBackstopMarginSec`).
+- Decision needed (S9): on ECS the task role's `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` is readable by configuration
+  through `/proc/<pid>/environ` (the runner's and the init process's), and a stack allowed `http` or `external`
+  could fetch the base credentials with it. Options: refuse those providers on ECS stacks; hand the URI over as on
+  Lambda (needs `initProcessEnabled` off and the runner reaping orphans as PID 1); accept it behind their security
+  obligation.
+- Not verified (needs AWS, S9): that real Lambda's init keeps the base credentials out of every readable
+  `/proc/<pid>/environ` (the runner refuses to start otherwise: if it does, the Lambda executor cannot run); a
+  container image function with `process.execve` in the runtime; the `lambda:invoke` Task with JSONata Arguments and
+  `TimeoutSeconds` and its error names for a function error; `x-amzn-RequestId` of an `Event` invocation being the
+  runtime's `Lambda-Runtime-Aws-Request-Id`; the job role trusting several base roles; VPC attachment with the
+  inline ENI policy; Lambda setting the ECR repository policy for the image.
+- Later (S9): several executors of the same adapter (the `ecs-runner` and `lambda-runner` resources are named after
+  the deployment, so the aws platform takes one of each); `executor-ecs`'s `SEIFERT_ECS_RUNNER` binding is unused at
+  run time (the `steps` function reads `SEIFERT_EXECUTORS`) and costs environment budget: drop it with the next ECS
+  change.
 - Later: separation of duties against the commit and PR authors (the requester is the token's `canonicalId` only).
 - Later: `replanOnStale` (refused when `true`): re-plan a plan made stale by another apply with `carryOverFrom` set;
   the steps role would need `orchestrator` `start`.

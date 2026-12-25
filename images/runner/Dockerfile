@@ -87,5 +87,8 @@ ENV SEIFERT_TERRAFORM=/opt/seifert/bin/terraform \
     NODE_ENV=production
 USER 65532:65532
 WORKDIR /tmp
-# TODO(S9): the Lambda executor needs the runtime API loop; ECS and CodeBuild run this directly.
+# One entry point for every executor: ECS runs it with the job values in the environment; as a Lambda
+# container image (AWS_LAMBDA_RUNTIME_API set) it hands its base credentials over to a re-executed image
+# of itself and serves the runtime API (packages/runner/src/lambda.ts). CodeBuild cannot run this image:
+# it needs a shell in the build image (ARCHITECTURE.md, "The CodeBuild executor (S9)").
 ENTRYPOINT ["/nodejs/bin/node", "/opt/seifert/runner.mjs"]
