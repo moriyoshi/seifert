@@ -13,11 +13,11 @@
 #   `egress_prefix_list_ids` (the S3 prefix list) narrow it; a host-name allow-list for
 #   api.github.com and codeload.github.com needs a proxy or AWS Network Firewall: Later).
 # - The execution role can only pull the image and write this log group. The task role is the
-#   runner's base identity and may do one thing: assume the job role with the session tags
-#   `seifert:job`, `seifert:stack`, `seifert:plan` (ARCHITECTURE.md, "Runner writes", decided
-#   2026-12-24). The job role holds the runner's derived policies, which are scoped by those tags;
-#   its trust policy accepts only the task role, requires exactly those three tag keys with
-#   non-empty values and refuses transitive tags.
+#   runner's base identity and may do one thing: assume the deployment's job role
+#   (`<name>-runner-job`, the `runner-job-role` module's, shared by every executor since S9) with
+#   the session tags `seifert:job`, `seifert:stack`, `seifert:plan` (ARCHITECTURE.md, "Runner
+#   writes", decided 2026-12-24). The job role holds the runner's derived policies, which are
+#   scoped by those tags, and trusts the executors' base roles only (`base_role_arn`).
 data "aws_caller_identity" "current" {}
 data "aws_partition" "current" {}
 data "aws_region" "current" {}
@@ -30,6 +30,10 @@ locals {
   ecr         = try(regex("^([0-9]{12})\\.dkr\\.ecr\\.([a-z0-9-]+)\\.amazonaws\\.com(?:\\.cn)?/([^:@]+)", var.image), null)
   ecr_repo    = local.ecr == null ? null : "arn:${local.partition}:ecr:${local.ecr[1]}:${local.ecr[0]}:repository/${local.ecr[2]}"
   task_prefix = "arn:${local.partition}:ecs:${local.region}:${local.account}:task/${aws_ecs_cluster.this.name}"
+  # The job role is the deployment's, shared by its executors (`runner-job-role`, called by the
+  # platform's module, which trusts this module's task role): named, so neither module depends on
+  # the other for it. The kms-vault key policies and the target roles name it the same way.
+  job_role_arn = "arn:${local.partition}:iam::${local.account}:role/${var.name}-runner-job"
 }
 resource "aws_ecs_cluster" "this" {
   name = local.family
@@ -74,52 +78,8 @@ resource "aws_iam_role_policy" "task" {
   role = aws_iam_role.task.id
   name = "assume-job-role"
   policy = jsonencode({ Version = "2012-10-17", Statement = [{
-    Sid = "AssumeJobRole", Effect = "Allow", Action = ["sts:AssumeRole", "sts:TagSession"], Resource = aws_iam_role.job.arn
+    Sid = "AssumeJobRole", Effect = "Allow", Action = ["sts:AssumeRole", "sts:TagSession"], Resource = local.job_role_arn
   }] })
-}
-locals {
-  session_tags = ["seifert:job", "seifert:stack", "seifert:plan"]
-}
-# The job role's name is fixed (`<name>-runner-job`): the kms-vault module's key policies name it
-# (`runner_role_suffixes`), since passing its ARN would make the two modules depend on each other.
-resource "aws_iam_role" "job" {
-  name                 = "${var.name}-runner-job"
-  max_session_duration = 3600
-  assume_role_policy = jsonencode({ Version = "2012-10-17", Statement = [{
-    Sid    = "RunnerTaskWithJobTags", Effect = "Allow", Principal = { AWS = aws_iam_role.task.arn },
-    Action = ["sts:AssumeRole", "sts:TagSession"],
-    Condition = {
-      StringLike                  = { for key in local.session_tags : "aws:RequestTag/${key}" => "?*" }
-      "ForAllValues:StringEquals" = { "aws:TagKeys" = local.session_tags }
-      Null                        = { "sts:TransitiveTagKeys" = "true" }
-    }
-  }] })
-  tags = var.tags
-}
-# The job role assumes the stacks' plan and target roles. They are the `target-roles` module's, at
-# the path `/seifert/<name>/` in each target account (the aws platform refuses registry roles
-# elsewhere), so this policy needs no registry: any such role, with exactly the job session's own
-# tags (no others, none transitive) and a SourceIdentity. The target roles' trust policies accept
-# only this role with those tags and a SourceIdentity.
-resource "aws_iam_role_policy" "assume_targets" {
-  role = aws_iam_role.job.id
-  name = "assume-target-roles"
-  policy = jsonencode({ Version = "2012-10-17", Statement = [{
-    Sid      = "AssumeTargetRolesWithJobTags", Effect = "Allow",
-    Action   = ["sts:AssumeRole", "sts:TagSession", "sts:SetSourceIdentity"],
-    Resource = "arn:${local.partition}:iam::*:role/seifert/${var.name}/*",
-    Condition = {
-      StringEquals                = { for key in local.session_tags : "aws:RequestTag/${key}" => "$${aws:PrincipalTag/${key}}" }
-      "ForAllValues:StringEquals" = { "aws:TagKeys" = local.session_tags }
-      Null                        = { "sts:TransitiveTagKeys" = "true", "sts:SourceIdentity" = "false" }
-    }
-  }] })
-}
-resource "aws_iam_role_policy" "job" {
-  count  = length(var.job_role_policies)
-  role   = aws_iam_role.job.id
-  name   = "derived-${count.index}"
-  policy = var.job_role_policies[count.index]
 }
 resource "aws_security_group" "this" {
   name_prefix = "${substr(var.name, 0, 24)}-runner-"
@@ -176,7 +136,7 @@ resource "aws_ecs_task_definition" "this" {
       capabilities       = { drop = ["ALL"] }
     }
     mountPoints = [{ sourceVolume = "tmp", containerPath = "/tmp", readOnly = false }]
-    environment = [for key, value in merge(var.environment, { SEIFERT_JOB_ROLE_ARN = aws_iam_role.job.arn }) : { name = key, value = value }]
+    environment = [for key, value in merge(var.environment, { SEIFERT_JOB_ROLE_ARN = local.job_role_arn }) : { name = key, value = value }]
     logConfiguration = {
       logDriver = "awslogs"
       options = {

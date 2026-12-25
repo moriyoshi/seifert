@@ -130,3 +130,15 @@ variable "vpc_security_group_ids" {
     error_message = "Provide up to five valid security group IDs."
   }
 }
+variable "runner_base_role_arns" {
+  type        = list(string)
+  description = "The executors' base roles (S9): the runner's job role, <name>-runner-job, trusts them. Without any, no job role is created."
+  default     = []
+  nullable    = false
+}
+variable "runner_job_policies" {
+  type        = list(string)
+  description = "The runner role's derived policy documents (JSON), held by the job role."
+  default     = []
+  nullable    = false
+}

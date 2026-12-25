@@ -95,3 +95,14 @@ run "reject_module_owned_environment" {
   }
   expect_failures = [var.functions]
 }
+run "runner_job_role" {
+  command = apply
+  variables {
+    runner_base_role_arns = ["arn:aws:iam::111111111111:role/example-runner-task-0001", "arn:aws:iam::111111111111:role/example-runner-fn-0001"]
+    runner_job_policies   = ["{\"Version\":\"2012-10-17\",\"Statement\":[]}"]
+  }
+  assert {
+    condition     = module.runner_job_role[0].job_role_name == "example-runner-job" && output.runner_job_role_arn == module.runner_job_role[0].job_role_arn
+    error_message = "One job role for the deployment's executors, by its fixed name."
+  }
+}

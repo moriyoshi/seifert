@@ -70,7 +70,6 @@ export {
   LAMBDA_EXIT_GRACE_SEC,
   LAMBDA_MAX_TIMEOUT_SEC,
   LAMBDA_MIN_BACKSTOP_MARGIN_SEC,
-  LAMBDA_RUNNER_BINDING,
   lambdaExecutor,
   manifest,
 } from "./deployment.js";

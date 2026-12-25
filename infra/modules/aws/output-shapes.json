@@ -20,6 +20,7 @@
     "table_name": "string"
   },
   "ecs-runner": {
+    "base_role_arn": "string",
     "cluster_arn": "string",
     "container_name": "string",
     "execution_role_arn": "string",
@@ -95,6 +96,7 @@
     "ingest_url": "string",
     "issuer_url": "string",
     "release_url": "string",
+    "runner_job_role_arn": "string",
     "ui_bucket_name": "string",
     "ui_distribution_id": "string",
     "ui_domain_name": "string"
@@ -116,8 +118,15 @@
   "private-network": {
     "function_security_group_id": "string",
     "internet_egress": "string",
-    "subnet_ids": ["string", "string"],
+    "subnet_ids": [
+      "string",
+      "string"
+    ],
     "vpc_id": "string"
+  },
+  "runner-job-role": {
+    "job_role_arn": "string",
+    "job_role_name": "string"
   },
   "s3": {
     "bucket_arn": "string",

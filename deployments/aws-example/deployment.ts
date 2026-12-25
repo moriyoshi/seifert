@@ -7,6 +7,7 @@ import { auditS3 } from "@moriyoshi/seifert-audit-s3/deployment";
 import { s3Blob } from "@moriyoshi/seifert-blob-s3/deployment";
 import type { DeploymentConfig } from "@moriyoshi/seifert-core";
 import { ecsExecutor } from "@moriyoshi/seifert-executor-ecs/deployment";
+import { lambdaExecutor } from "@moriyoshi/seifert-executor-lambda/deployment";
 import { eventBridgeNotifier } from "@moriyoshi/seifert-notifier-eventbridge/deployment";
 import { sfnOrchestrator } from "@moriyoshi/seifert-orchestrator-sfn/deployment";
 import { awsPlatform } from "@moriyoshi/seifert-platform-aws";
@@ -35,6 +36,13 @@ const deployment: DeploymentConfig = {
   orchestrator: sfnOrchestrator(),
   executors: {
     ecs: ecsExecutor({
+      vpcId: "vpc-0123456789abcdef0",
+      subnets: ["subnet-0123456789abcdef0", "subnet-0123456789abcdef1"],
+      image:
+        "111111111111.dkr.ecr.ap-northeast-1.amazonaws.com/seifert-runner@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    }),
+    // Small stacks on Lambda (S9): at most 14 minutes a job, the same runner image from ECR.
+    small: lambdaExecutor({
       vpcId: "vpc-0123456789abcdef0",
       subnets: ["subnet-0123456789abcdef0", "subnet-0123456789abcdef1"],
       image:

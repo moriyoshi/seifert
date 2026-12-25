@@ -220,26 +220,10 @@ describe("executor-ecs", () => {
     ).toBe(7200);
   });
 
-  it("hands the runner's derived policies to the job role", () => {
-    const deployment = exampleDeployment();
+  it("gives the module the task's size; the job role is the platform's", () => {
     const selection = ecsExecutor(exampleConfig);
-    deployment.executors = { ecs: selection };
     const inputs = selection.infra.inputs(selection.config as never, {
-      functions: [
-        {
-          id: "runner",
-          roles: ["runner"],
-          policies: [
-            {
-              functionId: "runner",
-              selection: "blob",
-              capability: "job-read",
-              purpose: "primary",
-              policyOutput: { name: "p" } as never,
-            },
-          ],
-        } as never,
-      ],
+      functions: [],
     });
     expect(inputs).toMatchObject({
       vpc_id: exampleConfig.vpcId,
@@ -248,7 +232,8 @@ describe("executor-ecs", () => {
       memory: 2048,
       architecture: "X86_64",
       ephemeral_storage_gib: 21,
-      job_role_policies: [{ name: "p" }],
     });
+    expect(inputs).not.toHaveProperty("job_role_policies");
+    expect(selection.infra.module.outputs).toHaveProperty("base_role_arn");
   });
 });

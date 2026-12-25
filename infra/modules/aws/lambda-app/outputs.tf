@@ -20,3 +20,7 @@ output "registry_key" {
   value       = local.registry_key == null ? "" : local.registry_key
   description = "errtraq-type=string; errtraq-keys=; The stack registry's object key (registry/<sha256>.json), or an empty string without a registry"
 }
+output "runner_job_role_arn" {
+  value       = length(module.runner_job_role) > 0 ? module.runner_job_role[0].job_role_arn : ""
+  description = "errtraq-type=string; errtraq-keys=; The runner's job role shared by the executors, or an empty string without executors"
+}

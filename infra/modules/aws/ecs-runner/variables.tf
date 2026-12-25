@@ -85,12 +85,6 @@ variable "log_retention_days" {
   description = "Days the runner's (redacted) logs are kept."
   default     = 30
 }
-variable "job_role_policies" {
-  type        = list(string)
-  description = "The runner role's derived policy documents (JSON), held by the job role."
-  default     = []
-  nullable    = false
-}
 variable "environment" {
   type        = map(string)
   description = "Static runner settings (SEIFERT_* names); the job values are never among them (RunTask sets them per job) and SEIFERT_JOB_ROLE_ARN is the module's."

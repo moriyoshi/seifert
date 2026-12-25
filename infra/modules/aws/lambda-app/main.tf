@@ -3,7 +3,9 @@
 # Adapted to Seifert (S6c): the control plane's functions (api, steps, dashboard) on Lambda, one IAM
 # role per function from the derived policies, the stack registry as a content-addressed object, and
 # the api function behind an HTTP API (`../api-gateway`). The runner is not a function here: the
-# executors run it (`ecs-runner`). The dashboard function gets no exposure yet (TODO(S10): the ALB
+# executors run it (`ecs-runner`, `lambda-runner`); the runner's job role, shared by the executors
+# and trusting their base roles, is created here through `../runner-job-role` (S9), since it is no
+# single executor's. The dashboard function gets no exposure yet (TODO(S10): the ALB
 # or Verified Access in front of it).
 locals {
   # Each registry version is its own object, so a function reads exactly the registry it was
@@ -136,4 +138,15 @@ module "api_gateway" {
   log_retention_days   = var.log_retention_days
   throttle_burst_limit = var.api_throttle.burst
   throttle_rate_limit  = var.api_throttle.rate
+}
+
+# The runner's job role (S9): the executors name it, so it trusts their base roles and holds the
+# runner role's derived policies.
+module "runner_job_role" {
+  count          = length(var.runner_base_role_arns) == 0 ? 0 : 1
+  source         = "../runner-job-role"
+  name           = var.name
+  tags           = var.tags
+  base_role_arns = var.runner_base_role_arns
+  policies       = var.runner_job_policies
 }

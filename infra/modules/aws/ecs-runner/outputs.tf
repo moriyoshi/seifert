@@ -27,8 +27,12 @@ output "task_role_arn" {
   description = "errtraq-type=string; errtraq-keys=; The task role (the runner's base identity: it may only assume the job role)"
 }
 output "job_role_arn" {
-  value       = aws_iam_role.job.arn
-  description = "errtraq-type=string; errtraq-keys=; The job role, which holds the runner's tag-scoped policies (SEIFERT_JOB_ROLE_ARN)"
+  value       = local.job_role_arn
+  description = "errtraq-type=string; errtraq-keys=; The deployment's job role this executor's runner assumes (SEIFERT_JOB_ROLE_ARN; the runner-job-role module's)"
+}
+output "base_role_arn" {
+  value       = aws_iam_role.task.arn
+  description = "errtraq-type=string; errtraq-keys=; The runner's base identity (the task role), which the job role trusts"
 }
 output "execution_role_arn" {
   value       = aws_iam_role.execution.arn

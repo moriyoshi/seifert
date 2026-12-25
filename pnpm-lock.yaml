@@ -196,6 +196,9 @@ importers:
       '@moriyoshi/seifert-executor-ecs':
         specifier: workspace:*
         version: link:../../packages/adapters/executor-ecs
+      '@moriyoshi/seifert-executor-lambda':
+        specifier: workspace:*
+        version: link:../../packages/adapters/executor-lambda
       '@moriyoshi/seifert-notifier-eventbridge':
         specifier: workspace:*
         version: link:../../packages/adapters/notifier-eventbridge
@@ -558,6 +561,9 @@ importers:
       '@moriyoshi/seifert-executor-ecs':
         specifier: workspace:*
         version: link:../../adapters/executor-ecs
+      '@moriyoshi/seifert-executor-lambda':
+        specifier: workspace:*
+        version: link:../../adapters/executor-lambda
       '@moriyoshi/seifert-http':
         specifier: workspace:*
         version: link:../../http

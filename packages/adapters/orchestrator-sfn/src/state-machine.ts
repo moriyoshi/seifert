@@ -11,11 +11,27 @@ export { STATE_MACHINE_RUN };
 
 /** An executor the state machine can run: its manifest id and its integration's arguments. */
 export interface StateMachineExecutor {
-  /** The selection's manifest id (`executor-ecs`). */
+  /** The selection's manifest id (`executor-ecs`, `executor-lambda`). */
   id: string;
-  /** For `executor-ecs`: the `ecs:runTask.sync` arguments (`toStatesParameters`). */
+  /**
+   * The integration's arguments, which the executor's module renders: for `executor-ecs` the
+   * `ecs:runTask.sync` arguments (`toStatesParameters`), for `executor-lambda` the
+   * `lambda:invoke` arguments (`statesInvokeArguments`).
+   */
   runTask?: Record<string, unknown>;
 }
+
+/**
+ * The Task resource each executor's run uses. `ecs:runTask.sync` waits for the task to stop;
+ * `lambda:invoke` (a synchronous `RequestResponse` invocation) ends when the invocation does.
+ * CodeBuild (`codebuild:startBuild.sync`) is not supported: CodeBuild runs build commands with a
+ * shell in the build image, which the runner image has none of (ARCHITECTURE.md, "The CodeBuild
+ * executor (S9)").
+ */
+export const EXECUTOR_RESOURCES: Readonly<Record<string, string>> = {
+  "executor-ecs": "arn:aws:states:::ecs:runTask.sync",
+  "executor-lambda": "arn:aws:states:::lambda:invoke",
+};
 
 export interface StateMachineOptions {
   /** The `steps` function's ARN (the step handlers). */
@@ -36,9 +52,9 @@ export interface StateMachineIssue {
 }
 
 /**
- * The executors the state machine cannot run yet, by setting path: only `executor-ecs` has an
- * integration (`ecs:runTask.sync`); Lambda (`lambda:invoke`) and CodeBuild
- * (`codebuild:startBuild.sync`) tasks are S9.
+ * The executors the state machine cannot run, by setting path: those without an integration in
+ * {@link EXECUTOR_RESOURCES} (CodeBuild: its builds need a shell in the image), and those whose
+ * module rendered no arguments.
  */
 export function stateMachineIssues(
   executors: Readonly<Record<string, StateMachineExecutor>>,
@@ -49,15 +65,15 @@ export function stateMachineIssues(
   for (const [key, executor] of Object.entries(executors)) {
     if (!/^[a-z][a-z0-9]*$/.test(key))
       issues.push({ path: `executors.${key}`, message: "not an executor key" });
-    if (executor.id !== "executor-ecs")
+    if (!Object.hasOwn(EXECUTOR_RESOURCES, executor.id))
       issues.push({
         path: `executors.${key}`,
-        message: `orchestrator-sfn runs only executor-ecs so far; ${executor.id} tasks come with S9`,
+        message: `orchestrator-sfn runs ${Object.keys(EXECUTOR_RESOURCES).join(" and ")}, not ${executor.id}`,
       });
     else if (!executor.runTask)
       issues.push({
         path: `executors.${key}`,
-        message: "an ECS executor needs its runTask arguments",
+        message: `${executor.id} needs its module's arguments for the state machine`,
       });
   }
   return issues;
@@ -127,7 +143,7 @@ function stepTask(
 
 function runState(
   key: string,
-  runTask: Record<string, unknown>,
+  executor: StateMachineExecutor,
   watchSeconds: number,
 ) {
   return {
@@ -140,10 +156,12 @@ function runState(
         States: {
           [`RunTask_${key}`]: {
             Type: "Task",
-            Resource: "arn:aws:states:::ecs:runTask.sync",
-            Arguments: runTask,
+            Resource: EXECUTOR_RESOURCES[executor.id],
+            Arguments: executor.runTask,
             // The time to the job's hard deadline plus the runner's exit grace (BeforeRun). Step
-            // Functions does not promise to stop the task when this passes; Finalize does.
+            // Functions does not promise to stop the task when this passes; Finalize does. No
+            // Retry: a retried start could start a second runner (ECS) or meet the first's phase
+            // claim and end while it still runs (Lambda); Finalize settles every error.
             TimeoutSeconds: "{% $states.input.run.timeoutSeconds %}",
             Catch: [
               { ErrorEquals: ["States.Timeout"], Next: `RunTimedOut_${key}` },
@@ -192,7 +210,7 @@ function runState(
  *
  * ```
  * Prepare -> Route -> WaitForLease -> Route -(leaseWait)-> LeaseWait -> WaitForLease ...
- *                  -> BeforeRun -> Route -> RunOn -> Run_<key> (Parallel: ecs:runTask.sync | Watch loop)
+ *                  -> BeforeRun -> Route -> RunOn -> Run_<key> (Parallel: ecs:runTask.sync or lambda:invoke | Watch loop)
  *                  -> Finalize -> Route -(stopWait)-> StopWait -> Finalize ...
  *                  -> Gate -> Route -(gateWait)-> GateWait (lambda:invoke.waitForTaskToken) -> Gate ...
  *                  -> Notify -> Route -> Done
@@ -224,7 +242,7 @@ export function stateMachineDefinition(
   for (const key of keys) {
     const run = runState(
       key,
-      options.executors[key]?.runTask as Record<string, unknown>,
+      options.executors[key] as StateMachineExecutor,
       options.watchSeconds ?? 30,
     );
     const watch = run.Branches[1] as { States: Record<string, unknown> };

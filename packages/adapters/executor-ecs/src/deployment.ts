@@ -154,17 +154,6 @@ const baseManifest: AdapterManifest<SelectionConfig> = {
 };
 export const manifest = baseManifest;
 
-/** The runner role's derived policies: the job role holds them (see `infra`). */
-function runnerPolicies(view: DeploymentView): InfraValue[] {
-  return view.functions
-    .filter((fn) => fn.roles.includes("runner"))
-    .flatMap((fn) =>
-      fn.policies.flatMap((grant) =>
-        grant.policyOutput ? [grant.policyOutput] : [],
-      ),
-    );
-}
-
 /**
  * The runner's static settings in the task definition (ARCHITECTURE.md, "Runner", settings): the
  * runner role's environment bindings (the store table, the bucket, the vault's keys), the region,
@@ -209,12 +198,13 @@ function runnerTaskEnvironment(
  * HCL module contract (`infra/modules/aws/ecs-runner`): a cluster, the runner's task definition
  * (Fargate, read-only root filesystem, a writable `/tmp` volume on ephemeral storage, an init
  * process, `stopTimeout` 120 s, logs to its own log group), and a security group with HTTPS egress
- * only. Three roles: the execution role (pull the image, write the logs), the task role (the
- * runner's base identity, which may only `sts:AssumeRole` and `sts:TagSession` on the job role),
- * and the job role, which holds the runner role's derived policies (scoped by the session tags)
- * and trusts only the task role with exactly the tags `seifert:job`, `seifert:stack` and
- * `seifert:plan`, none transitive (ARCHITECTURE.md, "Runner writes"). Its ARN reaches the runner
- * as `SEIFERT_JOB_ROLE_ARN` in the task definition.
+ * only. Two roles: the execution role (pull the image, write the logs) and the task role (the
+ * runner's base identity, `base_role_arn`, which may only `sts:AssumeRole` and `sts:TagSession` on
+ * the deployment's job role). The job role is shared by every executor (S9): the platform's module
+ * creates it (`runner-job-role`), holding the runner role's derived policies (scoped by the
+ * session tags) and trusting the executors' base roles only, with exactly the tags `seifert:job`,
+ * `seifert:stack` and `seifert:plan`, none transitive (ARCHITECTURE.md, "Runner writes"). The
+ * module names it (`<deployment>-runner-job`) as `SEIFERT_JOB_ROLE_ARN` in the task definition.
  *
  * Policies by capability: `run` (the workflow engine: the `step-functions` module attaches it to
  * the state machine's role) is `ecs:RunTask` on the task definition family in this
@@ -236,6 +226,7 @@ export const infra: InfraDescriptor<SelectionConfig> = {
       subnet_ids: "string[]",
       task_role_arn: "string",
       job_role_arn: "string",
+      base_role_arn: "string",
       execution_role_arn: "string",
       log_group_name: "string",
       run_task_settings: "string",
@@ -263,7 +254,6 @@ export const infra: InfraDescriptor<SelectionConfig> = {
       ...(parsed.egressPrefixListIds
         ? { egress_prefix_list_ids: [...parsed.egressPrefixListIds] }
         : {}),
-      job_role_policies: runnerPolicies(deployment),
       // The same RunTask the adapter's `start` sends, with the job values as the state machine's
       // JSONata expressions; the module fills in its own ARNs (`states_run_task`).
       states_run_task_template: JSON.stringify(

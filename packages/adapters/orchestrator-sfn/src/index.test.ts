@@ -251,12 +251,12 @@ describe("orchestrator-sfn", () => {
       {
         path: "executors.small",
         message:
-          "orchestrator-sfn runs only executor-ecs so far; executor-lambda tasks come with S9",
+          "executor-lambda needs its module's arguments for the state machine",
       },
       {
         path: "executors.long",
         message:
-          "orchestrator-sfn runs only executor-ecs so far; executor-codebuild tasks come with S9",
+          "orchestrator-sfn runs executor-ecs and executor-lambda, not executor-codebuild",
       },
     ]);
     expect(() =>
@@ -265,6 +265,47 @@ describe("orchestrator-sfn", () => {
         executors: { small: { id: "executor-lambda" } },
       }),
     ).toThrow(/executors\.small/);
+  });
+
+  it("runs a Lambda executor through a synchronous lambda:invoke beside the ECS one", () => {
+    const invoke = {
+      FunctionName:
+        "arn:aws:lambda:ap-northeast-1:111111111111:function:example-runner",
+      InvocationType: "RequestResponse",
+      Payload: { jobId: "{% $states.input.run.jobId %}" },
+    };
+    const definition = stateMachineDefinition({
+      stepsFunctionArn: STEPS,
+      executors: {
+        ecs: { id: "executor-ecs", runTask: RUN_TASK },
+        small: { id: "executor-lambda", runTask: invoke },
+      },
+    }) as { States: Record<string, State> };
+    const choices = (
+      definition.States.RunOn as unknown as { Choices: unknown[] }
+    ).Choices;
+    expect(choices).toEqual([
+      {
+        Condition: "{% $states.input.run.executor = 'ecs' %}",
+        Next: "Run_ecs",
+      },
+      {
+        Condition: "{% $states.input.run.executor = 'small' %}",
+        Next: "Run_small",
+      },
+    ]);
+    const branch = (
+      definition.States.Run_small as unknown as {
+        Branches: { States: Record<string, State> }[];
+      }
+    ).Branches[0]?.States.RunTask_small as State;
+    expect(branch.Resource).toBe("arn:aws:states:::lambda:invoke");
+    expect(branch.Arguments).toEqual(invoke);
+    expect(branch.TimeoutSeconds).toBe(
+      "{% $states.input.run.timeoutSeconds %}",
+    );
+    expect(branch.Retry).toBeUndefined();
+    expect(branch.Next).toBe("RunnerStopped_small");
   });
 
   it("validates in an AWS deployment", () => {

@@ -10,6 +10,7 @@ import {
 } from "@moriyoshi/seifert-core";
 import { z } from "zod";
 import {
+  EXECUTOR_RESOURCES,
   type StateMachineExecutor,
   stateMachineDefinition,
   stateMachineIssues,
@@ -56,8 +57,9 @@ function stateMachineExecutors(
         {
           path: selection.path,
           id: selection.id,
-          // The executor's module renders its `ecs:runTask.sync` arguments (`executor-ecs`'s
-          // `toStatesParameters`); the definition embeds that output as it is.
+          // The executor's module renders its integration's arguments (`executor-ecs`'s
+          // `toStatesParameters`, `executor-lambda`'s `statesInvokeArguments`); the definition
+          // embeds that output as it is.
           runTask: output(
             selection.path,
             "states_run_task",
@@ -83,9 +85,10 @@ function stateMachineExecutors(
  * policies (`ecs:RunTask` on the runner's task definition family, `iam:PassRole` of its task and
  * execution roles to ECS), `ecs:StopTask` and `ecs:DescribeTasks` (`*`, the task ID is not known in
  * advance), and `events:PutTargets`, `events:PutRule`, `events:DescribeRule` on
- * `rule/StepFunctionsGetEventsForECSTaskRule`. Executors the state machine cannot run
- * (`stateMachineIssues`: Lambda and CodeBuild until S9) leave the definition out; the platform
- * refuses them at `executors.<key>`.
+ * `rule/StepFunctionsGetEventsForECSTaskRule`; for `lambda:invoke` the Lambda executor's `run`
+ * policy (`lambda:InvokeFunction` on the runner function). Executors the state machine cannot run
+ * (`stateMachineIssues`: CodeBuild) leave the definition out; the platform refuses them at
+ * `executors.<key>`.
  */
 export const infra: InfraDescriptor<SelectionConfig> = {
   module: {
@@ -106,7 +109,7 @@ export const infra: InfraDescriptor<SelectionConfig> = {
       tags: deploymentValue("tags"),
       log_retention_days: parsed.logRetentionDays,
       run_policies: Object.values(executors)
-        .filter((executor) => executor.id === "executor-ecs")
+        .filter((executor) => Object.hasOwn(EXECUTOR_RESOURCES, executor.id))
         .map((executor) => output(executor.path, "policies", "run", "primary")),
     };
     if (steps && view.name && stateMachineIssues(executors).length === 0) {

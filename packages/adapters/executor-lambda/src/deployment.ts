@@ -12,9 +12,6 @@ import {
 import { z } from "zod";
 import { statesInvokeArguments } from "./invoke.js";
 
-/** The environment binding that carries the module's settings (JSON) to `steps`. */
-export const LAMBDA_RUNNER_BINDING = "SEIFERT_LAMBDA_RUNNER";
-
 /**
  * Lambda's cap on a function's timeout (900 s). The function's timeout is the executor's longest
  * job plus the workflow's exit grace (60 s), so a job may take at most 840 s: the runner's hard
@@ -166,7 +163,9 @@ function runnerEnvironment(view: DeploymentView): Record<string, InfraValue> {
  * platform's module, which trusts the `base_role_arn` of every executor).
  *
  * Policies by capability: `run` (the state machine's role) is `lambda:InvokeFunction` on the
- * runner function; `control` needs no cloud access (the runner's records in the store).
+ * runner function; `control` needs no cloud access (the runner's records in the store). The
+ * `run_task_settings` output (`{ functionName }`) reaches `steps` through the platform's
+ * `SEIFERT_EXECUTORS`.
  */
 export const infra: InfraDescriptor<SelectionConfig> = {
   module: {
@@ -222,14 +221,9 @@ export const infra: InfraDescriptor<SelectionConfig> = {
     run: { primary: out("policies", "run", "primary") },
     control: { primary: null },
   },
-  bindings: [
-    {
-      name: LAMBDA_RUNNER_BINDING,
-      kind: "env",
-      purpose: "primary",
-      value: out("run_task_settings"),
-    },
-  ],
+  // No binding: the platform passes every executor's `run_task_settings` to `steps` in one value
+  // (`SEIFERT_EXECUTORS`), and a function's environment is limited to 4 KB.
+  bindings: [],
 };
 
 /** A Lambda executor of an AWS deployment, keyed under `executors`. */

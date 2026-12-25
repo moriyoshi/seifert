@@ -24,6 +24,7 @@ import {
   systemClock,
 } from "@moriyoshi/seifert-core";
 import { create as ecsExecutor } from "@moriyoshi/seifert-executor-ecs";
+import { create as lambdaExecutor } from "@moriyoshi/seifert-executor-lambda";
 import { createApiApp, createAuthenticator } from "@moriyoshi/seifert-http";
 import { create as eventBridgeNotifier } from "@moriyoshi/seifert-notifier-eventbridge";
 import { create as githubPrNotifier } from "@moriyoshi/seifert-notifier-github-pr";
@@ -45,7 +46,8 @@ import { ENV } from "./deployment.js";
  * - `api`: the Bearer-JWS API (`createApiApp`) over the issuers, the scheduler (with the sources
  *   for `resolve`), the registry and `orchestrator-sfn`;
  * - `steps`: `JobWorkflow` over the store, the scheduler, the registry, the sources (`mint`), the
- *   vault (`encrypt`) and the executors (`find`, `status`, `cancel`);
+ *   vault (`encrypt`) and the executors (`find`, `status`, `cancel`; the Lambda executor's through
+ *   the store);
  * - `dashboard`: a placeholder that authenticates the proxy assertion and answers 501 until S10.
  */
 const json = <T extends z.ZodType>(schema: T) =>
@@ -70,19 +72,26 @@ const sourcesSchema = z.record(
 );
 const executorsSchema = z.record(
   z.string().regex(/^[a-z][a-z0-9]*$/),
-  z.strictObject({
-    adapter: z.literal("executor-ecs"),
-    settings: json(
-      z.strictObject({
-        cluster: z.string(),
-        taskDefinition: z.string(),
-        containerName: z.string(),
-        subnets: z.array(z.string()),
-        securityGroups: z.array(z.string()),
-      }),
-    ),
-    maxTimeoutSec: z.number().int().positive(),
-  }),
+  z.discriminatedUnion("adapter", [
+    z.strictObject({
+      adapter: z.literal("executor-ecs"),
+      settings: json(
+        z.strictObject({
+          cluster: z.string(),
+          taskDefinition: z.string(),
+          containerName: z.string(),
+          subnets: z.array(z.string()),
+          securityGroups: z.array(z.string()),
+        }),
+      ),
+      maxTimeoutSec: z.number().int().positive(),
+    }),
+    z.strictObject({
+      adapter: z.literal("executor-lambda"),
+      settings: json(z.strictObject({ functionName: z.string() })),
+      maxTimeoutSec: z.number().int().positive(),
+    }),
+  ]),
 );
 const ROLE_LIST = z
   .string()
@@ -371,10 +380,17 @@ export async function deployedRuntime(
   if (env.SEIFERT_ROLES.includes("steps")) {
     const executors: Record<string, Executor> = {};
     for (const [key, executor] of Object.entries(env.SEIFERT_EXECUTORS ?? {}))
-      executors[key] = ecsExecutor(
-        { ...executor.settings, maxTimeoutSec: executor.maxTimeoutSec },
-        { ...aws, environment, clock },
-      );
+      executors[key] =
+        executor.adapter === "executor-ecs"
+          ? ecsExecutor(
+              { ...executor.settings, maxTimeoutSec: executor.maxTimeoutSec },
+              { ...aws, environment, clock },
+            )
+          : // Lambda has no API for an invocation's state: the runner's records are its view.
+            lambdaExecutor(
+              { ...executor.settings, maxTimeoutSec: executor.maxTimeoutSec },
+              { ...aws, environment, clock, store },
+            );
     const notifier = env.SEIFERT_NOTIFIER;
     runtime.steps = new JobWorkflow({
       store,

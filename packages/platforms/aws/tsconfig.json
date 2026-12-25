@@ -21,6 +21,9 @@
       "path": "../../adapters/executor-ecs"
     },
     {
+      "path": "../../adapters/executor-lambda"
+    },
+    {
       "path": "../../adapters/orchestrator-sfn"
     },
     {

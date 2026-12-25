@@ -25,10 +25,11 @@ import { z } from "zod";
 /**
  * The AWS platform (ARCHITECTURE.md, "Components"): the control plane's api, steps and dashboard
  * roles as Lambda functions (`infra/modules/aws/lambda-app`, the api behind an HTTP API), the
- * job workflow on Step Functions (`orchestrator-sfn`), runners on ECS Fargate (`executor-ecs`),
+ * job workflow on Step Functions (`orchestrator-sfn`), runners on ECS Fargate (`executor-ecs`) and
+ * Lambda (`executor-lambda`, S9; at most one of each),
  * DynamoDB (`store-dynamodb`), S3 (`blob-s3`), KMS (`vault-kms`) and the GitHub App and versioned
- * S3 sources. The `runner` role is not a function here: `executor-ecs` gives its grants to the
- * runner's job role.
+ * S3 sources. The `runner` role is not a function here: its grants go to the runner's job role,
+ * which this platform's module creates (`runner-job-role`) for every executor's base role to assume.
  *
  * Environment the functions get (the deployed runtime reads it, `runtime.ts`): the adapters'
  * bindings, `SEIFERT_ROLES`, `SEIFERT_SOURCES` (each `sources` key's adapter and config, with the
@@ -64,7 +65,7 @@ const REFERENCE_BYTES = 256;
 const SUPPORTED: Record<string, readonly string[]> = {
   store: ["store-dynamodb"],
   orchestrator: ["orchestrator-sfn"],
-  executors: ["executor-ecs"],
+  executors: ["executor-ecs", "executor-lambda"],
   sources: ["source-github-app", "source-s3"],
   blob: ["blob-s3"],
   vault: ["vault-kms"],
@@ -172,7 +173,7 @@ function executorsValue(view: DeploymentView): InfraValue {
           settings: output(selection.path, "run_task_settings"),
           maxTimeoutSec:
             (selection.config as { maxTimeoutSec?: number }).maxTimeoutSec ??
-            86400,
+            (selection.id === "executor-lambda" ? 840 : 86400),
         },
       ]),
   );
@@ -295,16 +296,20 @@ function slotIssues(deployment: DeploymentConfig): DeploymentValidationIssue[] {
     check(`executors.${key}`, selection.manifest.id, "executors");
   for (const [key, selection] of Object.entries(deployment.sources))
     check(`sources.${key}`, selection.manifest.id, "sources");
-  const ecs = Object.entries(deployment.executors).filter(
-    ([, selection]) => selection.manifest.id === "executor-ecs",
-  );
-  // The runner's job role has a fixed name that the vault's key policies name.
-  for (const [key] of ecs.slice(1))
-    issues.push({
-      path: `executors.${key}`,
-      message:
-        "The aws platform runs one ECS executor: the runner's job role is named <deployment>-runner-job, which the vault's key policies name",
-    });
+  // Executors share the runner's job role (`<deployment>-runner-job`, which the platform's module
+  // creates trusting each executor's base role), but each executor module names its own resources
+  // after the deployment (the `<deployment>-runner` cluster or function): one of each adapter.
+  const seen = new Map<string, string>();
+  for (const [key, selection] of Object.entries(deployment.executors)) {
+    const id = selection.manifest.id;
+    const first = seen.get(id);
+    if (first !== undefined)
+      issues.push({
+        path: `executors.${key}`,
+        message: `The aws platform runs one ${id} executor (executors.${first} is one): its module names its resources after the deployment`,
+      });
+    else seen.set(id, key);
+  }
   for (const issue of stateMachineIssues(
     Object.fromEntries(
       Object.entries(deployment.executors).map(([key, selection]) => [
@@ -377,23 +382,25 @@ function authIssues(deployment: DeploymentConfig): DeploymentValidationIssue[] {
   return issues;
 }
 
-/** The ECS stop path needs more than the 1m floor (ARCHITECTURE.md, "Timeouts"). */
+/**
+ * Each executor's stop path needs more than the 1m floor (ARCHITECTURE.md, "Timeouts"): the
+ * deployment's margin must cover every executor's `minBackstopMarginSec` (ECS and Lambda: 240 s).
+ */
 function marginIssues(
   deployment: DeploymentConfig,
 ): DeploymentValidationIssue[] {
   if (deployment.backstopMargin === undefined) return [];
   const margin = parseDuration(deployment.backstopMargin) ?? 0;
-  const ecs = Object.values(deployment.executors).some(
-    (selection) => selection.manifest.id === "executor-ecs",
-  );
-  return ecs && margin < ECS_MIN_BACKSTOP_MARGIN_SEC * 1000
-    ? [
-        {
-          path: "backstopMargin",
-          message: `${margin / 1000}s is below the ${ECS_MIN_BACKSTOP_MARGIN_SEC}s an ECS executor needs to stop a run (exit grace 60 s, stopTimeout 120 s, Finalize's checks 60 s) before the lease expires`,
-        },
-      ]
-    : [];
+  const issues: DeploymentValidationIssue[] = [];
+  for (const [key, selection] of Object.entries(deployment.executors)) {
+    const needed = selection.manifest.capabilities.minBackstopMarginSec;
+    if (typeof needed === "number" && margin < needed * 1000)
+      issues.push({
+        path: "backstopMargin",
+        message: `${margin / 1000}s is below the ${needed}s executors.${key} (${selection.manifest.id}) needs to stop a run before the lease expires${selection.manifest.id === "executor-ecs" ? ` (exit grace 60 s, stopTimeout ${ECS_MIN_BACKSTOP_MARGIN_SEC - 120} s, Finalize's checks 60 s)` : ""}`,
+      });
+  }
+  return issues;
 }
 
 /** Every check of the aws platform on a structurally valid deployment, by setting path. */
@@ -465,6 +472,7 @@ export const infra: InfraDescriptor<Config> = {
       function_arns: { map: "string" },
       role_arns: { map: "string" },
       registry_key: "string",
+      runner_job_role_arn: "string",
     },
   },
   inputs: (config, view) => {
@@ -505,6 +513,18 @@ export const infra: InfraDescriptor<Config> = {
         file: artifact(REGISTRY_ARTIFACT),
         bucket: output("blob", "bucket_name"),
       },
+      // The runner's job role, shared by the executors (S9): it trusts each executor's base role
+      // and holds the runner role's derived policies.
+      runner_base_role_arns: (view.selections ?? [])
+        .filter((selection) => selection.kind === "executor")
+        .map((selection) => output(selection.path, "base_role_arn")),
+      runner_job_policies: view.functions
+        .filter((fn) => fn.roles.includes("runner"))
+        .flatMap((fn) =>
+          fn.policies.flatMap((grant) =>
+            grant.policyOutput ? [grant.policyOutput] : [],
+          ),
+        ),
       ...(parsed.apiThrottle
         ? { api_throttle: { ...parsed.apiThrottle } }
         : {}),

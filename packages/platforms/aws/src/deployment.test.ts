@@ -14,6 +14,7 @@ import example from "../../../../deployments/aws-example/deployment.ts";
 import stacks from "../../../../deployments/aws-example/stacks.json" with {
   type: "json",
 };
+import { deploymentIssues } from "./deployment.js";
 import { environmentBytes, registryIssues } from "./index.js";
 
 const clone = (): DeploymentConfig => ({ ...example });
@@ -85,7 +86,23 @@ describe("the aws platform", () => {
         settings: "${module.executor-ecs.run_task_settings}",
         maxTimeoutSec: 86400,
       },
+      small: {
+        adapter: "executor-lambda",
+        settings: "${module.executor-small.run_task_settings}",
+        maxTimeoutSec: 840,
+      },
     });
+    // One job role for both executors, trusting their base roles and holding the runner's grants.
+    const jobRole = main.module.platform as {
+      runner_base_role_arns: string[];
+      runner_job_policies: string[];
+    };
+    expect(jobRole.runner_base_role_arns).toEqual([
+      "${module.executor-ecs.base_role_arn}",
+      "${module.executor-small.base_role_arn}",
+    ]);
+    expect(jobRole.runner_job_policies.length).toBeGreaterThan(0);
+    expect(main.module["executor-ecs"]).not.toHaveProperty("job_role_policies");
     const sources = platform.json_environment.api?.SEIFERT_SOURCES as Record<
       string,
       { config: Record<string, unknown> }
@@ -106,7 +123,30 @@ describe("the aws platform", () => {
     expect(orchestrator.steps_function_name).toBe("seifert-example-shared");
     expect(orchestrator.run_policies).toEqual([
       '${module.executor-ecs.policies["run"]["primary"]}',
+      '${module.executor-small.policies["run"]["primary"]}',
     ]);
+    expect(
+      orchestrator.definition.States.Run_small?.Branches?.[0]?.States
+        .RunTask_small?.Arguments,
+    ).toBe("${module.executor-small.states_run_task}");
+    const small = main.module["executor-small"] as {
+      timeout_sec: number;
+      environment: Record<string, string>;
+      states_invoke_template: string;
+    };
+    expect(small.timeout_sec).toBe(900);
+    expect(Object.keys(small.environment).sort()).toEqual([
+      "SEIFERT_BLOB_BUCKET",
+      "SEIFERT_REGION",
+      "SEIFERT_SOURCES",
+      "SEIFERT_STORE_TABLE",
+      "SEIFERT_VAULT_KEY_ID",
+      "SEIFERT_VAULT_MAC_KEY_ID",
+    ]);
+    expect(JSON.parse(small.states_invoke_template)).toMatchObject({
+      FunctionName: "@@SEIFERT_LAMBDA_FUNCTION_ARN@@",
+      InvocationType: "RequestResponse",
+    });
     expect(
       orchestrator.definition.States.Run_ecs?.Branches?.[0]?.States.RunTask_ecs
         ?.Arguments,
@@ -152,11 +192,25 @@ describe("the aws platform", () => {
       DeploymentConfig["executors"]["ecs"]
     >;
     w.executors = {
-      ecs: { ...ecs, manifest: { ...ecs.manifest, id: "executor-lambda" } },
+      ecs: { ...ecs, manifest: { ...ecs.manifest, id: "executor-codebuild" } },
     };
-    expect(validateDeployment(w).map((issue) => issue.path)).toContain(
-      "executors.ecs",
-    );
+    expect(validateDeployment(w)).toContainEqual({
+      path: "executors.ecs",
+      message:
+        "The aws platform composes executor-ecs or executor-lambda here, not executor-codebuild",
+    });
+  });
+
+  it("runs one executor of each adapter", () => {
+    const v = clone();
+    v.executors = { ...v.executors, tiny: v.executors.small as never };
+    // The platform's own check (the generic ones also find the steps function's environment,
+    // which a third executor's settings push past Lambda's 4 KB).
+    expect(deploymentIssues(v)).toContainEqual({
+      path: "executors.tiny",
+      message:
+        "The aws platform runs one executor-lambda executor (executors.small is one): its module names its resources after the deployment",
+    });
   });
 
   it("refuses a deployment margin below the ECS stop path", () => {
@@ -164,7 +218,15 @@ describe("the aws platform", () => {
     expect(validateDeployment(v)).toEqual([
       {
         path: "backstopMargin",
-        message: expect.stringMatching(/below the 240s an ECS executor needs/),
+        message: expect.stringMatching(
+          /below the 240s executors\.ecs \(executor-ecs\) needs/,
+        ),
+      },
+      {
+        path: "backstopMargin",
+        message: expect.stringMatching(
+          /below the 240s executors\.small \(executor-lambda\) needs/,
+        ),
       },
     ]);
   });
@@ -246,7 +308,16 @@ describe("the aws platform", () => {
     });
     expect(options.executors).toEqual({
       ecs: { maxTimeoutSec: 86400, minBackstopMarginSec: 240 },
+      small: { maxTimeoutSec: 840, minBackstopMarginSec: 240 },
     });
+    // Lambda's 15 minutes (less the exit grace) bound a stack on it, named by its setting.
+    const tooLong = parseStackRegistry(
+      { "shared-dns": { ...stacks["shared-dns"], maxTimeout: "15m" } },
+      options,
+    );
+    expect(tooLong.ok ? [] : tooLong.issues.map((i) => i.path)).toEqual([
+      "stacks.shared-dns.maxTimeout",
+    ]);
     expect(options.generators).toEqual({});
     const parsed = parseStackRegistry(stacks, options);
     expect(parsed.ok ? [] : parsed.issues).toEqual([]);

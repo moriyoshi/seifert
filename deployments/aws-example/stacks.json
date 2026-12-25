@@ -97,8 +97,8 @@
     "terraform": {
       "version": ">= 1.15.0"
     },
-    "executor": "ecs",
-    "maxTimeout": "30m",
+    "executor": "small",
+    "maxTimeout": "14m",
     "target": {
       "accountId": "222222222222",
       "region": "ap-northeast-1",
