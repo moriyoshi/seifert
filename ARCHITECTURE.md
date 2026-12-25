@@ -1888,6 +1888,16 @@ to destroy its table, its KMS keys and the audit bucket.
   holds its base credentials. `http` and `external` are refused on every stack. ECS hands its base credentials over
   as Lambda does, with no init process. CodeBuild is dropped.
 
+- (S11b, confirmed 2026-12-26) The reference reviewer is a program in `packages/reference-reviewer` beside the runner,
+  not an adapter. Bedrock goes through the base SDK with a SigV4 fetch (`aws-signing`), not `AnthropicBedrockMantle`
+  and the AWS SDK tree (accepted; still unverified on AWS). One verdict JSON schema in core serves both backends and
+  the config digest. A hosted reviewer is configured on its `reviewer-lambda` selection (`reference`), one function per
+  reviewer, `<deployment>-reviewer-<name>`. A `--local` evaluation with the same judging configuration counts for the
+  hosted reviewer. `testOnly` records (the `claude-cli` backend) are refused on every platform. The CLI backend is
+  isolated with `--safe-mode` and `--setting-sources ""`, without `--bare`. A hosted `timeoutSec` above the function's
+  timeout is refused, not clamped. The reviewer's own abstention carries its reason (and any serving fallback) in the
+  rationale. `InfraDescriptor.inputs` takes the selection's path as a third argument.
+
 - (S10, confirmed 2026-12-25) No recent sign-in rule on the API: Bearer tokens are bounded by each issuer's
   `maxLifetimeSec`. ALB OIDC is the first IAP; Verified Access only as `forward-only` in front of an operator-made
   endpoint (the `verified-access` module stays Later). Behind the ALB, the session bound (`recentAuth.source:

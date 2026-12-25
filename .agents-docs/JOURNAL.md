@@ -1658,3 +1658,12 @@ Found wrong or underspecified in ARCHITECTURE.md:
   proposal that the reviewer checks, and what Seifert trusts (plan, attempt, digest) never comes from the model.
 - The record's binding ("a URL binds nothing behind it") was silent on the model and prompt behind a reviewer; the
   `reference` block now makes them part of the configuration for the reference reviewer only.
+
+## 2026-12-26 — S11b decisions confirmed
+
+The user confirmed the ten S11b decisions (layout, Bedrock through the base SDK with SigV4, the shared verdict schema,
+hosted reviewers on `reviewer-lambda`, local evaluations counting for hosted reviewers, `testOnly` refused everywhere,
+the CLI isolation, refusing an over-long `timeoutSec`, the abstention rationale, the `inputs` path argument). Recorded
+in ARCHITECTURE.md. Verified before reporting: the gate (1087 passed, 36 skipped), the standalone e2e 8 of 8, and the
+opt-in real `claude` CLI test (one call, 10 of 10 in the file). The evaluation set has not been run against a real
+model.
