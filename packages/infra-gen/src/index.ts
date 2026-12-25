@@ -525,7 +525,9 @@ export function generate(
     const providerKey = selection.provider ?? provider;
     if (providerKey !== provider)
       block.providers = { [provider]: `${provider}.${providerKey}` };
-    const inputs = selection.infra.inputs(selection.config, deployment);
+    const inputs = selection.infra.inputs(selection.config, deployment, {
+      path,
+    });
     for (const [key, value] of Object.entries(inputs)) {
       if (MODULE_META.has(key))
         throw new Error(

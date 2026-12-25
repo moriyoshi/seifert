@@ -178,3 +178,23 @@ variable "dashboard_oidc_client_secret" {
   default     = null
   sensitive   = true
 }
+variable "reviewers" {
+  description = "Hosted reference reviewers (S11b) by name: the function's name, the reviewer ZIP, its environment (strings; reviewer_json_environment holds the structured values), its policy and optional VPC attachment."
+  type = map(object({
+    function_name      = string
+    artifact           = string
+    memory_mb          = number
+    timeout_sec        = number
+    architecture       = string
+    environment        = map(string)
+    policy             = string
+    subnet_ids         = optional(list(string), [])
+    security_group_ids = optional(list(string), [])
+  }))
+  default = {}
+}
+variable "reviewer_json_environment" {
+  type        = any
+  description = "Structured environment values of the hosted reviewers by name and variable (Seifert's signer keys, the reference block), JSON-encoded into the function's environment."
+  default     = {}
+}

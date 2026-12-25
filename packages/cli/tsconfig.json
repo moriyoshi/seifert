@@ -25,6 +25,9 @@
     },
     {
       "path": "../platforms/standalone"
+    },
+    {
+      "path": "../reference-reviewer"
     }
   ]
 }

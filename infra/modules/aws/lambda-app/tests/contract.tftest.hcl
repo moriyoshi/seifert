@@ -151,3 +151,24 @@ run "no_dashboard_without_dashboard_alb" {
     error_message = "Without dashboard_alb the dashboard is not exposed."
   }
 }
+run "hosts_a_reference_reviewer_apart_from_the_control_plane" {
+  command = apply
+  variables {
+    reviewers = {
+      planreview = {
+        function_name = "example-reviewer-planreview", artifact = "tests/artifact.txt", memory_mb = 512, timeout_sec = 900, architecture = "arm64"
+        environment   = { SEIFERT_REVIEWER_NAME = "planreview" }
+        policy        = "{\"Version\":\"2012-10-17\",\"Statement\":[]}"
+      }
+    }
+    reviewer_json_environment = { planreview = { SEIFERT_REVIEWER_REFERENCE = { backend = "anthropic", model = "claude-opus-5-5" } } }
+  }
+  assert {
+    condition     = module.reviewer["planreview"].function_name == "example-reviewer-planreview" && !contains(keys(aws_lambda_function.function), "reviewer")
+    error_message = "A hosted reviewer is its own function, not a control-plane one."
+  }
+  assert {
+    condition     = jsondecode(module.reviewer["planreview"].environment_variables.SEIFERT_REVIEWER_REFERENCE).backend == "anthropic"
+    error_message = "The reference block is JSON-encoded into the reviewer's environment."
+  }
+}

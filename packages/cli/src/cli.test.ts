@@ -114,8 +114,18 @@ async function exampleWithReviewer(dir: string, record?: string) {
     `import example from ${JSON.stringify(join(EXAMPLE, "deployment.ts"))};
 import { httpReviewer } from ${JSON.stringify(adapter)};
 ${record ? `import evaluation from ${JSON.stringify(record)} with { type: "json" };` : ""}
+const without = (roles: string[]) => roles.filter((role) => role !== "reviewer");
 export default {
   ...example,
+  // The HTTP reviewer is no hosted one: no reviewer role.
+  platform: {
+    ...example.platform,
+    config: {
+      ...example.platform.config,
+      roles: without(example.platform.config.roles),
+      split: without(example.platform.config.split),
+    },
+  },
   reviewers: {
     planreview: httpReviewer({
       url: ${JSON.stringify(REVIEWER_URL)},

@@ -81,6 +81,12 @@ export const selectionConfigSchema = z
         message:
           "auth: signature signs with the deployment's signer: no HMAC key here",
       });
+    if (value.verdictKeys === undefined)
+      ctx.addIssue({
+        code: "custom",
+        path: ["verdictKeys"],
+        message: "is required: the reviewer's public keys",
+      });
   });
 export type SelectionConfig = z.input<typeof selectionConfigSchema>;
 

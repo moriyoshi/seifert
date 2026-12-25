@@ -102,7 +102,7 @@ export function deploymentIssues(
     issues.push({
       path: "platform.config.roles",
       message:
-        "The standalone platform does not serve the reviewer role (a hosted reviewer, S11b); name an endpoint in reviewers with reviewer-http",
+        "The standalone platform hosts no reviewer function: run the reference reviewer with seifert reviewer serve and name its endpoint in reviewers with reviewer-http",
     });
   const serving = parsed.data.roles.includes("dashboard");
   if (serving !== (parsed.data.dashboard !== undefined))

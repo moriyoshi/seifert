@@ -114,6 +114,18 @@
         "packages/adapters/executor-lambda/src/deployment.ts"
       ],
       "@moriyoshi/seifert-runner": ["packages/runner/src/index.ts"],
+      "@moriyoshi/seifert-reference-reviewer": [
+        "packages/reference-reviewer/src/index.ts"
+      ],
+      "@moriyoshi/seifert-reference-reviewer/lambda": [
+        "packages/reference-reviewer/src/lambda.ts"
+      ],
+      "@moriyoshi/seifert-reference-reviewer/http": [
+        "packages/reference-reviewer/src/http.ts"
+      ],
+      "@moriyoshi/seifert-reference-reviewer/claude-cli": [
+        "packages/reference-reviewer/src/claude-cli.ts"
+      ],
       "@moriyoshi/seifert-orchestrator-inprocess": [
         "packages/adapters/orchestrator-inprocess/src/index.ts"
       ],

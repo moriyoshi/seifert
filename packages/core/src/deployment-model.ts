@@ -37,9 +37,9 @@ export const PORT_KINDS: readonly PortKind[] = [
 /**
  * `steps` is the step handlers the job workflow invokes (the workflow engine itself is the
  * `orchestrator` port's resource), `runner` is the job program the executors start, and `reviewer`
- * is a managed AI reviewer function the deployment hosts itself (TODO(S11b): the reference
- * reviewer; S11a's `reviewers` slot calls existing functions and endpoints, and the platforms
- * refuse this role until then).
+ * hosts the reference reviewer (S11b): on the aws platform one function per `reviewer-lambda`
+ * selection with a `reference` block; the standalone platform refuses it (`seifert reviewer serve`
+ * is its development server).
  */
 export type FunctionRole =
   | "api"
@@ -474,7 +474,12 @@ export interface InfraDescriptor<
   S extends object = Record<string, unknown>,
 > {
   module: ModuleDescriptor;
-  inputs(config: C, deployment: DeploymentView<S>): Record<string, InfraValue>;
+  /** `selection.path` is the selection's own path (`reviewer-planreview`), for names it derives. */
+  inputs(
+    config: C,
+    deployment: DeploymentView<S>,
+    selection?: { path: string },
+  ): Record<string, InfraValue>;
   bindings: Binding[];
   /** A null policy means the capability needs no IAM policy on this adapter. */
   capabilities: Record<string, Record<string, OutputRef | null>>;

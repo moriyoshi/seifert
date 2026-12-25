@@ -24,6 +24,7 @@ export * from "./preconditions.js";
 export * from "./principal.js";
 export * from "./provider-allowlist.js";
 export * from "./provisioner-exclusion.js";
+export * from "./reference-reviewer.js";
 export * from "./review-bundle.js";
 export * from "./review-protocol.js";
 export * from "./reviewer.js";

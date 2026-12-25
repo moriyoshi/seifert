@@ -3,6 +3,10 @@ import { approvalPolicySchema } from "./approval-policy.js";
 import { evaluateApproval } from "./approvals.js";
 import { canonicalIdOf } from "./principal.js";
 import {
+  REFERENCE_SYSTEM_PROMPT,
+  referenceReviewerSchema,
+} from "./reference-reviewer.js";
+import {
   buildReviewBundle,
   MIN_REVIEW_BUNDLE_BYTES,
   REVIEW_BUNDLE_FORMAT,
@@ -368,6 +372,53 @@ describe("the evaluation gate", () => {
     expect(
       evaluationIssue(record(), { ...current, evalSet: undefined }),
     ).toMatch(/could not be read/);
+  });
+  it("never counts a record made with a test-only backend (S11b)", () => {
+    expect(evaluationIssue(record({ testOnly: true }), current)).toMatch(
+      /test-only backend \(claude-cli\) and never counts/,
+    );
+  });
+  it("digests a reference reviewer's model settings, prompt and backend (S11b)", async () => {
+    const config = (reference: Record<string, unknown>) => ({
+      auth: "signature",
+      timeoutSec: 900,
+      reference: referenceReviewerSchema.parse(reference),
+    });
+    const base = await reviewerConfigDigest(
+      "reviewer-lambda",
+      config({ backend: "anthropic" }),
+    );
+    // The defaults are part of the configuration: stating them changes nothing.
+    expect(
+      await reviewerConfigDigest(
+        "reviewer-lambda",
+        config({
+          backend: "anthropic",
+          model: "claude-opus-5-5",
+          effort: "high",
+          maxTokens: 16000,
+          fallbacks: false,
+        }),
+      ),
+    ).toBe(base);
+    for (const other of [
+      { backend: "anthropic", fallbacks: true },
+      { backend: "anthropic", effort: "medium" },
+      { backend: "anthropic", model: "claude-sonnet-5-5" },
+      { backend: "claude-cli" },
+    ])
+      expect(
+        await reviewerConfigDigest("reviewer-lambda", config(other)),
+      ).not.toBe(base);
+    // Without a reference block the prompt is not part of it.
+    expect(
+      await reviewerConfigDigest("reviewer-lambda", {
+        auth: "signature",
+        timeoutSec: 900,
+      }),
+    ).not.toBe(base);
+    expect(REFERENCE_SYSTEM_PROMPT).toMatch(/untrusted/);
+    expect(REFERENCE_SYSTEM_PROMPT).not.toMatch(/\d{4}-\d{2}-\d{2}/);
   });
   it("digests the reviewer's configuration without its record", async () => {
     const a = await reviewerConfigDigest("reviewer-http", {

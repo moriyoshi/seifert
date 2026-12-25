@@ -34,8 +34,9 @@ const deployment: DeploymentConfig = {
     dashboard_oidc_client_secret: { type: "string", sensitive: true },
   },
   platform: awsPlatform({
-    roles: ["api", "steps", "runner", "dashboard"],
-    split: ["api", "dashboard"],
+    // `reviewer` hosts the reference reviewer below (S11b): its own function and role.
+    roles: ["api", "steps", "runner", "dashboard", "reviewer"],
+    split: ["api", "dashboard", "reviewer"],
     http: ["api", "dashboard"],
     dashboard: {
       alb: {
@@ -88,31 +89,34 @@ const deployment: DeploymentConfig = {
   // Signs Seifert's requests to managed reviewers (S11a, `auth: signature`): a KMS key whose
   // public half the api serves at GET /v1/keys for the reviewers to verify.
   signer: awsKmsSigner(),
-  // A managed AI reviewer (S11a): the stack registry's `ai-review` obligation names it, so it is
-  // asked for a verdict whenever that obligation's stage opens. Seifert invokes the function
-  // asynchronously with a signed request; the function delivers its verdict, signed with its own
-  // key (whose public half is `verdictKeys`), to the API within `timeoutSec`. It counts only once
-  // evaluated: until `seifert reviewer eval --deployment deployment.ts --reviewer planreview
-  // --signer-key-id <the signer's key> --out planreview.evaluation.json` has passed and its record
-  // is set as `evaluation` here (import the JSON file), `seifert validate` and `seifert infra
-  // generate` refuse the registry at reviewers.planreview.config.evaluation. The function and its
-  // key pair are yours (S11b adds a reference reviewer); replace the example key.
+  // A managed AI reviewer (S11a), here Seifert's reference reviewer hosted by the deployment
+  // (S11b): `reference` makes the `reviewer-lambda` module create its verdict key (KMS, ES256: the
+  // public half is the api's key for it, no verdictKeys here) and `lambda-app` its function
+  // (`seifert-example-reviewer-planreview`, built by `seifert build` as functions/reviewer.zip).
+  // The stack registry's `ai-review` obligation names it, so it is asked for a verdict whenever
+  // that obligation's stage opens: Seifert invokes the function asynchronously with a signed
+  // request, the function asks Claude (claude-opus-5-5 at effort high through the Anthropic SDK,
+  // its API key read from the secret below) and delivers its signed verdict to the API. It counts
+  // only once evaluated: until `seifert reviewer eval --deployment deployment.ts --reviewer
+  // planreview --local --out planreview.evaluation.json` (the reference reviewer in this process,
+  // ANTHROPIC_API_KEY from the environment; or the deployed function with --function-arn,
+  // --verdict-keys and --signer-key-id) has passed and its record is set as `evaluation` here
+  // (import the JSON file), `seifert validate` and `seifert infra generate` refuse the registry at
+  // reviewers.planreview.config.evaluation. Create the secret and put the API key in it yourself.
   reviewers: {
     planreview: lambdaReviewer({
-      functionArn:
-        "arn:aws:lambda:ap-northeast-1:111111111111:function:seifert-example-reviewer:live",
-      auth: "signature",
-      verdictKeys: {
-        keys: [
-          {
-            kty: "OKP",
-            crv: "Ed25519",
-            x: "J_QC7MIl6wXbHS_y_XdyGEZBr_fYfRNbpaQRaohlEIo",
-            kid: "example-reviewer-1",
-          },
-        ],
+      reference: {
+        backend: "anthropic",
+        model: "claude-opus-5-5",
+        effort: "high",
+        // A refusal is an abstention: no fallback changes the model that judged the plan.
+        fallbacks: false,
       },
-      timeoutSec: 3600,
+      apiKeySecretArn:
+        "arn:aws:secretsmanager:ap-northeast-1:111111111111:secret:seifert-example/anthropic-api-key-AbCdEf",
+      auth: "signature",
+      // The hosted function runs at most 15 minutes; a review ends (and delivers) before that.
+      timeoutSec: 900,
     }),
   },
   backstopMargin: "10m",

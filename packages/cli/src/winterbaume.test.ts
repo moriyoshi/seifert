@@ -15,6 +15,10 @@ import {
   verifyVerdict,
 } from "@moriyoshi/seifert-core";
 import { managedReviewer } from "@moriyoshi/seifert-platform-aws";
+import {
+  generateVerdictJwk,
+  jwkVerdictKey,
+} from "@moriyoshi/seifert-reference-reviewer";
 import { create as lambdaReviewer } from "@moriyoshi/seifert-reviewer-lambda";
 import { reviewerKeyPair, sampleBundle } from "@moriyoshi/seifert-testing";
 import { build } from "esbuild";
@@ -31,6 +35,11 @@ import { zip } from "./zip.js";
  *   request against Seifert's public keys and the bundle's digest, signs a verdict with its own
  *   Ed25519 key and POSTs it to the callback; the verdict is checked as the API checks it.
  * - `reviewer-http` with `auth: hmac`: the key read from Secrets Manager (`GetSecretValue`).
+ * - The reference reviewer (S11b): its Lambda bundle (as `seifert build` makes it) deployed as a
+ *   real function, its Anthropic API key read from Secrets Manager, its model endpoint a loopback
+ *   stub answering a canned Messages response, invoked through `reviewer-lambda`; its signed
+ *   verdict reaches the callback. winterbaume's KMS `Sign` returns no ECDSA signature, so the
+ *   verdict key is a JWK here (`SEIFERT_REVIEWER_VERDICT_JWK`), not KMS.
  */
 const ENDPOINT = process.env.SEIFERT_TEST_WINTERBAUME;
 const REGION = "ap-northeast-1";
@@ -268,6 +277,157 @@ describe.skipIf(!ENDPOINT)(
         callback.close();
       }
     }, 180_000);
+
+    it("runs the reference reviewer as a real function: API key from Secrets Manager, a stubbed model, a signed verdict at the callback", async () => {
+      const seifert = await generateSeifertKeyPair();
+      const verdictJwk = await generateVerdictJwk();
+      const verdictKey = await jwkVerdictKey(verdictJwk);
+      // The reviewer's Lambda bundle, as `seifert build` makes it.
+      const dir = await mkdtemp(join(tmpdir(), "seifert-wb-ref-"));
+      scratch.push(dir);
+      const out = join(dir, "index.mjs");
+      await build({
+        stdin: {
+          contents: `export { handler } from "@moriyoshi/seifert-reference-reviewer/lambda";`,
+          resolveDir: import.meta.dirname,
+          loader: "ts",
+        },
+        bundle: true,
+        platform: "node",
+        format: "esm",
+        target: "node22",
+        conditions: ["development"],
+        outfile: out,
+        logLevel: "error",
+      });
+      const apiKey = `sk-test-${crypto.randomUUID()}`;
+      const secret = await aws(
+        "secretsmanager",
+        "/",
+        { Name: `seifert-anthropic-${Date.now()}`, SecretString: apiKey },
+        "secretsmanager.CreateSecret",
+      );
+      // The model: a loopback stub answering one canned Messages response.
+      const asked: { auth: string; body: Record<string, unknown> }[] = [];
+      const model = createServer((request, response) => {
+        let body = "";
+        request.on("data", (chunk) => {
+          body += chunk;
+        });
+        request.on("end", () => {
+          asked.push({
+            auth: String(
+              request.headers.authorization ?? request.headers["x-api-key"],
+            ),
+            body: JSON.parse(body) as Record<string, unknown>,
+          });
+          response.writeHead(200, { "content-type": "application/json" }).end(
+            JSON.stringify({
+              id: "msg_wb",
+              type: "message",
+              role: "assistant",
+              model: "claude-opus-5-5",
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    decision: "approve",
+                    risk: "low",
+                    rationale: "A log bucket is added (stubbed model).",
+                    findings: [],
+                  }),
+                },
+              ],
+              stop_reason: "end_turn",
+              stop_sequence: null,
+              stop_details: null,
+              usage: { input_tokens: 1, output_tokens: 1 },
+            }),
+          );
+        });
+      });
+      await new Promise<void>((resolve) =>
+        model.listen(0, "127.0.0.1", resolve),
+      );
+      const modelUrl = `http://127.0.0.1:${(model.address() as AddressInfo).port}`;
+      const created = await aws("lambda", "/2015-03-31/functions", {
+        FunctionName: `seifert-reference-${Date.now()}`,
+        Runtime: "nodejs22.x",
+        Architectures: ["arm64"],
+        Handler: "index.handler",
+        Role: "arn:aws:iam::123456789012:role/reviewer",
+        Timeout: 120,
+        Code: {
+          ZipFile: Buffer.from(
+            zip([
+              { name: "index.mjs", data: new Uint8Array(await readFile(out)) },
+            ]),
+          ).toString("base64"),
+        },
+        Environment: {
+          Variables: {
+            SEIFERT_REVIEWER_NAME: "planreview",
+            SEIFERT_REVIEWER_REFERENCE: JSON.stringify({
+              backend: "anthropic",
+            }),
+            SEIFERT_REVIEWER_REQUEST_JWKS: JSON.stringify(seifert.publicJwks),
+            SEIFERT_REVIEWER_VERDICT_JWK: verdictJwk,
+            SEIFERT_REVIEWER_API_KEY_SECRET_ARN: String(secret.ARN),
+            SEIFERT_REVIEWER_MODEL_BASE_URL: modelUrl,
+            SEIFERT_REVIEWER_AWS_ENDPOINT: ENDPOINT as string,
+            AWS_REGION: REGION,
+          },
+        },
+      });
+      const callback = await receiver();
+      try {
+        const reviewer = lambdaReviewer(
+          {
+            functionArn: String(created.FunctionArn),
+            endpoint: ENDPOINT as string,
+          },
+          {
+            auth: {
+              kind: "signature",
+              signer: await createJwkTokenSigner(seifert.privateJwk),
+            },
+            credentials,
+          },
+        );
+        const bundle = JSON.stringify(sampleBundle());
+        const claims = await claimsFor(
+          bundle,
+          `${callback.origin}/v1/plans/plan-wb-1/reviews/planreview`,
+        );
+        const arrived = callback.next(150_000);
+        expect(await deliverReview(reviewer, { claims, bundle })).toEqual({
+          accepted: true,
+        });
+        await arrived;
+        const outcome = await verifyVerdict(callback.verdicts[0]?.verdict, {
+          keys: { keys: [verdictKey.publicKey] },
+          expected: claims,
+          now: Date.now(),
+          requestedAt: claims.iat * 1000,
+          expiresAt: claims.exp * 1000,
+        });
+        expect(outcome.abstain).toBeUndefined();
+        expect(outcome.verdict).toMatchObject({
+          decision: "approve",
+          rationale: "A log bucket is added (stubbed model).",
+        });
+        // The model was asked once, with the key from Secrets Manager and the bundle as sent.
+        expect(asked).toHaveLength(1);
+        expect(asked[0]?.auth).toMatch(new RegExp(`${apiKey}$`));
+        expect(asked[0]?.body.messages).toEqual([
+          { role: "user", content: [{ type: "text", text: bundle }] },
+        ]);
+        expect(asked[0]?.body.output_config).toMatchObject({ effort: "high" });
+      } finally {
+        callback.close();
+        model.close();
+      }
+    }, 240_000);
 
     it("reads reviewer-http's HMAC key from Secrets Manager and MACs its request with it", async () => {
       const key = Buffer.from(crypto.getRandomValues(new Uint8Array(32)));

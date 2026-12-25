@@ -218,6 +218,16 @@ async function uiEntries(): Promise<{ name: string; data: Uint8Array }[]> {
 const HANDLERS: Record<string, string> = {
   aws: "@moriyoshi/seifert-platform-aws/handler",
 };
+/** The reviewer role's function (S11b): the reference reviewer's Lambda handler, its own bundle. */
+const REVIEWER_HANDLER = "@moriyoshi/seifert-reference-reviewer/lambda";
+/** The functions that serve the reviewer role. */
+function reviewerFunctions(deployment: DeploymentConfig): Set<string> {
+  return new Set(
+    deriveDeployment(deployment)
+      .functions.filter((fn) => fn.roles.includes("reviewer"))
+      .map((fn) => fn.id),
+  );
+}
 
 async function bundle(entry: string, outfile: string): Promise<void> {
   await esbuild({
@@ -313,12 +323,27 @@ export async function build(
     await mkdir(join(out, "functions"), { recursive: true });
     const dashboards = dashboardFunctions(deployment);
     const ui = dashboards.size ? await uiEntries() : [];
+    const reviewers = reviewerFunctions(deployment);
+    let reviewerCode: Uint8Array | undefined;
+    if (reviewers.size) {
+      // Its own bundle: the SDK and the model call never enter the control plane's, and the
+      // test-only claude-cli backend is not imported by this entry.
+      const reviewerFile = join(scratch, "reviewer.mjs");
+      await bundle(
+        `export { handler } from ${JSON.stringify(REVIEWER_HANDLER)};`,
+        reviewerFile,
+      );
+      reviewerCode = await readFile(reviewerFile);
+    }
     for (const id of bundledFunctions(deployment)) {
       const path = join(out, "functions", `${id}.zip`);
       await writeFile(
         path,
         zip([
-          { name: "index.mjs", data: code },
+          {
+            name: "index.mjs",
+            data: reviewers.has(id) ? (reviewerCode as Uint8Array) : code,
+          },
           ...(dashboards.has(id) ? ui : []),
         ]),
       );

@@ -17,12 +17,29 @@ export {
 } from "./deployment.js";
 export { LambdaReviewer } from "./reviewer.js";
 
-/** The runtime config: the function, and optionally an endpoint origin. */
-export const configSchema = z.strictObject({
-  functionArn: z.string().regex(FUNCTION_ARN, "must be a Lambda function ARN"),
-  endpoint: z.url().optional(),
-  requestTimeoutMs: z.number().int().min(1000).max(300_000).optional(),
-});
+/**
+ * The runtime config: the function by ARN, or by name in the caller's region (a hosted reference
+ * reviewer, S11b, which the deployment creates in its own account and region), and optionally an
+ * endpoint origin.
+ */
+export const configSchema = z
+  .strictObject({
+    functionArn: z
+      .string()
+      .regex(FUNCTION_ARN, "must be a Lambda function ARN")
+      .optional(),
+    functionName: z
+      .string()
+      .regex(/^[A-Za-z0-9_-]{1,64}$/, "must be a Lambda function name")
+      .optional(),
+    endpoint: z.url().optional(),
+    requestTimeoutMs: z.number().int().min(1000).max(300_000).optional(),
+  })
+  .refine(
+    (value) =>
+      (value.functionArn === undefined) !== (value.functionName === undefined),
+    { message: "give functionArn or functionName" },
+  );
 export type Config = z.input<typeof configSchema>;
 export interface Bindings {
   /** The deployment's signer (`auth: signature`) or the shared key (`auth: hmac`). */
@@ -38,14 +55,18 @@ export interface Bindings {
 /** The Lambda `Reviewer`: a signed asynchronous `Invoke`, no AWS SDK. */
 export function create(config: Config, bindings: Bindings): Reviewer {
   const parsed = configSchema.parse(config);
-  const region = FUNCTION_ARN.exec(parsed.functionArn)?.[1] as string;
   const env = bindings.environment ?? {};
+  const region = parsed.functionArn
+    ? (FUNCTION_ARN.exec(parsed.functionArn)?.[1] as string)
+    : (env.AWS_REGION ?? env.AWS_DEFAULT_REGION);
+  if (!region)
+    throw new Error("reviewer-lambda: a function by name needs AWS_REGION");
   return new LambdaReviewer({
     region,
     endpoint: (
       parsed.endpoint ?? `https://lambda.${region}.amazonaws.com`
     ).replace(/\/+$/, ""),
-    functionArn: parsed.functionArn,
+    functionArn: (parsed.functionArn ?? parsed.functionName) as string,
     auth: bindings.auth,
     ...(parsed.requestTimeoutMs
       ? { requestTimeoutMs: parsed.requestTimeoutMs }

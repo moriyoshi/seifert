@@ -32,8 +32,11 @@ Forked so far:
   (errtraq's triggers, bootstrap, image functions, URLs, auth, UI and ALB inputs removed, the registry object and
   the HTTP API added) and its test suite rewritten, and in S10 `alb-lambda-target` was adapted to the dashboard
   (`/api/*`, the `seifert-<name>` cookie, `session_timeout`) and `lambda-app` gained its `dashboard_alb` input;
+  in S11b `lambda-app` gained its hosted `reviewers` (through Seifert's own `reference-reviewer` module);
   errtraq's `static-site` was forked in S0 and removed in S10 (the dashboard function serves its own assets),
   keeping their provenance headers
+- `infra/modules/aws/reviewer-lambda/main.tf` (S11b): the public key's JWK extraction, copied from
+  `kms-signing-key` (from errtraq's `infra/modules/aws/kms-signing-key/main.tf`)
 - `packages/adapters/store-dynamodb/src/errors.ts` (from `packages/adapters/store-dynamodb/src/errors.ts`),
   `client.ts` (the endpoint check and request mapping of `runtime.ts`, the item size check of
   `repository-base.ts`) and `contract.emulated.test.ts` (adapted from the same file and

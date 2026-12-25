@@ -1,0 +1,44 @@
+{
+  "name": "@moriyoshi/seifert-reference-reviewer",
+  "version": "0.0.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "development": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./lambda": {
+      "development": "./src/lambda.ts",
+      "types": "./dist/lambda.d.ts",
+      "import": "./dist/lambda.js"
+    },
+    "./http": {
+      "development": "./src/http.ts",
+      "types": "./dist/http.d.ts",
+      "import": "./dist/http.js"
+    },
+    "./claude-cli": {
+      "development": "./src/claude-cli.ts",
+      "types": "./dist/claude-cli.d.ts",
+      "import": "./dist/claude-cli.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": "^22.18.0 || >=23.6.0"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "1.20.0",
+    "@moriyoshi/seifert-aws-signing": "workspace:*",
+    "@moriyoshi/seifert-core": "workspace:*",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@moriyoshi/seifert-testing": "workspace:*"
+  }
+}

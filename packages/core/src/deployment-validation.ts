@@ -1568,7 +1568,9 @@ function inspect(input: unknown): {
     );
     checkValue(sel.config, path, `${path}.config`, true, new Set(), true);
     try {
-      const inputs = sel.existing ? {} : sel.infra.inputs(sel.config, view);
+      const inputs = sel.existing
+        ? {}
+        : sel.infra.inputs(sel.config, view, { path });
       if (!inputs || typeof inputs !== "object" || Array.isArray(inputs))
         fail(`${path}.infra.inputs`, "Expected an input record");
       else if (excessiveDepth(inputs, `${path}.infra.inputs`) !== undefined)

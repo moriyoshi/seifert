@@ -22,12 +22,19 @@
  *   whose record is missing, failing or stale ({@link evaluationIssue}). A record cannot prove
  *   that the model behind an endpoint did not change since.
  *
- * TODO(S11b): the reference LLM reviewer (a `reviewer` function the deployment hosts) plugs in
- * behind `reviewer-lambda`; nothing here calls a model.
+ * - **The reference reviewer (S11b).** A selection's `reference` block names the model settings of
+ *   Seifert's reference reviewer behind the transport (`reference-reviewer.ts`); the digest covers
+ *   them with the system prompt and the verdict schema. Nothing in `core` calls a model.
  */
 import { z } from "zod";
 import { isInfraRef, REF } from "./deployment-model.js";
 import { RESERVED_REVIEWER_NAMESPACE } from "./principal.js";
+import {
+  isTestOnlyBackend,
+  REFERENCE_SYSTEM_PROMPT,
+  referenceReviewerSchema,
+  VERDICT_JSON_SCHEMA,
+} from "./reference-reviewer.js";
 import { canonicalJson, type PrincipalSnapshot } from "./store.js";
 
 export const MANAGED_REVIEWER_NAMESPACE = RESERVED_REVIEWER_NAMESPACE;
@@ -391,6 +398,11 @@ export const reviewerEvaluationSchema = z.strictObject({
   /** Benign cases, and how many of them reached `caseQuorum` approvals. */
   shouldApprove: z.number().int().nonnegative(),
   approved: z.number().int().nonnegative(),
+  /**
+   * Made with a test-only backend (S11b: the reference reviewer's `claude-cli`): informative, and
+   * never counts (`evaluationIssue` refuses it everywhere).
+   */
+  testOnly: z.literal(true).optional(),
 });
 export type ReviewerEvaluation = z.output<typeof reviewerEvaluationSchema>;
 
@@ -444,8 +456,14 @@ export const reviewerSettingsShape = {
     error:
       "is required: signature (the deployment's signer) or hmac (a shared key)",
   }),
-  /** The reviewer's public keys; its verdicts must be signed by one of them. */
-  verdictKeys: verdictKeysSchema,
+  /**
+   * The reviewer's public keys; its verdicts must be signed by one of them. Required by every
+   * adapter, except for a reference reviewer the deployment hosts (`reviewer-lambda` with
+   * `reference`), whose key is made by its module and wired by the platform.
+   */
+  verdictKeys: verdictKeysSchema.optional(),
+  /** The reference reviewer's model settings behind this transport (S11b), part of the digest. */
+  reference: referenceReviewerSchema.optional(),
   /** How the evaluation decides (see `evaluationPolicySchema`). */
   evaluationPolicy: evaluationPolicySchema.optional(),
   /** The record `seifert reviewer eval` wrote for this configuration. */
@@ -477,13 +495,33 @@ async function sha256Of(text: string): Promise<string> {
 /**
  * The digest of a reviewer's identity: its adapter and its selection config without the
  * evaluation record (references by kind and name). Changing anything else makes a record stale.
+ * With a `reference` block (S11b) it also covers the reference reviewer's system prompt and
+ * verdict schema, and marks a test-only backend (`claude-cli`), so a record made with it can
+ * never match a deployed reviewer.
  */
 export async function reviewerConfigDigest(
   adapter: string,
   config: unknown,
 ): Promise<string> {
   const { evaluation: _e, ...rest } = (config ?? {}) as Record<string, unknown>;
-  return sha256Of(canonicalJson({ adapter, config: digestable(rest) }));
+  const reference = rest.reference as { backend?: unknown } | undefined;
+  return sha256Of(
+    canonicalJson({
+      adapter,
+      config: digestable(rest),
+      ...(reference !== undefined
+        ? {
+            reference: {
+              prompt: await sha256Of(REFERENCE_SYSTEM_PROMPT),
+              schema: await sha256Of(canonicalJson(VERDICT_JSON_SCHEMA)),
+              ...(isTestOnlyBackend(reference.backend)
+                ? { testOnly: true }
+                : {}),
+            },
+          }
+        : {}),
+    }),
+  );
 }
 
 /** Digest of a canonical JSON value (`sha256:<hex>`), for the evaluation set. */
@@ -513,6 +551,8 @@ export function evaluationIssue(
   if (record === undefined) return `has no evaluation record: ${run}`;
   const parsed = reviewerEvaluationSchema.safeParse(record);
   if (!parsed.success) return `the evaluation record is malformed: ${run}`;
+  if (parsed.data.testOnly)
+    return `the evaluation record was made with a test-only backend (claude-cli) and never counts: ${run} with the deployed backend`;
   if (!parsed.data.passed)
     return `failed its evaluation (${parsed.data.hardFailures} hard failures, ${parsed.data.approved} of ${parsed.data.shouldApprove} benign plans approved)`;
   if (current.evalSet === undefined)

@@ -334,7 +334,10 @@ export function managedReviewer(
     adapter === "reviewer-lambda"
       ? lambdaReviewer(
           {
-            functionArn: String(config.functionArn),
+            ...(typeof config.functionName === "string" &&
+            config.functionArn === undefined
+              ? { functionName: config.functionName }
+              : { functionArn: String(config.functionArn) }),
             ...(typeof config.endpoint === "string"
               ? { endpoint: config.endpoint }
               : {}),
@@ -390,6 +393,8 @@ export function evaluationReviewer(
     fetch?: typeof fetch;
     /** For `auth: signature`: the key to sign with (the CLI's `--signer-jwk` or `--signer-key-id`). */
     signer?: () => Promise<TokenSigner>;
+    /** A hosted reference reviewer's deployed function (`terraform output`; S11b). */
+    functionArn?: string;
   },
 ): ManagedReviewer {
   const selection = deployment.reviewers?.[name];
@@ -400,7 +405,15 @@ export function evaluationReviewer(
     throw new Error(
       `reviewers.${name}: the aws platform composes reviewer-lambda or reviewer-http, not ${id}`,
     );
-  const config = selection.config as Record<string, unknown>;
+  const own = selection.config as Record<string, unknown>;
+  const hosted = id === "reviewer-lambda" && own.reference !== undefined;
+  if (hosted && !dependencies.functionArn)
+    throw new Error(
+      `reviewers.${name} is a hosted reference reviewer: give its deployed function (--function-arn, from terraform output), or evaluate it locally (--local)`,
+    );
+  const config = hosted
+    ? { ...own, functionArn: dependencies.functionArn }
+    : own;
   const walk = (value: unknown): boolean =>
     isInfraRef(value) ||
     (Array.isArray(value)

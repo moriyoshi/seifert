@@ -87,6 +87,9 @@
     },
     {
       "path": "./packages/adapters/reviewer-lambda"
+    },
+    {
+      "path": "./packages/reference-reviewer"
     }
   ]
 }

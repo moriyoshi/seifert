@@ -30,6 +30,7 @@ function generated() {
       api: "functions/api.zip",
       dashboard: "functions/dashboard.zip",
       shared: "functions/shared.zip",
+      reviewer: "functions/reviewer.zip",
       registry: "registry.json",
     },
   });
@@ -290,26 +291,23 @@ describe("the aws platform", () => {
       json_environment: Record<string, Record<string, unknown>>;
       functions: Record<string, { policies: string[] }>;
     };
+    // The example's reviewer is hosted (S11b): steps invokes it by name in its own region.
     expect(platform.json_environment.shared?.SEIFERT_REVIEWERS).toEqual({
       planreview: {
         adapter: "reviewer-lambda",
         config: {
-          functionArn:
-            "arn:aws:lambda:ap-northeast-1:111111111111:function:seifert-example-reviewer:live",
+          functionName: "seifert-example-reviewer-planreview",
           auth: "signature",
-          timeoutSec: 3600,
+          timeoutSec: 900,
         },
       },
     });
     expect(platform.json_environment.api).not.toHaveProperty(
       "SEIFERT_REVIEWERS",
     );
-    // The api checks verdicts against the reviewer's keys and serves the signer's.
+    // The api checks verdicts against the reviewer's KMS key and serves the signer's.
     expect(platform.json_environment.api?.SEIFERT_REVIEWER_KEYS).toEqual({
-      planreview: example.reviewers?.planreview?.config
-        ? (example.reviewers.planreview.config as { verdictKeys: unknown })
-            .verdictKeys
-        : undefined,
+      planreview: "${module.reviewer-planreview.verdict_jwks}",
     });
     expect(platform.json_environment.api?.SEIFERT_SIGNER_JWKS).toBe(
       "${module.signer.public_jwks}",
@@ -318,10 +316,6 @@ describe("the aws platform", () => {
     expect(platform.functions.shared?.policies).toContain(
       `\${module.signer.policies["sign"]["primary"]}`,
     );
-    expect(main.module["reviewer-planreview"]).toMatchObject({
-      function_arn:
-        "arn:aws:lambda:ap-northeast-1:111111111111:function:seifert-example-reviewer:live",
-    });
     expect(platform.functions.shared?.policies).toContain(
       `\${module.reviewer-planreview.policies["invoke"]["primary"]}`,
     );
@@ -331,6 +325,109 @@ describe("the aws platform", () => {
       );
   });
 
+  it("hosts the reference reviewer as its own function with its own key and policy (S11b)", () => {
+    const main = generated();
+    expect(main.module["reviewer-planreview"]).toMatchObject({
+      hosted: {
+        function_name: "seifert-example-reviewer-planreview",
+        backend: "anthropic",
+        api_key_secret_arn:
+          "arn:aws:secretsmanager:ap-northeast-1:111111111111:secret:seifert-example/anthropic-api-key-AbCdEf",
+      },
+    });
+    expect(main.module["reviewer-planreview"]).not.toHaveProperty(
+      "function_arn",
+    );
+    const platform = main.module.platform as {
+      functions: Record<string, unknown>;
+      reviewers: Record<string, Record<string, unknown>>;
+      reviewer_json_environment: Record<string, Record<string, unknown>>;
+    };
+    // Not a control-plane function.
+    expect(Object.keys(platform.functions)).not.toContain("reviewer");
+    expect(platform.reviewers).toEqual({
+      planreview: {
+        function_name: "seifert-example-reviewer-planreview",
+        artifact: "functions/reviewer.zip",
+        memory_mb: 512,
+        timeout_sec: 900,
+        architecture: "arm64",
+        environment: {
+          SEIFERT_REVIEWER_NAME: "planreview",
+          SEIFERT_REVIEWER_KMS_KEY_ID:
+            "${module.reviewer-planreview.verdict_key_arn}",
+          SEIFERT_REVIEWER_API_KEY_SECRET_ARN:
+            "arn:aws:secretsmanager:ap-northeast-1:111111111111:secret:seifert-example/anthropic-api-key-AbCdEf",
+        },
+        policy: "${module.reviewer-planreview.function_policy}",
+      },
+    });
+    expect(platform.reviewer_json_environment.planreview).toEqual({
+      SEIFERT_REVIEWER_REFERENCE: {
+        backend: "anthropic",
+        model: "claude-opus-5-5",
+        effort: "high",
+        maxTokens: 16000,
+        fallbacks: false,
+      },
+      SEIFERT_REVIEWER_REQUEST_JWKS: "${module.signer.public_jwks}",
+    });
+  });
+
+  it("refuses the test-only backend, a hosted reviewer without the role, the role without one, and a review longer than the function (S11b)", async () => {
+    const { lambdaReviewer } = await import(
+      "@moriyoshi/seifert-reviewer-lambda/deployment"
+    );
+    const hosted = (reference: Record<string, unknown>, extra = {}) =>
+      lambdaReviewer({
+        reference: reference as never,
+        auth: "signature",
+        timeoutSec: 900,
+        ...extra,
+      });
+    const v = clone();
+    v.reviewers = { planreview: hosted({ backend: "claude-cli" }) };
+    expect(deploymentIssues(v)).toContainEqual({
+      path: "reviewers.planreview.config.reference.backend",
+      message: expect.stringMatching(/test-only/),
+    });
+    const config = example.platform.config as {
+      roles: string[];
+      split: string[];
+    };
+    const noRole = clone();
+    noRole.platform = {
+      ...example.platform,
+      config: {
+        ...config,
+        roles: config.roles.filter((r) => r !== "reviewer"),
+        split: config.split.filter((r) => r !== "reviewer"),
+      },
+    };
+    expect(deploymentIssues(noRole).map((i) => i.path)).toContain(
+      "reviewers.planreview.config.reference",
+    );
+    const roleOnly = clone();
+    roleOnly.reviewers = {};
+    expect(deploymentIssues(roleOnly).map((i) => i.path)).toContain(
+      "platform.config.roles",
+    );
+    const long = clone();
+    long.reviewers = {
+      planreview: hosted({ backend: "bedrock" }, { timeoutSec: 3600 }),
+    };
+    expect(deploymentIssues(long)).toContainEqual({
+      path: "reviewers.planreview.config.timeoutSec",
+      message: expect.stringMatching(/900/),
+    });
+    expect(() =>
+      lambdaReviewer({
+        reference: { backend: "anthropic" },
+        auth: "signature",
+      }),
+    ).toThrow(/apiKeySecretArn/);
+  });
+
   it("refuses a runtime HMAC key, signed requests without a signer, and other reviewers", async () => {
     const { httpReviewer } = await import(
       "@moriyoshi/seifert-reviewer-http/deployment"
@@ -338,7 +435,15 @@ describe("the aws platform", () => {
     const { env } = await import("@moriyoshi/seifert-core");
     const planreview = example.reviewers?.planreview;
     if (!planreview) throw new Error("the example names planreview");
-    const keys = (planreview.config as { verdictKeys: never }).verdictKeys;
+    const keys = {
+      keys: [
+        {
+          kty: "OKP" as const,
+          crv: "Ed25519" as const,
+          x: "J_QC7MIl6wXbHS_y_XdyGEZBr_fYfRNbpaQRaohlEIo",
+        },
+      ],
+    };
     const v = clone();
     v.reviewers = {
       local: httpReviewer({

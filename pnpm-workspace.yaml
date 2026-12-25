@@ -8,3 +8,7 @@ allowBuilds:
   esbuild: true
 # Do not resolve versions published less than a day ago (supply-chain hardening; minutes).
 minimumReleaseAge: 1440
+# Transitive versions held at a release at least two weeks old when it was added (S11b:
+# @anthropic-ai/sdk -> json-schema-to-ts -> @babel/runtime).
+overrides:
+  '@babel/runtime': 7.29.17

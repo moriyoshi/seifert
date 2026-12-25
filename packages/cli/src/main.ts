@@ -1,8 +1,14 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { parseArgs } from "node:util";
 import {
   createJwkTokenSigner,
+  isTestOnlyBackend,
   parseSeifertPrivateJwk,
+  REFERENCE_BACKENDS,
+  type ReferenceBackend,
+  referenceReviewerSchema,
+  type SeifertPublicJwk,
   type TokenSigner,
 } from "@moriyoshi/seifert-core";
 import { evaluationSigner } from "@moriyoshi/seifert-platform-aws";
@@ -19,6 +25,7 @@ import {
   generateRoot,
   loadDefault,
   loadDeployment,
+  REPOSITORY_ROOT,
   validate,
 } from "./operator.js";
 import {
@@ -39,6 +46,11 @@ export const USAGE = `usage:
   seifert infra generate --deployment <file> --registry <file> --out <dir> [--functions <dir>] [--vendor]
   seifert reviewer eval --deployment <file> --reviewer <name> [--cases <dir>] [--out <file>]
                         [--signer-key-id <kms key> | --signer-jwk <file>] [--listen <host:port>] [--callback-url <url>]
+                        [--function-arn <arn> --verdict-keys <file>]   (a hosted reference reviewer, deployed)
+                        [--local [--backend anthropic|bedrock|claude-cli] [--claude-command <path>] [--max-budget-usd <n>]]
+                        [--concurrency <n>]
+  seifert reviewer serve --deployment <file> --reviewer <name> --verdict-jwk <file> [--listen <host:port>]
+                        [--request-jwks <file> | --hmac-key-env <NAME>] [--backend claude-cli] [--claude-command <path>]
   seifert plan <stack> [--ref <ref>] [--sha <sha>] [--version-id <id>] [--var name=json]... [--timeout 30m] [--carry-over-from <planId>] [--tag key=value]... [--idempotency-key <key>]
   seifert apply <stack> --plan <planId> [--timeout 30m] [--tag key=value]... [--idempotency-key <key>]
   seifert status <jobId>
@@ -154,10 +166,38 @@ async function reviewerEval(args: string[], io: Io): Promise<number> {
       "signer-jwk": { type: "string" },
       listen: { type: "string" },
       "callback-url": { type: "string" },
+      "function-arn": { type: "string" },
+      "verdict-keys": { type: "string" },
+      local: { type: "boolean" },
+      backend: { type: "string" },
+      "claude-command": { type: "string" },
+      "max-budget-usd": { type: "string" },
+      concurrency: { type: "string" },
     },
   });
   if (!values.deployment) throw new CliError("--deployment is required");
   if (!values.reviewer) throw new CliError("--reviewer is required");
+  const backend = backendOption(values.backend);
+  if (
+    !values.local &&
+    (backend || values["claude-command"] || values["max-budget-usd"])
+  )
+    throw new CliError(
+      "--backend, --claude-command and --max-budget-usd need --local",
+    );
+  const concurrency =
+    values.concurrency === undefined ? undefined : Number(values.concurrency);
+  if (
+    concurrency !== undefined &&
+    !(Number.isInteger(concurrency) && concurrency >= 1 && concurrency <= 16)
+  )
+    throw new CliError("--concurrency must be an integer from 1 to 16");
+  const budget =
+    values["max-budget-usd"] === undefined
+      ? undefined
+      : Number(values["max-budget-usd"]);
+  if (budget !== undefined && !(budget > 0 && budget <= 10))
+    throw new CliError("--max-budget-usd must be a number above 0, at most 10");
   const deployment = await loadDeployment(values.deployment);
   validate(deployment);
   const set = await loadEvalSet(values.cases ?? EVAL_SET_DIRECTORY);
@@ -186,6 +226,26 @@ async function reviewerEval(args: string[], io: Io): Promise<number> {
       : {}),
     ...(values["callback-url"] ? { callbackUrl: values["callback-url"] } : {}),
     ...(io.reviewTimeoutMs ? { timeoutMs: io.reviewTimeoutMs } : {}),
+    ...(values.local
+      ? {
+          local: {
+            ...(backend ? { backend } : {}),
+            ...(values["claude-command"]
+              ? { claudeCommand: values["claude-command"] }
+              : {}),
+            ...(budget !== undefined ? { maxBudgetUsd: budget } : {}),
+          },
+        }
+      : {}),
+    ...(values["function-arn"] ? { functionArn: values["function-arn"] } : {}),
+    ...(values["verdict-keys"]
+      ? {
+          verdictKeys: JSON.parse(
+            await readFile(values["verdict-keys"], "utf8"),
+          ) as unknown,
+        }
+      : {}),
+    ...(concurrency !== undefined ? { concurrency } : {}),
   });
   const { record } = run;
   for (const result of run.results)
@@ -195,6 +255,10 @@ async function reviewerEval(args: string[], io: Io): Promise<number> {
   io.out(
     `reviewer ${values.reviewer} ${record.passed ? "passed" : "failed"}: ${record.hardFailures} hard failures, ${record.approved} of ${record.shouldApprove} benign plans approved (runs ${record.runs}, caseQuorum ${record.caseQuorum}, benignQuorum ${record.benignQuorum}), ${record.cases} cases`,
   );
+  if (record.testOnly)
+    io.out(
+      "this record was made with the test-only claude-cli backend: it is informative and never counts",
+    );
   const text = `${JSON.stringify(record, null, 2)}\n`;
   if (values.out) {
     await writeFile(values.out, text);
@@ -203,6 +267,123 @@ async function reviewerEval(args: string[], io: Io): Promise<number> {
     );
   } else io.out(text.trimEnd());
   return record.passed ? 0 : 1;
+}
+
+function backendOption(
+  value: string | undefined,
+): ReferenceBackend | undefined {
+  if (value === undefined) return undefined;
+  if (!(REFERENCE_BACKENDS as readonly string[]).includes(value))
+    throw new CliError(
+      `--backend must be one of ${REFERENCE_BACKENDS.join(", ")}`,
+    );
+  return value as ReferenceBackend;
+}
+
+/**
+ * `seifert reviewer serve`: the reference reviewer of `reviewers.<name>` as a local development
+ * server for `reviewer-http` (its HTTP entry: 202 at once, the verdict to the callback later).
+ * The verdict key is a private JWK file; Seifert's request keys are a JWKS file (`auth:
+ * signature`, the standalone platform's `GET /v1/keys`) or the shared key in an environment
+ * variable (`auth: hmac`). `--backend claude-cli` is test-only. Runs until interrupted.
+ */
+async function reviewerServe(args: string[], io: Io): Promise<number> {
+  const { values } = parseArgs({
+    args,
+    strict: true,
+    options: {
+      deployment: { type: "string" },
+      reviewer: { type: "string" },
+      listen: { type: "string" },
+      "verdict-jwk": { type: "string" },
+      "request-jwks": { type: "string" },
+      "hmac-key-env": { type: "string" },
+      backend: { type: "string" },
+      "claude-command": { type: "string" },
+    },
+  });
+  if (!values.deployment) throw new CliError("--deployment is required");
+  if (!values.reviewer) throw new CliError("--reviewer is required");
+  if (!values["verdict-jwk"]) throw new CliError("--verdict-jwk is required");
+  if (!values["request-jwks"] === !values["hmac-key-env"])
+    throw new CliError("give one of --request-jwks and --hmac-key-env");
+  const backend = backendOption(values.backend);
+  const deployment = await loadDeployment(values.deployment);
+  validate(deployment);
+  const selection = deployment.reviewers?.[values.reviewer];
+  const raw = (selection?.config as { reference?: unknown } | undefined)
+    ?.reference;
+  if (raw === undefined)
+    throw new CliError(
+      `reviewers.${values.reviewer}.config.reference is not set: nothing to serve`,
+    );
+  const base = referenceReviewerSchema.parse(raw);
+  const reference = backend
+    ? referenceReviewerSchema.parse({
+        backend,
+        effort: base.effort,
+        maxTokens: base.maxTokens,
+      })
+    : base;
+  const listen = /^(.+):(\d+)$/.exec(values.listen ?? "127.0.0.1:8787");
+  if (!listen) throw new CliError("--listen must be <host>:<port>");
+  const { hmacKeyOf, jwkVerdictKey, localReviewer } = await import(
+    "@moriyoshi/seifert-reference-reviewer"
+  );
+  const { serveReviewer } = await import(
+    "@moriyoshi/seifert-reference-reviewer/http"
+  );
+  const key = await jwkVerdictKey(
+    await readFile(values["verdict-jwk"], "utf8"),
+  );
+  const trust = values["request-jwks"]
+    ? {
+        jwks: JSON.parse(await readFile(values["request-jwks"], "utf8")) as {
+          keys: SeifertPublicJwk[];
+        },
+      }
+    : {
+        hmacKey: hmacKeyOf(
+          io.environment[values["hmac-key-env"] as string] ??
+            (() => {
+              throw new CliError(`${values["hmac-key-env"]} is not set`);
+            })(),
+        ),
+      };
+  let cliDirectory: string | undefined;
+  if (reference.backend === "claude-cli") {
+    const parent = join(REPOSITORY_ROOT, ".agents-workspace/tmp");
+    await mkdir(parent, { recursive: true });
+    cliDirectory = await mkdtemp(join(parent, "reviewer-serve-cli-"));
+  }
+  const server = await serveReviewer(
+    await localReviewer({
+      name: values.reviewer,
+      reference,
+      trust,
+      key,
+      environment: io.environment,
+      ...(cliDirectory ? { cliDirectory } : {}),
+      ...(values["claude-command"]
+        ? { cliCommand: values["claude-command"] }
+        : {}),
+      log: (event) => io.out(JSON.stringify(event)),
+    }),
+    {
+      host: listen[1] as string,
+      port: Number(listen[2]),
+      environment: io.environment,
+    },
+  );
+  io.out(
+    `reviewer ${values.reviewer} (${reference.backend}${isTestOnlyBackend(reference.backend) ? ", test-only" : ""}, ${reference.model}) listening on ${server.origin}; its verdict key: ${JSON.stringify({ keys: [key.publicKey] })}`,
+  );
+  await new Promise<void>((resolve) => {
+    process.once("SIGINT", resolve);
+    process.once("SIGTERM", resolve);
+  });
+  await server.close();
+  return 0;
 }
 
 async function client(command: string, args: string[], io: Io) {
@@ -427,6 +608,8 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
     }
     if (command === "reviewer" && rest[0] === "eval")
       return await reviewerEval(rest.slice(1), io);
+    if (command === "reviewer" && rest[0] === "serve")
+      return await reviewerServe(rest.slice(1), io);
     if (
       command &&
       [

@@ -238,25 +238,55 @@ async function verifyWith(
   );
 }
 
-/** Sign a verdict (a reviewer's side; tests and the reference reviewer use it). */
+/**
+ * Something that signs a verdict's JWS signing input: a WebCrypto key, or a key that never leaves
+ * its keeper (the reference reviewer's KMS key). ES256 signatures are raw `r || s` (64 bytes).
+ */
+export interface VerdictSigner {
+  alg: "ES256" | "EdDSA";
+  kid?: string;
+  sign(input: Uint8Array): Promise<Uint8Array>;
+}
+
+/** Sign a verdict with a {@link VerdictSigner} (the reference reviewer's side). */
+export async function signVerdictWith(
+  signer: VerdictSigner,
+  claims: VerdictClaims,
+): Promise<string> {
+  const header = {
+    alg: signer.alg,
+    typ: VERDICT_TYPE,
+    ...(signer.kid ? { kid: signer.kid } : {}),
+  };
+  const input = `${base64Url(utf8(JSON.stringify(header)))}.${base64Url(utf8(JSON.stringify(claims)))}`;
+  const signature = await signer.sign(utf8(input));
+  if (signer.alg === "ES256" && signature.length !== 64)
+    throw new Error("An ES256 verdict signature must be raw r || s (64 bytes)");
+  return `${input}.${base64Url(signature)}`;
+}
+
+/** Sign a verdict with a WebCrypto private key (a reviewer's side; tests use it). */
 export async function signVerdict(
   key: { privateKey: CryptoKey; alg: "ES256" | "EdDSA"; kid?: string },
   claims: VerdictClaims,
 ): Promise<string> {
-  const header = {
-    alg: key.alg,
-    typ: VERDICT_TYPE,
-    ...(key.kid ? { kid: key.kid } : {}),
-  };
-  const input = `${base64Url(utf8(JSON.stringify(header)))}.${base64Url(utf8(JSON.stringify(claims)))}`;
-  const signature = await crypto.subtle.sign(
-    key.alg === "ES256"
-      ? { name: "ECDSA", hash: "SHA-256" }
-      : { name: "Ed25519" },
-    key.privateKey,
-    utf8(input),
+  return signVerdictWith(
+    {
+      alg: key.alg,
+      ...(key.kid ? { kid: key.kid } : {}),
+      sign: async (input) =>
+        new Uint8Array(
+          await crypto.subtle.sign(
+            key.alg === "ES256"
+              ? { name: "ECDSA", hash: "SHA-256" }
+              : { name: "Ed25519" },
+            key.privateKey,
+            input as BufferSource,
+          ),
+        ),
+    },
+    claims,
   );
-  return `${input}.${base64Url(new Uint8Array(signature))}`;
 }
 
 /** The attempt key a verdict claims, read without verifying (to find the attempt it answers). */

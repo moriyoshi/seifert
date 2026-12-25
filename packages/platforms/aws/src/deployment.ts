@@ -10,10 +10,12 @@ import {
   type InfraValue,
   isEnvRef,
   isInfraRef,
+  isTestOnlyBackend,
   output,
   type PlatformManifest,
   type PlatformSelection,
   parseDuration,
+  REFERENCE_ENV,
   REGISTRY_ARTIFACT,
   rawAuthSettings,
   UNSUPPORTED_EXECUTORS,
@@ -22,6 +24,7 @@ import {
 } from "@moriyoshi/seifert-core";
 import { ECS_MIN_BACKSTOP_MARGIN_SEC } from "@moriyoshi/seifert-executor-ecs/deployment";
 import { stateMachineIssues } from "@moriyoshi/seifert-orchestrator-sfn";
+import { hostedFunctionName } from "@moriyoshi/seifert-reviewer-lambda/deployment";
 import { z } from "zod";
 
 /**
@@ -191,7 +194,23 @@ const DEFAULTS: Record<
   // A step reads and writes a few records; Finalize may wait on ECS.
   steps: { memoryMb: 512, timeoutSec: 120, architecture: "arm64" },
   dashboard: { memoryMb: 512, timeoutSec: 29, architecture: "arm64" },
+  // A hosted reference reviewer (S11b): a review ends, and delivers, before Lambda's 15 minutes.
+  reviewer: { memoryMb: 512, timeoutSec: 900, architecture: "arm64" },
 };
+
+/** A role's settings when it is its own function (the reviewer's, S11b). */
+function settingsOfRole(
+  config: z.output<typeof configSchema>,
+  role: string,
+): (typeof DEFAULTS)[string] {
+  const base = DEFAULTS[role] ?? (DEFAULTS.api as (typeof DEFAULTS)[string]);
+  const own = config.settings?.[role as keyof typeof config.settings] ?? {};
+  return {
+    memoryMb: own.memoryMb ?? base.memoryMb,
+    timeoutSec: own.timeoutSec ?? base.timeoutSec,
+    architecture: own.architecture ?? base.architecture,
+  };
+}
 
 function settingsOf(fn: DeploymentFunction): (typeof DEFAULTS)[string] {
   const base = DEFAULTS[fn.roles[0] ?? "api"] ?? DEFAULTS.api;
@@ -206,10 +225,20 @@ function settingsOf(fn: DeploymentFunction): (typeof DEFAULTS)[string] {
   };
 }
 
-/** The functions this platform deploys: every role but the runner's. */
+/**
+ * The control-plane functions `lambda-app` deploys: every role but the runner's (the executors run
+ * it) and the reviewer's (each hosted reference reviewer is its own function, S11b).
+ */
 function controlPlane(view: DeploymentView): DeploymentFunction[] {
-  return view.functions.filter((fn) => !fn.roles.includes("runner"));
+  return view.functions.filter(
+    (fn) => !fn.roles.includes("runner") && !fn.roles.includes("reviewer"),
+  );
 }
+
+/** A reviewer selection that names a reference reviewer the deployment hosts (S11b). */
+const isHostedReviewer = (selection: { id: string; config: unknown }) =>
+  selection.id === "reviewer-lambda" &&
+  (selection.config as { reference?: unknown }).reference !== undefined;
 
 /** `SEIFERT_SOURCES`: each `sources` key's adapter and config, with the App key's secret. */
 function sourcesValue(view: DeploymentView): InfraValue {
@@ -244,11 +273,29 @@ function reviewersValue(view: DeploymentView): Record<string, InfraValue> {
           evaluation: _e,
           evaluationPolicy: _p,
           verdictKeys: _k,
+          // A hosted reviewer's model and hosting settings are its function's, not steps'.
+          reference: _r,
+          apiKeySecretArn: _a,
+          subnetIds: _s,
+          securityGroupIds: _g,
           ...config
         } = selection.config as Record<string, InfraValue>;
         return [
           selection.path.slice("reviewer-".length),
-          { adapter: selection.id, config },
+          {
+            adapter: selection.id,
+            config: isHostedReviewer(selection)
+              ? {
+                  ...config,
+                  // Same account and region as the control plane: a literal name keeps the
+                  // steps function's environment small.
+                  functionName: hostedFunctionName(
+                    view.name ?? "",
+                    selection.path.slice("reviewer-".length),
+                  ),
+                }
+              : config,
+          },
         ];
       }),
   );
@@ -259,7 +306,9 @@ function reviewerKeysValue(view: DeploymentView): Record<string, InfraValue> {
       .filter((selection) => selection.kind === "reviewer")
       .map((selection) => [
         selection.path.slice("reviewer-".length),
-        (selection.config as { verdictKeys: InfraValue }).verdictKeys,
+        isHostedReviewer(selection)
+          ? output(selection.path, "verdict_jwks")
+          : (selection.config as { verdictKeys: InfraValue }).verdictKeys,
       ]),
   );
 }
@@ -437,7 +486,10 @@ function slotIssues(deployment: DeploymentConfig): DeploymentValidationIssue[] {
   return issues;
 }
 
-function roleIssues(config: z.output<typeof configSchema>) {
+function roleIssues(
+  config: z.output<typeof configSchema>,
+  deployment: DeploymentConfig,
+) {
   const issues: DeploymentValidationIssue[] = [];
   for (const required of ["api", "steps", "runner"] as const)
     if (!config.roles.includes(required))
@@ -445,12 +497,16 @@ function roleIssues(config: z.output<typeof configSchema>) {
         path: "platform.config.roles",
         message: `The aws platform deploys the ${required} role: the control plane needs api, steps and runner`,
       });
-  // TODO(S11b): deploy the reference reviewer as the reviewer role's function.
-  if (config.roles.includes("reviewer"))
+  // The reviewer role hosts reference reviewers (S11b): one function per `reviewer-lambda` with a
+  // `reference` block, so the role and such reviewers go together.
+  const hosted = Object.values(deployment.reviewers ?? {}).some((selection) =>
+    isHostedReviewer({ id: selection.manifest.id, config: selection.config }),
+  );
+  if (config.roles.includes("reviewer") && !hosted)
     issues.push({
       path: "platform.config.roles",
       message:
-        "The reviewer role (a reviewer function the deployment hosts) is not built until S11b; name an existing function in reviewers with reviewer-lambda",
+        "The reviewer role hosts reference reviewers: give a reviewers entry reviewer-lambda with reference, or drop the role",
     });
   if (config.roles.includes("api") && !(config.http ?? []).includes("api"))
     issues.push({
@@ -609,6 +665,7 @@ function marginIssues(
  */
 function reviewerIssues(
   deployment: DeploymentConfig,
+  roles: readonly string[],
 ): DeploymentValidationIssue[] {
   const issues: DeploymentValidationIssue[] = [];
   for (const [key, selection] of Object.entries(deployment.reviewers ?? {})) {
@@ -619,6 +676,43 @@ function reviewerIssues(
         message:
           "The aws platform reads the HMAC key from Secrets Manager: set keySecretArn instead of a runtime key",
       });
+    const reference = (
+      selection.config as { reference?: { backend?: unknown } }
+    ).reference;
+    if (reference !== undefined && isTestOnlyBackend(reference.backend))
+      issues.push({
+        path: `reviewers.${key}.config.reference.backend`,
+        message:
+          "claude-cli is a test-only backend (the local Claude Code CLI): the aws platform never deploys it; use anthropic or bedrock",
+      });
+    if (
+      reference !== undefined &&
+      selection.manifest.id === "reviewer-lambda"
+    ) {
+      if (!roles.includes("reviewer"))
+        issues.push({
+          path: `reviewers.${key}.config.reference`,
+          message:
+            "A hosted reference reviewer is the reviewer role's: list reviewer in platform.config.roles and platform.config.split",
+        });
+      const limit = settingsOfRole(
+        deployment.platform.config as z.output<typeof configSchema>,
+        "reviewer",
+      ).timeoutSec;
+      const timeoutSec = (selection.config as { timeoutSec?: number })
+        .timeoutSec;
+      if (timeoutSec !== undefined && timeoutSec > limit)
+        issues.push({
+          path: `reviewers.${key}.config.timeoutSec`,
+          message: `A hosted reviewer's review ends with its function: at most ${limit} s (platform.config.settings.reviewer.timeoutSec, 900 at most)`,
+        });
+      const name = hostedFunctionName(deployment.name, key);
+      if (name.length > 64)
+        issues.push({
+          path: `reviewers.${key}`,
+          message: `The hosted reviewer's function and role would be named ${name} (${name.length} characters); Lambda and IAM allow 64: use a shorter deployment or reviewer name`,
+        });
+    }
     if (own.auth === "signature" && deployment.signer === undefined)
       issues.push({
         path: `reviewers.${key}.config.auth`,
@@ -640,10 +734,10 @@ export function deploymentIssues(
       message: issue.message,
     }));
   return [
-    ...roleIssues(parsed.data),
+    ...roleIssues(parsed.data, deployment),
     ...dashboardIssues(parsed.data, deployment),
     ...slotIssues(deployment),
-    ...reviewerIssues(deployment),
+    ...reviewerIssues(deployment, parsed.data.roles),
     ...authIssues(deployment),
     ...marginIssues(deployment),
   ];
@@ -761,12 +855,76 @@ export const infra: InfraDescriptor<Config> = {
         ? { api_throttle: { ...parsed.apiThrottle } }
         : {}),
       ...dashboardInputs(parsed, view),
+      ...hostedReviewerInputs(view),
     };
   },
   resources: {},
   capabilities: {},
   bindings: [],
 };
+
+/**
+ * `reviewers` and `reviewer_json_environment` for `lambda-app` (S11b): each hosted reference
+ * reviewer's function, built from the reviewer role's ZIP, with its environment (`REFERENCE_ENV`:
+ * the reference block, Seifert's signer keys or the HMAC key's secret, the KMS verdict key and the
+ * API key's secret, never key material) and the policy its `reviewer-lambda` module made.
+ */
+function hostedReviewerInputs(
+  view: DeploymentView,
+): Record<string, InfraValue> {
+  const hosted = (view.selections ?? []).filter(
+    (selection) => selection.kind === "reviewer" && isHostedReviewer(selection),
+  );
+  const fn = view.functions.find((candidate) =>
+    candidate.roles.includes("reviewer"),
+  );
+  if (!hosted.length || !fn) return {};
+  const settings = settingsOf(fn);
+  const reviewers: Record<string, InfraValue> = {};
+  const json: Record<string, InfraValue> = {};
+  for (const selection of hosted) {
+    const name = selection.path.slice("reviewer-".length);
+    const config = selection.config as {
+      auth: string;
+      reference: InfraValue;
+      keySecretArn?: string;
+      apiKeySecretArn?: string;
+      subnetIds?: string[];
+      securityGroupIds?: string[];
+    };
+    reviewers[name] = {
+      function_name: hostedFunctionName(view.name ?? "", name),
+      artifact: fn.artifact,
+      memory_mb: settings.memoryMb,
+      timeout_sec: settings.timeoutSec,
+      architecture: settings.architecture,
+      environment: {
+        [REFERENCE_ENV.name]: name,
+        [REFERENCE_ENV.kmsKeyId]: output(selection.path, "verdict_key_arn"),
+        ...(config.apiKeySecretArn
+          ? { [REFERENCE_ENV.apiKeySecretArn]: config.apiKeySecretArn }
+          : {}),
+        ...(config.keySecretArn
+          ? { [REFERENCE_ENV.hmacSecretArn]: config.keySecretArn }
+          : {}),
+      },
+      policy: output(selection.path, "function_policy"),
+      ...(config.subnetIds
+        ? {
+            subnet_ids: config.subnetIds,
+            security_group_ids: config.securityGroupIds ?? [],
+          }
+        : {}),
+    };
+    json[name] = {
+      [REFERENCE_ENV.reference]: config.reference,
+      ...(config.auth === "signature"
+        ? { [REFERENCE_ENV.requestJwks]: output("signer", "public_jwks") }
+        : {}),
+    };
+  }
+  return { reviewers, reviewer_json_environment: json };
+}
 
 /** `dashboard_alb` and its OIDC client secret for `lambda-app` (S10). */
 function dashboardInputs(

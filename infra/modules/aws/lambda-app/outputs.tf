@@ -32,3 +32,7 @@ output "dashboard_load_balancer_arn" {
   value       = length(module.dashboard_alb) > 0 ? module.dashboard_alb[0].load_balancer_arn : ""
   description = "errtraq-type=string; errtraq-keys=; The listener's load balancer, the signer of x-amzn-oidc-data (proxyAuth.signer), or an empty string"
 }
+output "reviewer_function_arns" {
+  value       = { for name, reviewer in module.reviewer : name => reviewer.function_arn }
+  description = "seifert-type=map; seifert-keys=; Hosted reference reviewer functions by reviewer name (S11b)"
+}

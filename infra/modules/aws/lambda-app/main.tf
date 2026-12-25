@@ -172,3 +172,24 @@ module "dashboard_alb" {
   function_name      = aws_lambda_function.function[local.dashboard_function_ids[0]].function_name
   function_arn       = aws_lambda_function.function[local.dashboard_function_ids[0]].arn
 }
+
+# Hosted reference reviewers (S11b, "The reference reviewer (S11b)"): each its own function and
+# role (`<deployment>-reviewer-<name>`), the reviewer's ZIP, its environment (no key material), and
+# the policy its `reviewer-lambda` module made. Never grouped with a control-plane function.
+module "reviewer" {
+  for_each           = var.reviewers
+  source             = "../reference-reviewer"
+  function_name      = each.value.function_name
+  tags               = var.tags
+  artifact           = each.value.artifact
+  runtime            = var.runtime
+  handler            = var.handler
+  memory_mb          = each.value.memory_mb
+  timeout_sec        = each.value.timeout_sec
+  architecture       = each.value.architecture
+  environment        = merge(each.value.environment, { for key, value in try(var.reviewer_json_environment[each.key], {}) : key => jsonencode(value) })
+  policy             = each.value.policy
+  subnet_ids         = each.value.subnet_ids
+  security_group_ids = each.value.security_group_ids
+  log_retention_days = var.log_retention_days
+}
