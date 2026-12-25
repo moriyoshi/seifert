@@ -1,7 +1,18 @@
 # TODO
 
-- S11: the Reviewer port interface and its contract suite (Store, Source, Vault, Blob, Executor, Orchestrator,
-  Notifier and AuditArchive are done); managed reviewers named in an obligation's `reviewers` (refused until then).
+- S11b: the reference LLM reviewer: a `reviewer` function the deployment hosts (the role is refused on both
+  platforms until then, `TODO(S11b)`), its model provider egress kept apart from the control plane, run through
+  `seifert reviewer eval` before any obligation names it. S11a built the port, the bundle, the Review step, the two
+  adapters, the evaluation set and its gate (ARCHITECTURE.md "Managed reviewers (S11a)").
+- Later (S11a): the source diff since the last applied SHA in the review bundle; commit messages from the sources
+  (the bundle has the field, only the evaluation set fills it); a response signature for `reviewer-http` (answers are
+  trusted through TLS today); an age limit or a schedule for re-running a reviewer's evaluation; findings tied to
+  addresses in the plan page's change list (they are listed under the verdict today); a second attempt at a review
+  after a transport error (one verdict per plan and reviewer today, a re-plan asks again).
+- Not verified (needs AWS, S11a): the `Review` Task (`lambda:invoke` with `InvocationType: Event` in JSONata
+  Arguments) and Lambda's asynchronous retries of the steps function; `reviewer-lambda`'s `Invoke` of a qualified
+  ARN with the module's policy; `reviewer-http` reading its HMAC key from Secrets Manager with the steps role; the
+  steps function's timeout bounding a review.
 - Later: multipart uploads in `blob-s3` for objects over one `PutObject` (`maxObjectBytes`, 256 MiB by default);
   KMS throttling (`ThrottlingException`) is not in `aws-signing`'s retry codes for `kms` and `ecs`.
 - Later (S10): directory resolver adapters (Google Directory, Okta, Entra Graph, with a short cache) once the IdP is

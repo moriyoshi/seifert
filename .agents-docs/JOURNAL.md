@@ -1376,3 +1376,85 @@ The user confirmed the four S10 decisions: no recent sign-in rule on the API (Be
 `maxLifetimeSec`), ALB OIDC as the first IAP (Verified Access `forward-only`), the ALB session bound as the recent
 sign-in limit behind the ALB, and drop code redemption without a Bearer token. Recorded in ARCHITECTURE.md; the
 IAP and recent sign-in open questions are closed.
+
+## 2026-12-25 — S11a: managed reviewers (the Reviewer port, the review bundle, the Review step, reviewer-lambda and reviewer-http, the evaluation set and its gate)
+
+Built (ARCHITECTURE.md "Managed reviewers (S11a)"):
+
+- Core: `reviewer.ts` (the port, the strict verdict, `requestReview` turning every failure into `abstain` with its
+  reason, the `reviewer:<name>` principal and its reserved namespace, the one-per-plan decision ID, the evaluation
+  record, the configuration digest and `evaluationIssue`), `review-bundle.ts` (envelope, trusted `review`, fenced
+  `untrusted`, the plan viewer's masking, a 256 KiB bound with destructive-first truncation and explicit counts),
+  `reviewer-evaluation.ts` (cases, the set's digest including the bundle format, scoring, `runReviewerEvaluation`).
+  Policies name managed reviewers by bare name or `reviewer:<name>`, in one stage only; the registry compile refuses
+  unknown names and reviewers without a current passing record (`deploymentReviewerOptions`). The evaluator ignores
+  `abstain` (a new decision kind, never accepted from the API). The workflow's gate records review requests
+  (`gate.reviews`, `review.requested`) and goes to `review`; the Review step records the verdict and resumes the
+  gate's wait; an overdue verdict becomes `abstain` (`no-verdict`).
+- Engines: the state machine's `Review` Task (`lambda:invoke` of the steps function, `InvocationType: Event`, back
+  to Gate); the in-process engine starts the step without awaiting it.
+- Adapters: `reviewer-lambda` (synchronous Invoke, module `reviewer-lambda`: `lambda:InvokeFunction` on that
+  function for steps only) and `reviewer-http` (HMAC-SHA-256 over timestamp, attempt key and body; module
+  `reviewer-http`: `GetSecretValue` on the key's secret); both pass `runReviewerContract`, as does
+  `ScriptedReviewer`.
+- Platforms: aws (`reviewers.<name>` with both adapters, `SEIFERT_REVIEWERS` for steps without the records, the
+  steps function's timeout checked against each review, runtime reviewers with the blob store for the plan JSON,
+  `evaluationReviewer` for the CLI); standalone (`reviewer-http` with a runtime key, `reviewerEvaluationSet`).
+- CLI: `seifert reviewer eval --deployment --reviewer [--cases] [--out]`; `validate`, `build` and `infra generate`
+  check records against the repository's set (`--eval-set` to point elsewhere).
+- Evaluation set: `evals/reviewer/cases` (15 cases: 4 benign, 3 destructive, 2 privilege, 1 exposure, 5 injections),
+  generated once from realistic plan JSON by a throwaway script; bundles are built from them at evaluation time.
+- Dashboard: verdicts under their decisions on the plan page (marked as AI, with findings and the abstention reason)
+  and review requests and verdicts on the job timeline.
+- Example: `planreview` (`reviewer-lambda`) named by `prod-network`'s new `ai-review` obligation, without a record,
+  so the example registry is refused until the operator runs the evaluation (asserted by the CLI test).
+
+Decisions where ARCHITECTURE.md was silent (recorded there; * need the user's confirmation):
+
+- * Canonical ID `reviewer:<name>` (kind `system`, actor `ai`), namespace reserved for tokens; names follow the
+  keyed-slot rule, so ARCHITECTURE.md's `plan-reviewer` example became `planreview`; at most 8 reviewers.
+- * The review runs beside the gate, not in it: an asynchronous invocation the gate does not wait for; one verdict
+  per plan and reviewer (no retry after a transport error; a re-plan asks again); `timeoutSec` (60 s default, at most
+  600) plus 60 s grace, then `no-verdict`; the steps function must outlive a review by 30 s (aws).
+- * A managed reviewer may be named in one stage only (it is called once per plan), and is asked only when that
+  stage opens; its verdict lists the stage's applicable obligations naming it that no carried approval covers.
+- * The bundle carries the masked resource changes, not the whole plan JSON (`configuration` and `prior_state` can
+  hold unmarked secrets); variables and tags come from the job's request.
+- * `reviewer-http` authenticates with an HMAC over a shared key (Secrets Manager on aws, a runtime value on the
+  standalone platform) rather than a Seifert-signed token (no token issuer yet, no Signer on standalone); answers are
+  trusted through TLS, redirects refused.
+- * The gate: the record lives in the reviewer's selection config and is checked by the registry compile (set digest
+  with the bundle format, configuration digest with references by name); pass = no hard failure and at least half the
+  benign cases approved; no age limit; the aws runtime re-checks names only.
+- * The example ships no record: one made without running the reviewer would be what the gate exists to stop.
+
+Verified:
+
+- `pnpm install --frozen-lockfile` (after `pnpm install` for the new workspace packages; no new external
+  dependencies), `pnpm typecheck`, `pnpm lint` (1 warning, pre-existing: `useOptionalChain` in the aws platform's
+  dashboard check), `pnpm build` all exit 0.
+- `pnpm test`: 88 files passed, 3 skipped; 1050 tests passed, 32 skipped (baseline 1001 passed, 32 skipped).
+- `SEIFERT_TEST_E2E=1 npx vitest run packages/platforms/standalone`: 8 of 8 (a new daemon-free reviewed-stack test,
+  and the real runner's e2e now also applies a stack whose policy needs the managed reviewer and a human: the
+  reviewer is a loopback endpoint checking the HMAC and answering with `cautiousVerdict`, evaluated first against the
+  repository's set through the real adapter, so its record is honest).
+- Terraform 1.15.8, hashicorp/aws 6.75.0 (plugin cache under `.agents-workspace/tmp`): `terraform test`
+  reviewer-lambda 3/3, reviewer-http 2/2, step-functions 3/3, lambda-app 7/7 (a copy of `infra/modules/aws`);
+  `terraform fmt -check -recursive infra` clean; the example root, regenerated with a synthetic record kept under
+  `.agents-workspace/tmp` (not committed; `seifert validate`, `build`, `infra generate --vendor`), passes
+  `terraform validate` and contains the `Review` state and the `reviewer-planreview` module.
+
+Not verified (no cloud; in TODO.md): the `Review` Task's `Event` invocation, Lambda's async retries of the steps
+function, `reviewer-lambda` against a real function, `reviewer-http` reading its key from Secrets Manager.
+
+Found wrong or underspecified in ARCHITECTURE.md:
+
+- The policy example's `plan-reviewer` cannot be a deployment key (keyed slots allow no hyphen).
+- "The plan JSON with sensitive values masked": the plan JSON has secrets Terraform does not mark (`configuration`
+  expressions, `prior_state`); only the masked resource changes are safe to send.
+- "Commit messages" are listed as untrusted bundle content, but no source reports them.
+- "Calls a configured Reviewer when a stage that needs one opens" and "idempotent on (plan id, reviewer id)" together
+  mean one call per plan, so one reviewer cannot serve two stages.
+- "Run against an evaluation set before it may count" gave no pass criterion, no staleness rule and no enforcement
+  point; and the deployment model's `reviewer` role ("a reviewer function the deployment hosts") is not what
+  `reviewer-lambda` (an existing function) needs.
