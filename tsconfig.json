@@ -53,6 +53,9 @@
       "path": "./packages/adapters/executor-ecs"
     },
     {
+      "path": "./packages/adapters/executor-lambda"
+    },
+    {
       "path": "./packages/adapters/orchestrator-inprocess"
     },
     {

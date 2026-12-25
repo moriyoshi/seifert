@@ -61,6 +61,11 @@ export interface ExecutorFixture {
   starts(): number;
   /** Backend requests so far. */
   requests(): number;
+  /**
+   * Whether `status` reports the runner's exit code (default true). Lambda has none: its status
+   * comes from the runner's records.
+   */
+  exitCodes?: boolean;
   dispose?: () => Promise<void> | void;
 }
 
@@ -172,7 +177,7 @@ export function runExecutorContract(
         const runner = f.runner("job-4");
         expect(runner?.signals).toEqual(["SIGTERM"]);
         expect(runner?.exitCode).toBe(0);
-        expect(stopped.exitCode).toBe(0);
+        if (f.exitCodes !== false) expect(stopped.exitCode).toBe(0);
         await f.executor.cancel(handle);
         expect(runner?.signals).toEqual(["SIGTERM"]);
       }),
@@ -187,7 +192,7 @@ export function runExecutorContract(
           () => f.executor.status(handle),
           (s) => s.state === "stopped",
         );
-        expect(status.exitCode).toBe(3);
+        if (f.exitCodes !== false) expect(status.exitCode).toBe(3);
         await f.executor.cancel(handle);
         expect(f.runner("job-5")?.signals).toEqual([]);
       }),

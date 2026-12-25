@@ -99,6 +99,20 @@
     "ui_distribution_id": "string",
     "ui_domain_name": "string"
   },
+  "lambda-runner": {
+    "base_role_arn": "string",
+    "function_arn": "string",
+    "function_name": "string",
+    "log_group_name": "string",
+    "policies": {
+      "run": {
+        "primary": "json-document"
+      }
+    },
+    "run_task_settings": "string",
+    "security_group_id": "string",
+    "states_run_task": "json"
+  },
   "private-network": {
     "function_security_group_id": "string",
     "internet_egress": "string",

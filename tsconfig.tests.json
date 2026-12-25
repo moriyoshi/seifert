@@ -95,6 +95,12 @@
       "@moriyoshi/seifert-executor-ecs/deployment": [
         "packages/adapters/executor-ecs/src/deployment.ts"
       ],
+      "@moriyoshi/seifert-executor-lambda": [
+        "packages/adapters/executor-lambda/src/index.ts"
+      ],
+      "@moriyoshi/seifert-executor-lambda/deployment": [
+        "packages/adapters/executor-lambda/src/deployment.ts"
+      ],
       "@moriyoshi/seifert-runner": ["packages/runner/src/index.ts"],
       "@moriyoshi/seifert-orchestrator-inprocess": [
         "packages/adapters/orchestrator-inprocess/src/index.ts"
