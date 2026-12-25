@@ -1390,6 +1390,12 @@ to destroy its table, its KMS keys and the audit bucket.
 - "Destructive" is the tier `destructive`, any delete or replace, or an unreadable summary.
 - Carry-over is explicit (`carryOverFrom`); Seifert never picks the earlier plan itself.
 
+- (S8, confirmed 2026-12-25) Lent credentials are bound to the plan job's ID and decrypted by the apply's runner
+  through its `seifert:plan` tag; `suppliedBy` means eligible for a listed obligation, not having approved (with
+  `approval: none`, any principal with `credentials:supply`); `principalBinding` has no default; an `assume` slot on a
+  stack whose `maxTimeout` exceeds 1 hour is refused, not clamped; only temporary credentials, at most 36 hours; one
+  apply per lending, no renewal of an armed plan.
+
 ## Open questions
 
 - Which identity provider issues human tokens, and where do groups come from?

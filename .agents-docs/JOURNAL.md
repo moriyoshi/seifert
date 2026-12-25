@@ -1009,3 +1009,9 @@ Found wrong or underspecified in ARCHITECTURE.md:
 - `suppliedBy`'s meaning (an approval or eligibility), what `actor` allows, and how long a plan waits for credentials
   were open; so were renewal and what "completion" deletes (decided: any end of the apply phase).
 - go-plugin's socket path limit makes the runner's scratch path length a correctness constraint.
+
+## 2026-12-25 — S8 decisions confirmed
+
+The user confirmed the S8 decisions (plan-job vault binding, `suppliedBy` as eligibility, no default principal
+binding, refusing `assume` slots on stacks over 1 hour, temporary credentials only up to 36 hours, one apply per
+lending). Whether approvers obtain credentials through IAM Identity Center stays open; both bindings exist.
