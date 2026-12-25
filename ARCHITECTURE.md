@@ -396,9 +396,24 @@ The model is errtraq's, with the verifier, grant matcher and proxy verification 
 - **Verification** is WebCrypto only. Keys are cached per instance for the response's max-age (clamped 5 min to 24 h); an
   unknown `kid` refetches at most once, fetches are limited to one per 60 s, and failures fail closed.
 - **Identity-aware proxies** (`proxyAuth`, dashboard entry point only): presets `aws-alb` (bound by `signer`, the ALB
-  ARN), `aws-verified-access` (new in Seifert), `google-iap`, `cloudflare-access`, `pomerium`, `generic`. The proxy
+  ARN), `aws-verified-access` (new in Seifert), `google-iap`, `cloudflare-access`, `pomerium`, `generic`, and `dev`
+  (S10: the standalone platform's development proxy only). The proxy
   source is tried first and a failed assertion is final (no fallback to Bearer). The dashboard entry point refuses Bearer
   tokens; the API entry point refuses proxy assertions.
+- **The AWS presets against the documentation (S10, documentation only, not a real instance).** `aws-alb`
+  (https://docs.aws.amazon.com/elasticloadbalancing/latest/application/listener-authenticate-users.html): header
+  `x-amzn-oidc-data`, ES256, the key at `https://public-keys.auth.elb.<region>.amazonaws.com/<kid>` (GovCloud keys
+  are in S3 buckets: `keyUrl` covers them; China is not documented), `signer` the load balancer ARN, `exp` in the
+  JWT header (errtraq saw it in the payload too, 119 s), base64url with padding, the payload the IdP's user info
+  claims (no `iat` or `auth_time` documented), `SessionTimeout` 7 days by default: all as the preset assumes.
+  `aws-verified-access` (https://docs.aws.amazon.com/verified-access/latest/ug/user-claims-passing.html): header
+  `x-amzn-ava-user-context`, ES384, the key at `https://public-keys.prod.verified-access.<region>.amazonaws.com/<kid>`,
+  `signer` the instance ARN, `exp` in the JWT header (120 s): as the preset assumes; but `iss` is a header field (the
+  trust provider) and `aud` sits inside `additional_user_context`, so `proxyAuth.issuer` and `proxyAuth.audience`
+  are refused for this preset (S2 checked them as top-level claims, which would have failed every assertion), and an
+  IAM Identity Center trust provider nests the user under `user` (`user.email.address`, `user.email.verified`, which
+  the email rule's `claim` and `verified` paths name). Whether signatures are raw `r||s` is not documented for either
+  (errtraq's real ALB verified with JOSE `r||s`).
 - **GitHub Actions** obtains a token from `ACTIONS_ID_TOKEN_REQUEST_URL` with the deployment's audience (the workflow needs
   `permissions: id-token: write`). Humans on the CLI use their IdP's device-code flow.
 
@@ -430,7 +445,11 @@ A verified credential becomes a `Principal`:
   default. A principal's own claims never declare its actor. An `unknown` principal cannot approve. **Decided in
   S7: a `workload` principal never counts towards an obligation either**; only `human` and `ai` principals do.
 - **Groups** may be missing from proxy assertions. An optional directory resolver (Google Directory, Okta, Entra Graph)
-  adds them with a short cache; the audit log records which claims were resolved rather than asserted.
+  adds them with a short cache; the audit log records which claims were resolved rather than asserted. (S10: the
+  `DirectoryResolver` port in `core/directory.ts`, called by the authenticator after the canonical ID and before
+  grants and actors; `proxyAuth.directory: { type: static, claim?, members }` is the only resolver built; resolved
+  values are only added, never removed; `Principal.resolvedClaims` and the snapshot's `resolvedClaims` name the
+  claims that gained a value. The IdP adapters are Later, since the IdP is an open question.)
 
 ## Authorization
 
@@ -650,6 +669,7 @@ DynamoDB, single table:
 | Runner records | `RUN#<jobId>` / `P#…`, `W#…`, `A#<name>`, `REPORT#<phase>`, `START#<phase>`, `STOP#<phase>` | The runner's progress, warnings, artifact pointers and report; its phase claim and stop requests (S9) |
 | Valid-plan index | `STACK#<name>` / `PLAN#<planId>` | The stack's plans in state `valid`, for staleness |
 | Decision index | `PLAN#<planId>` / `D#<ts>#<decisionId>` | The plan's decisions in order (a copy of each record) |
+| Drop code | `DROP#<sha256 of the code>` / `DROP` | A dashboard drop code (S10): plan, slot, plan job, the supplier it was issued to, expiry; TTL at expiry, deleted when redeemed |
 
 Facts of the layout (S4, `packages/adapters/store-dynamodb`, `core/store.ts`):
 
@@ -1362,7 +1382,8 @@ and `wiring.ts`, the CLI's `approve --with-credentials` and `lend`, `aws-signing
   the approver's credentials without an AWS SDK: the environment (with `AWS_CREDENTIAL_EXPIRATION`, as `aws configure
   export-credentials --format env` prints), else the profile's Identity Center sign-in cached by `aws sso login`
   (`GetRoleCredentials` from the portal) or its `credential_process`. Static keys and `role_arn` profiles are refused.
-  Without `--slot`, the plan's one unfilled slot. Dashboard drop codes and pasting are S10.
+  Without `--slot`, the plan's one unfilled slot. `seifert lend --drop-code <code> [--profile <p>]` (S10) redeems a
+  dashboard drop code instead (see [The dashboard (S10)](#the-dashboard-s10)); pasting into the dashboard is Later.
 
 ## Dashboard
 
@@ -1390,6 +1411,84 @@ and `wiring.ts`, the CLI's `approve --with-credentials` and `lend`, `aws-signing
   - My queue, audit, and admin actions.
   - Configuration is read-only and shows the effective policy for a plan.
 
+### The dashboard (S10)
+
+`http/dashboard.ts` (the BFF), `http/api.ts` (the shared handlers with `entry: dashboard`), `packages/ui` (the SPA),
+`platforms/aws` (`handler.ts`, `runtime.ts`, `deployment.ts`), `platforms/standalone/src/dev-proxy.ts`, modules
+`alb-lambda-target` and `lambda-app`. Decided in S10 where the above was silent (those marked * need the user's
+confirmation):
+
+- **One app, two entry points.** The BFF is `createApiApp` with `entry: dashboard`, mounted under `/api`, so the
+  dashboard runs exactly the API's handlers and schemas over the same core services. It adds: the CSRF rule (writes
+  need `X-Seifert-Csrf: 1` and a JSON body, else 403 `csrf-required`), the recent sign-in rule, the security headers
+  (CSP `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src
+  'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`, `nosniff`, `no-referrer`, `DENY`, no CORS
+  header ever) and the SPA's files (`index.html` for every non-API `GET`, `assets/<hashed name>` immutable), served
+  only to an authenticated principal.
+- **Views on both entry points (`stack:read`)**: `GET /v1/me`, `/v1/me/queue`, `/v1/stacks`, `/v1/stacks/{stack}`
+  (state, queue with job statuses, valid plans, the registry entry read only), `/v1/stacks/{stack}/audit` (who acted,
+  never the raw claims), `/v1/plans/{planId}` (the effective policy: the approval policy and slots now, the
+  obligation scopes the plan was fingerprinted with, the preconditions, providers and provisioners the run saw),
+  `/v1/plans/{planId}/changes` (pages of at most 200 changes and about 400 KB; `core/plan-view.ts` replaces every
+  value marked by `before_sensitive` / `after_sensitive` at any depth, marks `after_unknown`, cuts strings over 2048
+  characters), `/v1/jobs/{jobId}/progress?after=` and `/v1/jobs/{jobId}/log?phase=&offset=` (cursor polling; the log
+  is the runner's redacted `<phase>-terraform.log`, written when the run ends, in 256 KiB pages).
+- **No secondary index.** Every listing is per stack: the registry names the stacks, and each stack's queue, valid
+  plans and audit are partitions of their own. "My queue" is the readable stacks' current plans waiting on the
+  principal (an obligation it may approve now, by the evaluator's `decisionIssues`; a slot it may fill, by
+  `supplierIssues`) and its own queued jobs; finished jobs by principal would need an index (Later, if wanted).
+- **Recent sign-in*** (`proxyAuth.recentAuth`, always set: `{ maxAgeSec: 900, source: claims }` by default, 60 s to
+  1 day): approve, reject, unlock and cancel (withdraw is not listed) are refused (403 `reauthentication-required`)
+  unless the first of `claims` (default `auth_time`, then `iat`) is at most `maxAgeSec` old; an assertion with neither
+  is refused (fail closed). `source: proxy-session` (aws-alb only) bounds the ALB's own authentication session
+  instead: the aws platform sets the listener rules' `session_timeout` to `maxAgeSec`, so every request is within
+  that long of the ALB's sign-in with the IdP. This exists because the ALB assertion carries the IdP's user info
+  claims (no `auth_time`, documented) and is re-signed on every request with a lifetime of about 2 minutes, so
+  neither claim says when the user signed in. With IdP single sign-on the ALB's re-authentication may be silent, so
+  this is as strong as an `iat` check, not an `auth_time` one. **The API applies no recent sign-in rule***: Bearer
+  tokens are bounded by each issuer's `maxLifetimeSec`, which a deployment sets short for human issuers.
+  WebAuthn confirmation is Later.
+- **Decisions carry what the page showed**: the SPA sends the plan hash and every named obligation's fingerprint
+  from the approval view it rendered (`decisionBody`), and the shared handler refuses a mismatch (409).
+- **Drop codes*** (`POST /v1/plans/{planId}/drop-codes`, dashboard only, `credentials:supply` and the supplier rules
+  of the slot): a code `sdc_` + 32 base64url characters (192 random bits), valid 10 minutes, single use, shown once
+  with the command `seifert lend --drop-code <code>`; the store keeps only its SHA-256 (`DROP#<sha256>`, TTL at
+  expiry; ops `putDropCode`, `takeDropCode`). `POST /v1/drop-codes/redeem` (API only) takes the code and the
+  supplier's temporary credentials **without a Bearer token** (one is refused): the code is the authentication, and
+  the credentials must bind (`principalBinding`) to the principal the code was issued to; the supply then runs the
+  S8 path (STS checks, vault, `supplyCredentials`) and deletes the code in the same transaction, so a second
+  redemption fails. Unknown, used and expired codes get one answer (403). So secrets never pass through the browser,
+  and the CLI needs no token of its own (token acquisition is Later). Pasting is Later.
+- **Withdrawal after arming (disarm) stays Later.** An apply job for an armed plan is checked against the plan job
+  (`ARMED`, approvals still met) at submission only; neither the lease acquisition nor BeforeRun re-checks it, and
+  there is no store condition on another job's record (`checkJob`). A disarm (`ARMED` back to awaiting approval)
+  could therefore race an apply already queued for the plan. Doing it safely needs the plan job's status and version
+  in the apply's acquisition and start transactions in every store adapter, and cancelling queued applies of the plan;
+  an `auto` job leaves `ARMED` at once (`apply.queued`). Until then withdrawal ends at arming (decided 2026-12-25).
+- **The SPA** (Vite 8 + React 19, no router, state or CSS library; no Vite React plugin: Vite's own transform
+  handles JSX, the plugin would add Babel for Fast Refresh only). It shares no code with the server packages (the
+  layering check refuses `@moriyoshi/seifert-*` imports there), so `api-types.ts` mirrors the response shapes by
+  hand. One chunk per page and React apart; the build fails when any emitted file exceeds 512 KiB (`assetBudget` in
+  `vite.config.ts`: the ALB's Lambda response limit is about 1 MB, errtraq's real-ALB run passed 1,010,000 bytes and
+  failed 1,060,000, and a binary body grows by a third in base64). No inline script (the module preload polyfill is
+  off). `seifert build` puts `packages/ui/dist` under `ui/` in the dashboard function's ZIP (refused when it is not
+  built).
+- **AWS: ALB OIDC first*.** The aws platform exposes the dashboard only through `platform.config.dashboard.alb` (an
+  existing HTTPS listener, a host, a priority, and `auth`: `oidc` with `clientSecretVariable` naming a sensitive
+  variable, `cognito`, or `forward-only`); `lambda-app` calls `alb-lambda-target` (a Lambda target group, the invoke
+  permission for that group only, `/api/*` with `deny` and a catch-all with `authenticate`, the `seifert-<name>`
+  cookie, `session_timeout`). The function has no URL; the handler takes ALB events (multi-value headers) for the
+  dashboard and HTTP API events for the api only. `proxyAuth.preset` must be `aws-alb` with sign-in at the ALB,
+  `aws-verified-access` with `forward-only` (an internal ALB behind a Verified Access endpoint the operator creates:
+  the `verified-access` module is Later), and a literal `proxyAuth.signer` must be the listener's load balancer. The
+  OIDC client secret is part of the listener rule and so of the Terraform state (as in errtraq).
+- **Standalone: a development proxy.** `platform.config.dashboard: { port, devUsers }` serves the dashboard on its
+  own loopback port. With `proxyAuth.preset: dev` the platform's development proxy (`dev-proxy.ts`) signs a listed user
+  in at `/_dev/login` (a cookie with the name and the sign-in time) and adds a fresh ES256 assertion
+  (`x-seifert-dev-assertion`, a key made at start, `auth_time` the sign-in time) to each request after dropping any
+  the client sent. The `dev` preset takes no keys, issuer, audience or header in configuration, and the aws platform
+  refuses it at `proxyAuth.preset`.
+
 ## Deployment config and infra generation
 
 Forked from errtraq (`packages/infra-gen`, the stack model, schema, validation and requirement mechanics in `core`, and
@@ -1404,12 +1503,13 @@ a subset of the HCL modules). Each forked file starts with a provenance note nam
   is hand-written. S7 adds the port kind `audit` (row `audit` `export` for `steps`) and the row `orchestrator`
   `signal` for `steps`.
 - **HCL modules.** Forked: `lambda-app` (adapted in S6c), `dynamodb`, `s3`, `kms-signing-key`, `alb-lambda-target`,
-  `static-site` (not needed: the dashboard function serves its own assets; kept until S10), `private-network`. New:
+  `private-network` (errtraq's `static-site` was removed in S10: the dashboard function serves its own assets). New:
   `step-functions`, `ecs-runner`, `api-gateway`, `github-app-secret`, `s3-source`, `kms-vault`, `eventbridge-notifier`
   and `audit-export` (S7), and `target-roles`
   (installed in each target account: the read-only plan role, the target role, and the slot roles' trust policy);
-  `lambda-runner` and `runner-job-role` (S9), `verified-access` with the dashboard (S10).
-- **Build.** `seifert build` produces the Lambda bundles, the runner image context, and (S10) the dashboard.
+  `lambda-runner` and `runner-job-role` (S9); `verified-access` is Later (S10 fronts the dashboard with ALB OIDC).
+- **Build.** `seifert build` produces the Lambda bundles (the dashboard function's with the SPA under `ui/`, S10) and
+  the runner image context.
   `seifert infra generate` writes the Terraform root. See [Platforms, the deployed runtime and the CLI
   (S6c)](#platforms-the-deployed-runtime-and-the-cli-s6c).
 
@@ -1429,10 +1529,9 @@ a subset of the HCL modules). Each forked file starts with a provenance note nam
 - **The aws platform** composes exactly `store-dynamodb`, `orchestrator-sfn`, at most one `executor-ecs` and one
   `executor-lambda` (S9, see [Several executors (S9)](#several-executors-s9)), `source-github-app` and `source-s3`, `blob-s3`, `vault-kms` and optionally `signer-aws-kms`;
   optionally (S7) `notifier-eventbridge` or `notifier-github-pr` and `audit-s3`; anything else is refused at its
-  slot (`executors.<key>`, `sources.<key>`, ...), as are the reviewer (S11), an exposed dashboard (S10), and a deployment margin below the ECS stop path at `backstopMargin`. It
-  deploys `api`, `steps` and (a placeholder until S10 that authenticates the proxy assertion and answers 501)
-  `dashboard` as Lambda functions `<deployment>-<function id>` (`lambda-app`), the api behind an HTTP API
-  (`api-gateway`); the runner role is no function, its grants go to the shared job role (`runner-job-role`, S9).
+  slot (`executors.<key>`, `sources.<key>`, ...), as are the reviewer (S11), the `dev` proxy preset, and a deployment margin below the ECS stop path at `backstopMargin`. It
+  deploys `api`, `steps` and `dashboard` (S10) as Lambda functions `<deployment>-<function id>` (`lambda-app`), the
+  api behind an HTTP API (`api-gateway`), the dashboard behind an existing ALB listener (`alb-lambda-target`); the runner role is no function, its grants go to the shared job role (`runner-job-role`, S9).
 - **The deployed runtime** is the platform's own composition, not errtraq's generic `constructDeployedStack`:
   Seifert's adapters take a runtime config (`create(config, bindings)`) that differs from their selection config,
   so the platform builds each from the environment its module sets. Every control-plane function runs one handler
@@ -1543,7 +1642,8 @@ to destroy its table, its KMS keys and the audit bucket.
   considered (Later).
 - No checked-in obligation files: obligations come from the registry only.
 - `workload` principals never count towards an obligation.
-- Withdrawal is possible until the plan is armed; disarming an armed plan is for S10.
+- Withdrawal is possible until the plan is armed; disarming an armed plan is for S10 (S10: kept Later, see
+  [The dashboard (S10)](#the-dashboard-s10)).
 - "Destructive" is the tier `destructive`, any delete or replace, or an unreadable summary.
 - Carry-over is explicit (`carryOverFrom`); Seifert never picks the earlier plan itself.
 
@@ -1562,7 +1662,11 @@ to destroy its table, its KMS keys and the audit bucket.
 ## Open questions
 
 - Which identity provider issues human tokens, and where do groups come from?
-- Which IAP fronts the dashboard first: Verified Access or ALB OIDC?
+- Which IAP fronts the dashboard first: Verified Access or ALB OIDC? S10 built ALB OIDC (with `forward-only` for an
+  operator-made Verified Access endpoint); the `verified-access` module waits for the answer.
+- (S10) Recent sign-in behind the ALB: its assertion has no `auth_time`, so S10 bounds the ALB session itself
+  (`recentAuth.source: proxy-session`, users sign in again through the IdP every `maxAgeSec`). Accept that, or require
+  an IdP whose user info carries `auth_time`, or add WebAuthn confirmation in the dashboard.
 - Is AWS IAM Identity Center how approvers obtain credentials? S8 implements both bindings (`identity-center` with
   an email or prefix mapping, and an explicit `mapping`); a slot must name one. Which one deployments use, and
   whether Identity Center user names are email addresses there, is still open.

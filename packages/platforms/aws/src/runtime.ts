@@ -391,6 +391,16 @@ export async function deployedRuntime(
         { ...aws, environment },
       ),
       verifier: stsCredentialVerifier(fetchImpl ? { fetch: fetchImpl } : {}),
+      stackNames: () => [...registry.keys()],
+      // The plan viewer's and the logs' views (S10), when the function has the blob bucket.
+      ...(env.SEIFERT_BLOB_BUCKET
+        ? {
+            blob: s3Blob(
+              { bucket: env.SEIFERT_BLOB_BUCKET, region },
+              { ...aws, environment },
+            ),
+          }
+        : {}),
       ...(dependencies.logger ? { logger: dependencies.logger } : {}),
     });
   }

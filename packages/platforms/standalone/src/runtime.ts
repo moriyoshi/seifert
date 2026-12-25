@@ -322,6 +322,8 @@ export async function startStandalone(
       scheduler,
       store,
       stacks,
+      stackNames: () => [...registry.keys()],
+      blob: fsBlob({ root: blobConfig.root }),
       orchestrator,
       clock,
       vault,

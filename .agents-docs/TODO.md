@@ -4,11 +4,17 @@
   Notifier and AuditArchive are done); managed reviewers named in an obligation's `reviewers` (refused until then).
 - Later: multipart uploads in `blob-s3` for objects over one `PutObject` (`maxObjectBytes`, 256 MiB by default);
   KMS throttling (`ThrottlingException`) is not in `aws-signing`'s retry codes for `kms` and `ecs`.
-- S10: the directory resolver for groups (Google Directory, Okta, Entra Graph), plugged in before grants and
-  actors are matched in `http/auth.ts`; recent-authentication checks for approve, reject, unlock and cancel.
+- Later (S10): directory resolver adapters (Google Directory, Okta, Entra Graph, with a short cache) once the IdP is
+  chosen; the port, the static resolver and the hook in `http/auth.ts` are built. WebAuthn confirmation for
+  destructive tiers in the dashboard.
+- Decision needed (S10): recent sign-in behind the ALB. Its assertion has no `auth_time`, so the example bounds the
+  ALB session (`recentAuth.source: proxy-session`, 15 minutes, users sign in again that often). Accept, or require an
+  IdP whose user info carries `auth_time`, or WebAuthn. Also to confirm: no recent sign-in rule on the API (Bearer
+  tokens bounded by `maxLifetimeSec`), drop code redemption without a Bearer token, ALB OIDC as the first IAP.
 - Later: minting Seifert tokens (the token issuer for machine clients); the claim set is fixed in
   `seifertTokenClaimsSchema`.
-- S10: secondary indexes for cross-stack listings (my queue, jobs by principal), if the dashboard needs them.
+- Later (S10): a secondary index only if finished jobs by principal or a cross-stack job history is wanted; every S10
+  view reads per stack.
 - Later (decided 2026-12-23): generators as a separate executor run with no cloud credentials beyond writing its own
   artifact prefix; the plan job takes the generated root checked by its digest. Package errtraq (its packages and
   `errtraq build` output) then. Until then the CLI passes `generators: {}` to `parseStackRegistry` (S6).
@@ -17,10 +23,13 @@
   resource's `provider_config_key`); today the exclusion verification round catches a dependency missed that way.
 - Later: `states` and `ecs` throttling codes in `aws-signing`'s retries (Step Functions `ThrottlingException`).
 
-- S10: check the `aws-verified-access` preset against the AWS documentation and a real Verified Access instance (the
-  header name, ES384 with raw `r||s` signatures, the key URL, whether `signer` is the instance ARN or ID, where `exp`
-  sits, the claim layout and lifetime; see the S2 journal entry), and the `verified-access` module with the dashboard;
-  expose the dashboard function (ALB or Verified Access) and drop `static-site` if nothing needs it.
+- Not verified (needs AWS, S10): the `aws-verified-access` preset against a real instance (raw `r||s` signatures, the
+  base64 padding, the Identity Center claim layout); the documentation check is done (ARCHITECTURE.md
+  "Authentication"). The dashboard behind a real ALB: ALB events with multi-value headers and query strings, the
+  `/api/*` deny rule, `session_timeout`, the 512 KiB asset budget against the real response limit, the function
+  reading `ui/` from its ZIP, the OIDC sign-in with a real IdP.
+- Later (S10): the `verified-access` module (instance, trust provider, group, an endpoint on an internal ALB); today
+  `dashboard.alb.auth: forward-only` expects the operator to create them.
 - Not verified (needs AWS, S6 milestone): that Step Functions stops ECS tasks on `States.Timeout` and abort; that
   `ecs:runTask.sync` accepts `ClientToken`, `Tags`, `StartedBy` and JSONata `TimeoutSeconds` as rendered; real KMS
   key policies with `${aws:PrincipalTag/seifert:job}` in deny conditions and the role named by ARN in a condition;
@@ -55,8 +64,10 @@
 - Later: separation of duties against the commit and PR authors (the requester is the token's `canonicalId` only).
 - Later: `replanOnStale` (refused when `true`): re-plan a plan made stale by another apply with `carryOverFrom` set;
   the steps role would need `orchestrator` `start`.
-- S10: withdrawal after the plan is armed ("until the apply starts"); today a decision needs AWAITING_APPROVAL, and an
-  armed plan whose approvals expired is refused at apply submission only (not at acquisition).
+- Later (decided not to build in S10): withdrawal after the plan is armed (disarm). Needs the plan job's status and
+  version checked in the apply's acquisition and start transactions (a `checkJob` store op in every adapter) and the
+  plan's queued applies cancelled; today a decision needs AWAITING_APPROVAL, and an armed plan whose approvals expired
+  is refused at apply submission only (not at acquisition).
 - Later: a plan made stale while its gate waits ends at the gate's next wake (at most 6 hours), not at once: the
   sweep does not resume waiting gates.
 - Later: `notifier-slack`; more than one notifier per deployment (one `notifier` slot today); GitHub PR comments
@@ -75,8 +86,8 @@
   variable in KMS; the `target-roles` slot role trust (account roots as principals with `aws:PrincipalArn`
   patterns, the deny of Seifert's roles); the Identity Center portal's `GetRoleCredentials` answer the CLI reads.
   The AWS provider side of the slot mechanism was verified offline (`scripts/verify-imds-slots.mjs`).
-- S10: dashboard drop codes the CLI redeems, and opt-in pasting per stack (`TODO(S10)` in `http/api.ts`); slot
-  expiry countdowns in the approval view.
+- Later: opt-in pasting of lent credentials into the dashboard per stack (drop codes are built, S10).
+- Later (S10): a Playwright-style browser test of the SPA; S10 tests its view-model and the BFF without a DOM.
 - Later: renewing an armed plan's lent credentials (an armed plan takes none today); disarming.
 - Later: `role_arn` / `source_profile` profiles and static session keys with an explicit expiry in the CLI's
   credential chain (refused today; `aws configure export-credentials --format env` is the way around).

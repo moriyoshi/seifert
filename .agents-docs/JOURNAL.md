@@ -1239,3 +1239,91 @@ with sigtimedwait, so its SigCgt and SigBlk read 0 while it waits (the kernel st
 `real_blocked`). A new `stop` scenario checks forwarding end to end with `docker stop`. Result on a local arm64 image
 (seifert-runner:tini, sha256:ca41321b...0e29): 4 of 4 (stop, pid1, init, orphan with no zombie);
 `verify-lambda-runtime.mjs` still 2 of 2. Not verified on Fargate.
+
+## 2026-12-25 — S10: the dashboard (BFF, SPA, recent sign-in, drop codes, groups, ALB exposure)
+
+Built (commits 8451472 to the docs commit after it):
+
+- BFF (`http/dashboard.ts`): `createApiApp` with `entry: dashboard` mounted under `/api`, so the dashboard runs the
+  API's own handlers and schemas; the CSRF rule (403 `csrf-required`), the recent sign-in rule (403
+  `reauthentication-required`), strict CSP and security headers on every response, no CORS, the SPA's files only for
+  an authenticated principal. New views on both entry points: me, my queue, stacks, stack detail, audit, plan detail
+  with the effective policy, masked changes (`core/plan-view.ts`), progress and log cursor polling.
+- SPA (`packages/ui`, Vite 8 + React 19, no router/state/CSS library, no React plugin): stacks, stack (lease, queue,
+  warnings, plans, read-only configuration, unlock), audit, job (timeline, cursor-polled progress, checks, excluded
+  changes, paged log, cancel), plan (approval matrix, decisions, approve/reject/withdraw bound to the shown hash and
+  fingerprints, credential slots with countdowns, drop codes, changes by module or obligation, effective policy), my
+  queue. View-model tests without a DOM; an asset budget (512 KiB) that fails the build.
+- Recent sign-in: `proxyAuth.recentAuth` (`claims`: `auth_time`, else `iat`, 15 minutes by default; `proxy-session`
+  for aws-alb, the ALB's `session_timeout`). Directory resolver port and the static resolver (`proxyAuth.directory`),
+  `resolvedClaims` on principals and their snapshots (audit).
+- Drop codes: store ops `putDropCode`/`takeDropCode` and `getDropCode` in the memory, SQLite and DynamoDB stores
+  (contract case), `Scheduler.issueDropCode`, the supply transaction taking the code, `seifert lend --drop-code`.
+- aws platform: `platform.config.dashboard.alb`, `lambda-app`'s `dashboard_alb` calling `alb-lambda-target`
+  (adapted: `/api/*`, `seifert-<name>`, `session_timeout`), ALB events in the handler, the dashboard runtime with
+  `blob-s3`, the SPA in the dashboard ZIP; `static-site` removed. Standalone: the dashboard on a loopback port and the
+  development proxy (`dev` preset, refused on aws). The example deployment has the dashboard behind ALB OIDC.
+
+IAP documentation check (documentation only; recorded in ARCHITECTURE.md "Authentication"):
+
+- ALB, https://docs.aws.amazon.com/elasticloadbalancing/latest/application/listener-authenticate-users.html and
+  https://docs.aws.amazon.com/elasticloadbalancing/latest/APIReference/API_AuthenticateOidcActionConfig.html:
+  `x-amzn-oidc-data`, ES256, `https://public-keys.auth.elb.<region>.amazonaws.com/<kid>` (GovCloud in S3 buckets,
+  China not stated), `signer` the ALB ARN, `exp` in the header, base64url with padding, the payload the IdP's user
+  info (no `iat`/`auth_time` stated), `SessionTimeout` 7 days default, `AuthenticationRequestExtraParams` (e.g.
+  `prompt=login`). Matches the preset. Consequence: recent sign-in cannot be read from the ALB assertion.
+- Verified Access, https://docs.aws.amazon.com/verified-access/latest/ug/user-claims-passing.html:
+  `x-amzn-ava-user-context`, ES384, `https://public-keys.prod.verified-access.<region>.amazonaws.com/<kid>`, `signer`
+  the instance ARN, `exp` in the header (120 s), `iss` a header field, `aud` inside `additional_user_context`,
+  Identity Center claims under `user`. Fixed: `proxyAuth.issuer` and `proxyAuth.audience` are now refused for the
+  preset (S2 checked them as top-level claims, which would have refused every real assertion). Signature encoding is
+  not documented for either.
+
+Dependencies (exact, each at least two weeks old on 2026-12-25; no install scripts; `allowBuilds` unchanged):
+
+- `react` 19.3.1 and `react-dom` 19.3.1 (2026-10-14): the SPA framework ARCHITECTURE.md names; react-dom brings
+  `scheduler` 0.28.
+- `vite` 8.4.2 (2026-12-08; 8.4.3 and later are under two weeks): the bundler ARCHITECTURE.md names, also pinned at
+  the root so vitest's peer resolves to the same copy (it was 8.4.4 before, transitively; one vite in the tree).
+  Brings `rolldown` 1.4.0 (its native binding as an optional dependency, no install script), `lightningcss`, `postcss`.
+- `@types/react` 19.3.3 (2026-11-25; 19.3.4 is 11 days old) and `@types/react-dom` 19.3.0 (2026-09-09): types only.
+- Not added: `@vitejs/plugin-react` (Babel, only for Fast Refresh), a router, state or CSS libraries, jsdom or
+  happy-dom (the tests cover pure view-model code).
+
+Decisions where ARCHITECTURE.md was silent (recorded in "The dashboard (S10)"; * need the user's confirmation):
+
+- * The API applies no recent sign-in rule (Bearer token lifetimes bound it); the dashboard's default is 15 minutes
+  from `auth_time`, else `iat`, fail closed; withdraw needs none.
+- * ALB OIDC first; `forward-only` for an operator-made Verified Access endpoint; `verified-access` module Later.
+- * `recentAuth.source: proxy-session` for the ALB (the ALB session is the bound), used by the example.
+- * Drop code redemption carries no Bearer token: the code (192 bits, 10 minutes, one use, stored hashed) and the
+  credentials' principal binding authenticate it; it runs the S8 supply path and deletes the code in its transaction.
+- Disarm stays Later (no re-check of the plan job at the apply's acquisition, no `checkJob` op); no secondary index;
+  the directory resolver only adds values; the SPA shares no code with the server (the layering rule).
+- The dashboard function never shares a function and has no URL; HTTP API events reach the api only, ALB events the
+  dashboard only.
+
+Verified:
+
+- `pnpm install` (lockfile changed), `pnpm install --frozen-lockfile`, `pnpm typecheck`, `pnpm lint`, `pnpm build`
+  all exit 0; `pnpm test` twice: 86 files (83 passed, 3 skipped), 1000 tests passed, 32 skipped, both runs (S9
+  follow-up ended at 971).
+- `SEIFERT_TEST_E2E=1 npx vitest run packages/platforms/standalone`: 7 of 7, about 4 s; the real runner's e2e now also
+  approves the gated stack through the dashboard BFF behind the development proxy (a forged assertion dropped, a
+  Bearer token refused, a wrong hash 409), applies it, and reads the real plan JSON through the plan viewer.
+- Assets: the largest emitted file is the React chunk, 218,240 bytes (budget 524,288); pages 1 to 7 KB.
+- Terraform 1.15.8, hashicorp/aws 6.75.0 (plugin cache under `.agents-workspace/tmp`): `terraform test`
+  alb-lambda-target 16/16, lambda-app 7/7 (a copy of `infra/modules/aws`); `terraform fmt -check -recursive infra`
+  clean; the example root regenerated (`seifert build`, the dashboard ZIP with `ui/`, then `seifert infra generate
+  --vendor`) passes `terraform validate`.
+
+Not verified (no cloud; in TODO.md): a real ALB in front of the function (events, rules, session timeout, response
+size), a real Verified Access assertion, the SPA in a browser (no browser test), DynamoDB conditional delete of drop
+codes against the emulator (the emulated contract is opt-in and was not run).
+
+Found wrong or underspecified in ARCHITECTURE.md:
+
+- "`auth_time` or `iat` within N minutes" cannot hold behind the ALB: its assertion has neither sign-in time.
+- The Verified Access preset (S2) would check `iss` and `aud` where the documentation puts neither.
+- Whether drop code redemption needs a token, where N comes from, and whether the API also needs recent sign-in.
+- "Withdrawal is possible until the apply starts" needs a plan-job condition the apply path does not have.
