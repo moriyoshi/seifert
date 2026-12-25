@@ -1223,3 +1223,19 @@ Found wrong or underspecified in ARCHITECTURE.md (fixed):
 - The ECS module text said "an init process reaps orphans and forwards signals"; with the handover there is none.
 - CodeBuild remained in the context, the components, the ports table, the layering diagram, the timeouts and the
   milestones.
+
+## 2026-12-25 — tini as PID 1 on ECS
+
+The user chose option (b) for orphan reaping: as the ECS container's PID 1, the runner's credential handover
+re-executes through the image's static `tini` 0.19.0 instead of itself (`handover.ts`, `INIT_ENV`, `SEIFERT_INIT`),
+so tini is PID 1 with the scrubbed environment, reaps re-parented orphans and forwards SIGTERM and SIGINT to the
+runner. PID 1 without `SEIFERT_INIT` refuses to start; Lambda is unchanged (never PID 1). The binaries come from the
+GitHub release, pinned by SHA-256 in the Dockerfile (amd64 c5b0666b...30ee, arm64 eae1d3aa...48b9) and both detached
+signatures were verified with gpg against the maintainer's key 595E 85A6 B1B4 779E A4DA AEC7 0B58 8DFF 0527 A9B7
+(fetched from keys.openpgp.org; not certified in a web of trust).
+
+`scripts/verify-ecs-handover.mjs` now checks the runner child's signal mask rather than PID 1's: tini takes signals
+with sigtimedwait, so its SigCgt and SigBlk read 0 while it waits (the kernel still delivers them, through
+`real_blocked`). A new `stop` scenario checks forwarding end to end with `docker stop`. Result on a local arm64 image
+(seifert-runner:tini, sha256:ca41321b...0e29): 4 of 4 (stop, pid1, init, orphan with no zombie);
+`verify-lambda-runtime.mjs` still 2 of 2. Not verified on Fargate.

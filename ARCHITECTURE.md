@@ -1016,17 +1016,18 @@ exclusion, upload artifacts; or, for an apply: fetch, verify the plan hash, re-c
       session fetches fresh task role credentials from the URI it holds, so a job can run for as long as ECS allows.
       `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` and `AWS_WEB_IDENTITY_TOKEN_FILE` are refused (Terraform could read
       the token file). **No init process:** an init (`initProcessEnabled`, docker-init) is PID 1 with the
-      container's environment, which Terraform can read, so `ecs-runner` turns it off and the runner is PID 1. As
-      PID 1 its SIGTERM and SIGINT handlers stay installed for the whole run (the kernel delivers to a namespace's
-      init only the signals it handles), so `StopTask` still takes the graceful-stop path. Node does not reap
-      processes re-parented to it (libuv waits by PID for the children it spawned, and Node has no `waitpid(-1)`):
-      an orphan, for example a provider plugin left behind when Terraform is killed at the hard stop, stays a zombie
-      until the task ends. Each task runs one job and its end clears them; whether that is acceptable is open (see
-      [Open questions](#open-questions)). Verified offline (`scripts/verify-ecs-handover.mjs`, the runner image run
-      as an ECS container would run it, a fake credentials agent, 3 of 3): as PID 1 the runner hands over, asks the
-      agent with the handed-over URI and token, no readable environ holds any value, PID 1 catches SIGTERM and
-      SIGINT; under `docker run --init` it refuses, naming process 1, without a request; and a re-parented orphan
-      stays a zombie. Before the handover the URI was not usable from configuration either (defense in depth): the
+      container's environment, which Terraform can read, so `ecs-runner` turns it off and the runner starts as PID 1.
+      **tini as PID 1 (decided 2026-12-25):** Node cannot reap processes re-parented to it (libuv waits by PID for
+      the children it spawned; Node has no `waitpid(-1)`), so as PID 1 the handover re-executes through the image's
+      static `tini` 0.19.0 (`SEIFERT_INIT=/opt/seifert/bin/tini`; checksums pinned, signatures verified with the
+      maintainer's key), which keeps PID 1 with the scrubbed environment, runs the runner as its only child, reaps
+      every orphan (for example a provider plugin left behind when Terraform is killed at the hard stop) and
+      forwards SIGTERM and SIGINT, so `StopTask` still takes the graceful-stop path. PID 1 without `SEIFERT_INIT`
+      refuses to start. Verified offline (`scripts/verify-ecs-handover.mjs`, the runner image run as an ECS
+      container would run it, a fake credentials agent, 4 of 4): `docker stop` reaches tini's child, which exits on
+      SIGTERM; tini is PID 1 running the runner, which hands over, asks the agent with the handed-over URI and token,
+      catches SIGTERM and SIGINT, and no readable environ holds any value; under `docker run --init` it refuses,
+      naming process 1, without a request; and a re-parented orphan is reaped (no zombie). Before the handover the URI was not usable from configuration either (defense in depth): the
       AWS provider cannot be pointed at it (`scripts/verify-container-endpoint.mjs`, 7 of 7: its IMDS client keeps
       only the endpoint's host and asks `/latest/api/token` and `/latest/meta-data/...`; `credential_source =
       EcsContainer` reads only the container variables, which Terraform's environment does not carry), and `http`
@@ -1565,10 +1566,5 @@ to destroy its table, its KMS keys and the audit bucket.
 - Is AWS IAM Identity Center how approvers obtain credentials? S8 implements both bindings (`identity-center` with
   an email or prefix mapping, and an explicit `mapping`); a slot must name one. Which one deployments use, and
   whether Identity Center user names are email addresses there, is still open.
-- (S9 follow-up) Node as the ECS container's PID 1 does not reap re-parented orphans, so a provider plugin left
-  behind at a hard stop stays a zombie until the task (one job) ends. Accept that, or put a real reaper at PID 1:
-  the runner, after its handover, could execute `tini` (Debian's static `tini`, what docker-init is) with the
-  scrubbed environment, which then runs the runner as its child, reaps every orphan and forwards SIGTERM; that adds
-  a binary to the image. A native `waitpid(-1)` addon is the other way, and needs a compiler in the image build.
 - Do any stacks routinely apply for longer than an hour? Until answered, an `assume` mode slot is refused for a stack
   whose `maxTimeout` exceeds 1 hour (S8); such stacks need `direct` mode.

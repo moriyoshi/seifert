@@ -36,6 +36,7 @@ import {
   exposedEnvirons,
   type HandedOver,
   handOver,
+  INIT_ENV,
   needsHandOver,
   takeOver,
 } from "./handover.js";
@@ -520,6 +521,24 @@ async function lambdaMain(
   return 0;
 }
 
+/**
+ * As a container's PID 1 (ECS, no init process), the handover re-executes through the image's
+ * `tini` (`SEIFERT_INIT`), because Node cannot reap orphans re-parented to it. A Lambda runtime is
+ * never PID 1. PID 1 without `SEIFERT_INIT` is refused rather than left without a reaper.
+ */
+function initFor(
+  environment: Readonly<Record<string, string | undefined>>,
+  lambda: boolean,
+): { init?: string } {
+  if (lambda || process.pid !== 1) return {};
+  const init = environment[INIT_ENV];
+  if (init === undefined || !init.startsWith("/"))
+    throw new Error(
+      `the runner is PID 1 but ${INIT_ENV} does not name an init program (an absolute path)`,
+    );
+  return { init };
+}
+
 async function main(): Promise<number> {
   const lambda = process.env[RUNTIME_API_ENV] !== undefined;
   // A Lambda runtime always hands over (and so reports missing credentials); a container only when
@@ -538,6 +557,7 @@ async function main(): Promise<number> {
         execPath: process.execPath,
         args: [...process.execArgv, ...process.argv.slice(1)],
         tmp: "/tmp",
+        ...initFor(process.env, lambda),
       });
     } catch (error) {
       return refuseStart(

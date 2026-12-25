@@ -58,6 +58,8 @@ const commonSettings = {
     .startsWith("/")
     .default("/opt/seifert/providers"),
   SEIFERT_WORK_ROOT: z.string().startsWith("/").default("/tmp/seifert"),
+  /** The init program the handover runs the runner under as PID 1 (`handover.ts`, `INIT_ENV`). */
+  SEIFERT_INIT: z.string().startsWith("/").optional(),
   /** The soft deadline's lead over the hard one (ARCHITECTURE.md, "Timeouts"). */
   SEIFERT_GRACE_SEC: seconds(0, 3600, 120),
   /**

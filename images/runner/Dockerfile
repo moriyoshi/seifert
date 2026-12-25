@@ -65,8 +65,32 @@ RUN set -eu; \
       (cd /tmp/verify && TF_CLI_CONFIG_FILE=/tmp/mirror.rc /out/bin/terraform init -backend=false -input=false -lockfile=readonly); \
     done
 
+# tini 0.19.0, the static build: PID 1 on ECS after the credential handover, because Node cannot
+# reap orphans re-parented to it (packages/runner/src/handover.ts). Checksums checked 2026-12-25;
+# both binaries' detached signatures verified with the maintainer's key (Thomas Orozco,
+# 595E 85A6 B1B4 779E A4DA AEC7 0B58 8DFF 0527 A9B7).
+FROM ${BUILDER_IMAGE} AS tini
+ARG TARGETARCH
+ARG TINI_VERSION=0.19.0
+ARG TINI_SHA256_AMD64=c5b0666b4cb676901f90dfcb37106783c5fe2077b04590973b885950611b30ee
+ARG TINI_SHA256_ARM64=eae1d3aa50c48fb23b8cbdf4e369d0910dfc538566bfd09df89a774aa84a48b9
+RUN set -eu; \
+    case "${TARGETARCH}" in \
+      amd64) sum="${TINI_SHA256_AMD64}" ;; \
+      arm64) sum="${TINI_SHA256_ARM64}" ;; \
+      *) echo "unsupported architecture ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates curl; \
+    mkdir -p /out/bin; \
+    curl -fsSLo /out/bin/tini \
+      "https://github.com/krallin/tini/releases/download/v${TINI_VERSION}/tini-static-${TARGETARCH}"; \
+    echo "${sum}  /out/bin/tini" | sha256sum -c -; \
+    chmod 0555 /out/bin/tini
+
 FROM ${RUNTIME_IMAGE}
 COPY --from=terraform /out/bin/terraform /opt/seifert/bin/terraform
+COPY --from=tini /out/bin/tini /opt/seifert/bin/tini
 COPY --from=terraform /out/providers /opt/seifert/providers
 COPY runner.mjs /opt/seifert/runner.mjs
 # Later (generators are disabled, decided 2026-12-23): generator steps (ARCHITECTURE.md, "Sources"). Each supported tool is baked in at the
@@ -82,13 +106,14 @@ COPY runner.mjs /opt/seifert/runner.mjs
 # root, SEIFERT_JOB_ROLE_ARN from the ecs-runner module) and RunTask the job's (SEIFERT_JOB_ID,
 # SEIFERT_STACK, SEIFERT_PLAN_ID).
 ENV SEIFERT_TERRAFORM=/opt/seifert/bin/terraform \
+    SEIFERT_INIT=/opt/seifert/bin/tini \
     SEIFERT_PROVIDER_MIRROR=/opt/seifert/providers \
     SEIFERT_WORK_ROOT=/tmp/seifert \
     NODE_ENV=production
 USER 65532:65532
 WORKDIR /tmp
 # One entry point for every executor: ECS runs it as the container's PID 1 (no init process) with the job
-# values in the environment; as a Lambda container image (AWS_LAMBDA_RUNTIME_API set) it serves the runtime
+# values in the environment, and the handover makes tini PID 1 with the runner as its child; as a Lambda container image (AWS_LAMBDA_RUNTIME_API set) it serves the runtime
 # API (packages/runner/src/lambda.ts). On both it first hands its base credentials (Lambda's keys, ECS's
 # container credentials URI) over to a re-executed image of itself and refuses to start while any readable
 # /proc/<pid>/environ still holds them (packages/runner/src/handover.ts). CodeBuild is not supported: it

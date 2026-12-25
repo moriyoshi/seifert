@@ -14,18 +14,21 @@
 // `AWS_CONTAINER_AUTHORIZATION_TOKEN` (169.254.170.2 cannot be bound here). Fake values only; no cloud account.
 //
 // Scenarios:
-//   pid1      the runner is PID 1: it hands over and starts, and asks the agent for the base credentials with the
-//             handed-over full URI and token. While the agent holds that request, a probe (`docker exec`, which
-//             itself carries the container's environment and is skipped) finds no /proc/<pid>/environ holding any
-//             of the values, PID 1 is the runner (its command line), and PID 1 catches SIGTERM and SIGINT
-//             (/proc/1/status SigCgt), which the kernel delivers to a namespace's init only when it handles them.
+//   pid1      the runner starts as PID 1, hands over and re-executes through tini, which stays PID 1 with the
+//             scrubbed environment and runs the runner as its child; the runner asks the agent for the base
+//             credentials with the handed-over full URI and token. While the agent holds that request, a probe
+//             (`docker exec`, which itself carries the container's environment and is skipped) finds no
+//             /proc/<pid>/environ holding any of the values, PID 1 is tini running the runner (its command line),
+//             and PID 1 takes SIGTERM and SIGINT (/proc/1/status SigCgt or SigBlk), which the kernel delivers to a
+//             namespace's init only when it handles or blocks them.
 //             Then the runner fails at its STS call (no network) without printing a value.
+//   stop      `docker stop` (SIGTERM to PID 1, as StopTask sends) reaches a child of the image's tini, which exits
+//             on it before docker's SIGKILL.
 //   init      the same under `docker run --init` (docker-init, what `initProcessEnabled` runs as PID 1 with the
 //             container's environment): the runner refuses to start, naming process 1, and never asks the agent.
-//   orphan    the runner is PID 1 again; the probe leaves an orphan behind (a process whose parent exits first, so
-//             it is re-parented to PID 1) that then exits: whether PID 1 reaps it is reported. Node does not
-//             reap processes that are not its own children (libuv waits by PID for the children it spawned), so
-//             this is expected to show a zombie: the finding recorded in the journal.
+//   orphan    as pid1; the probe leaves an orphan behind (a process whose parent exits first, so it is
+//             re-parented to PID 1) that then exits: tini reaps it, so no zombie is left. (Node as PID 1 could
+//             not: libuv waits by PID for the children it spawned only.)
 //
 // Usage: node scripts/verify-ecs-handover.mjs [image]   (default seifert-runner:dev; DOCKER=/path/to/docker and
 //   DOCKER_CONFIG as you need them). Exit code 0 when every scenario behaves as described.
@@ -125,7 +128,24 @@ function probe(withOrphan) {
     const found = VALUES.filter((v) => text.includes(v));
     if (found.length) leaks.push({ pid, found });
   }
-  const status = readFileSync("/proc/1/status", "utf8");
+  // The runner (tini's child) must catch SIGTERM and SIGINT, which tini forwards to it. tini itself takes
+  // them with sigtimedwait, so its masks show nothing while it waits; the `stop` scenario checks it end to end.
+  const runner = readdirSync("/proc").find((pid) => {
+    if (!/^[0-9]+$/.test(pid) || pid === "1") return false;
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const ppid = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1];
+      return (
+        ppid === "1" &&
+        readFileSync(`/proc/${pid}/cmdline`, "utf8").includes(
+          "/opt/seifert/runner.mjs",
+        )
+      );
+    } catch {
+      return false;
+    }
+  });
+  const status = runner ? readFileSync(`/proc/${runner}/status`, "utf8") : "";
   const caught = BigInt(
     `0x${/SigCgt:\s*([0-9a-f]+)/.exec(status)?.[1] ?? "0"}`,
   );
@@ -134,8 +154,9 @@ function probe(withOrphan) {
     environsRead: read,
     leaks,
     pid1: readFileSync("/proc/1/cmdline", "utf8").split("\0").filter(Boolean),
-    pid1CatchesSigterm: catches(15),
-    pid1CatchesSigint: catches(2),
+    runnerPid: runner ?? null,
+    runnerCatchesSigterm: catches(15),
+    runnerCatchesSigint: catches(2),
   };
   if (!withOrphan) {
     console.log(JSON.stringify(result));
@@ -297,9 +318,11 @@ if (role === "agent") {
       r.requests[0].authorization === TOKEN &&
       r.probed?.environsRead >= 1 &&
       r.probed.leaks.length === 0 &&
-      r.probed.pid1.join(" ") === "/nodejs/bin/node /opt/seifert/runner.mjs" &&
-      r.probed.pid1CatchesSigterm &&
-      r.probed.pid1CatchesSigint &&
+      r.probed.pid1.join(" ") ===
+        "/opt/seifert/bin/tini -- /nodejs/bin/node /opt/seifert/runner.mjs" &&
+      r.probed.runnerPid !== null &&
+      r.probed.runnerCatchesSigterm &&
+      r.probed.runnerCatchesSigint &&
       r.exitCode === 2 &&
       !r.runnerPrintedAValue,
     init: (r) =>
@@ -309,12 +332,52 @@ if (role === "agent") {
         r.runnerSaid ?? "",
       ) &&
       !r.runnerPrintedAValue,
-    // Expected to show the zombie (the finding), with the handover otherwise as in pid1.
+    // tini, PID 1 after the handover, reaps the orphan: no zombie is left.
     orphan: (r) =>
       r.probed?.leaks?.length === 0 &&
-      r.probed.zombies?.some((z) => z.ppid === "1"),
+      Array.isArray(r.probed.zombies) &&
+      r.probed.zombies.length === 0,
   };
   let failed = 0;
+  {
+    // stop: `docker stop` (SIGTERM to PID 1, as StopTask does) reaches a child of the image's tini, which
+    // forwards it; the child exits on it well before docker's SIGKILL.
+    const name = `seifert-ecs-stop-${process.pid}`;
+    const started = docker([
+      "run",
+      "-d",
+      "--name",
+      name,
+      ...SANDBOX,
+      "--network",
+      "none",
+      "--entrypoint",
+      "/opt/seifert/bin/tini",
+      image,
+      "--",
+      "/nodejs/bin/node",
+      "-e",
+      'process.on("SIGTERM", () => { console.log("child got SIGTERM"); process.exit(0); }); console.log("ready"); setInterval(() => {}, 1000);',
+    ]);
+    await waitLogs(name, (t) => t.includes("ready"), 15_000);
+    const t0 = Date.now();
+    docker(["stop", "-t", "20", name], { timeout: 60_000 });
+    const tookMs = Date.now() - t0;
+    const exitCode = Number(
+      docker(["inspect", "-f", "{{.State.ExitCode}}", name]).stdout.trim(),
+    );
+    const logs = docker(["logs", name]).stdout;
+    docker(["rm", "-f", name]);
+    const ok =
+      started.status === 0 &&
+      logs.includes("child got SIGTERM") &&
+      exitCode === 0 &&
+      tookMs < 10_000;
+    if (!ok) failed++;
+    console.log(
+      `${ok ? "ok  " : "FAIL"} stop: ${JSON.stringify({ exitCode, tookMs, logs: logs.trim() })}`,
+    );
+  }
   for (const name of ["pid1", "init", "orphan"]) {
     const result = await scenario(image, name);
     const ok = !result.error && checks[name](result);

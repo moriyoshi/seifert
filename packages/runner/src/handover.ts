@@ -19,7 +19,9 @@
  * 1. {@link handOver}: the credential variables go to a 0600 file in a fresh 0700 directory under
  *    `/tmp`, and the process re-executes itself (`process.execve`, same PID) with an environment
  *    without them or the metadata variables, naming the file in {@link BASE_CREDENTIALS_FILE_ENV}.
- *    `/proc/<pid>/environ` shows the environment of the current image only.
+ *    `/proc/<pid>/environ` shows the environment of the current image only. As PID 1 on ECS it
+ *    re-executes through `tini` instead, which keeps PID 1 (with the scrubbed environment) and
+ *    starts the runner as its child, so orphans are reaped.
  * 2. {@link takeOver}: the new image reads the file and unlinks it (and its directory) before
  *    anything else runs; no Terraform process exists yet, so nothing else can have read it. The
  *    values are kept in memory only: on ECS the runner fetches fresh base credentials from the
@@ -29,6 +31,9 @@
  *    them. Terraform can read exactly what the runner can, so this check, made on the real platform
  *    at every start, is what makes the claim hold there.
  */
+
+/** The init program the handover re-executes through as PID 1 (the image sets `/opt/seifert/bin/tini`). */
+export const INIT_ENV = "SEIFERT_INIT";
 
 /** The handover file's path, set only on the re-executed image. */
 export const BASE_CREDENTIALS_FILE_ENV = "SEIFERT_BASE_CREDENTIALS_FILE";
@@ -102,6 +107,12 @@ export interface HandOverDeps {
   args: string[];
   /** The handover directory's parent (`/tmp`). */
   tmp: string;
+  /**
+   * An init program (the image's static `tini`) to re-execute through when the runner is PID 1
+   * (ECS without an init process): it becomes PID 1 with the scrubbed environment, reaps orphans
+   * re-parented to it (Node cannot) and forwards SIGTERM and SIGINT to the runner, its only child.
+   */
+  init?: string;
 }
 
 /**
@@ -151,6 +162,12 @@ export function handOver(
     )
       next[name] = value;
   next[BASE_CREDENTIALS_FILE_ENV] = file;
+  if (deps.init !== undefined)
+    return deps.execve(
+      deps.init,
+      [deps.init, "--", deps.execPath, ...deps.args],
+      next,
+    );
   return deps.execve(deps.execPath, [deps.execPath, ...deps.args], next);
 }
 

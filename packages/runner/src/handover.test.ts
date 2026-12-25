@@ -64,6 +64,47 @@ function roundTrip(environment: Record<string, string>) {
 }
 
 describe("the base credentials' handover", () => {
+  it("as PID 1, re-executes through the init program with the scrubbed environment", () => {
+    let exec: { file: string; args: string[]; env: Record<string, string> } = {
+      file: "",
+      args: [],
+      env: {},
+    };
+    expect(() =>
+      handOver(
+        {
+          AWS_CONTAINER_CREDENTIALS_RELATIVE_URI: "/v2/credentials/abc",
+          SEIFERT_JOB_ID: "job-1",
+        },
+        {
+          mkdtemp: (prefix) => `${prefix}abc123`,
+          writeFile: () => {},
+          execve: (file, args, env) => {
+            exec = { file, args, env };
+            throw new Error("exec");
+          },
+          execPath: "/nodejs/bin/node",
+          args: ["/opt/seifert/runner.mjs"],
+          tmp: "/tmp",
+          init: "/opt/seifert/bin/tini",
+        },
+      ),
+    ).toThrow("exec");
+    expect(exec.file).toBe("/opt/seifert/bin/tini");
+    expect(exec.args).toEqual([
+      "/opt/seifert/bin/tini",
+      "--",
+      "/nodejs/bin/node",
+      "/opt/seifert/runner.mjs",
+    ]);
+    expect(exec.env).not.toHaveProperty(
+      "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    );
+    expect(exec.env.SEIFERT_BASE_CREDENTIALS_FILE).toBe(
+      "/tmp/seifert-base-abc123/credentials.json",
+    );
+  });
+
   it("Lambda: writes the keys to a 0600 file and re-executes without them", () => {
     expect(needsHandOver(lambda, true)).toBe(true);
     const { files, exec, path, removed, taken } = roundTrip(lambda);

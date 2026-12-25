@@ -42,10 +42,8 @@
   `TimeoutSeconds` and its error names for a function error; `x-amzn-RequestId` of an `Event` invocation being the
   runtime's `Lambda-Runtime-Aws-Request-Id`; the job role trusting several base roles; VPC attachment with the
   inline ENI policy; Lambda setting the ECR repository policy for the image.
-- Decision needed (S9 follow-up): Node as the ECS container's PID 1 does not reap re-parented orphans (verified in the
-  image, `scripts/verify-ecs-handover.mjs` scenario `orphan`): a provider plugin left behind at a hard stop stays a
-  zombie until the task ends. Accept (one job per task), or exec `tini` after the handover, or a native
-  `waitpid(-1)` addon (ARCHITECTURE.md "Open questions").
+- Not verified (needs AWS): tini as PID 1 on Fargate (the `execve` into tini, SIGTERM from `StopTask` forwarded to
+  the runner).
 - Not verified (needs AWS, S9 follow-up): what real Fargate puts in the container's environment besides the relative
   URI and the metadata variables, and that nothing else in the task's PID namespace holds them (the runner refuses
   to start otherwise, so the ECS executor would not run); `process.execve` as PID 1 on Fargate; `StopTask`'s SIGTERM
