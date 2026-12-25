@@ -10,6 +10,7 @@ import {
   groupByModule,
   groupByObligation,
   parseRoute,
+  reviewSummary,
   routePath,
   slotStatus,
   timeline,
@@ -233,5 +234,74 @@ describe("the dashboard's view-model", () => {
       body: "{}",
     });
     expect(requestInit("GET").headers).not.toHaveProperty("x-seifert-csrf");
+  });
+});
+
+describe("managed reviewers' verdicts (S11a)", () => {
+  const verdict = (
+    decision: "approve" | "reject" | "abstain",
+    extra: Record<string, unknown> = {},
+  ) => ({
+    id: `r-${decision}`,
+    at: 50,
+    decision,
+    obligations: ["ai-review"],
+    principal: {
+      canonicalId: "reviewer:planreview",
+      issuer: "seifert:reviewer",
+      actor: "ai",
+    },
+    review: {
+      reviewer: "planreview",
+      risk: "high",
+      rationale: "Deletes the database.",
+      findings: [
+        {
+          severity: "high",
+          address: "aws_db_instance.main",
+          message: "deleted",
+        },
+      ],
+      ...extra,
+    },
+  });
+  it("marks a verdict as an AI's, and an abstention as never counting", () => {
+    expect(reviewSummary(verdict("reject"))).toBe(
+      "AI reviewer planreview rejected, risk high, 1 finding",
+    );
+    expect(
+      reviewSummary(
+        verdict("abstain", { findings: [], abstain: { reason: "timeout" } }),
+      ),
+    ).toBe(
+      "AI reviewer planreview abstained (timeout; never counts), risk high",
+    );
+    expect(
+      reviewSummary({ ...verdict("approve"), review: undefined }),
+    ).toBeUndefined();
+  });
+  it("puts the request and the verdict on the job's timeline", () => {
+    const gated = {
+      ...job,
+      gate: {
+        openedAt: 10,
+        stages: { owners: 11 },
+        reviews: { planreview: 12 },
+      },
+    };
+    const entries = timeline(
+      gated,
+      [],
+      [verdict("approve", { risk: "low", findings: [] })],
+    );
+    expect(entries.map((e) => e.label)).toEqual(
+      expect.arrayContaining([
+        "AI review requested",
+        "AI reviewer planreview approved, risk low",
+      ]),
+    );
+    expect(entries.find((e) => e.label.startsWith("AI reviewer"))?.detail).toBe(
+      "Deletes the database.",
+    );
   });
 });

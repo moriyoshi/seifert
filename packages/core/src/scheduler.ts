@@ -1645,6 +1645,14 @@ export class Scheduler {
     jobId: string,
     status: JobStatus | readonly JobStatus[],
     update: (gate: GateRecord) => GateRecord | null,
+    /** Audit events written in the same transaction (S11a: `review.requested`). */
+    events: (
+      job: JobRecord,
+      gate: GateRecord,
+    ) => {
+      type: string;
+      data?: JsonValue;
+    }[] = () => [],
   ): Promise<StepOutcome> {
     const statuses: readonly JobStatus[] =
       typeof status === "string" ? [status] : status;
@@ -1678,6 +1686,13 @@ export class Scheduler {
           job: next,
           expected: { status: job.status, version: job.version },
         },
+        ...events(job, gate).map((event) =>
+          this.audit(job.stack, event.type, {
+            jobId: job.id,
+            ...(job.planId ? { planId: job.planId } : {}),
+            ...(event.data === undefined ? {} : { data: event.data }),
+          }),
+        ),
       ]);
       if (result.ok) return { ok: true, job: next };
     }
@@ -1730,6 +1745,19 @@ export class Scheduler {
                 carriedFrom: {
                   planId: decision.carriedFrom.planId,
                   decisionId: decision.carriedFrom.decisionId,
+                },
+              }
+            : {}),
+          // A managed reviewer's verdict (S11a): who, the risk, and why it abstained.
+          ...(decision.review
+            ? {
+                review: {
+                  reviewer: decision.review.reviewer,
+                  risk: decision.review.risk,
+                  findings: decision.review.findings.length,
+                  ...(decision.review.abstain
+                    ? { abstain: { ...decision.review.abstain } }
+                    : {}),
                 },
               }
             : {}),

@@ -48,6 +48,17 @@ async function environment(overrides: Record<string, string> = {}) {
         },
       },
     }),
+    // The example's managed reviewer (S11a), as the platform renders it for steps.
+    SEIFERT_REVIEWERS: JSON.stringify({
+      planreview: {
+        adapter: "reviewer-lambda",
+        config: {
+          functionArn:
+            "arn:aws:lambda:ap-northeast-1:111111111111:function:seifert-example-reviewer:live",
+          timeoutSec: 60,
+        },
+      },
+    }),
     SEIFERT_EXECUTORS: JSON.stringify({
       ecs: {
         adapter: "executor-ecs",

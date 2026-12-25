@@ -37,7 +37,9 @@ export const PORT_KINDS: readonly PortKind[] = [
 /**
  * `steps` is the step handlers the job workflow invokes (the workflow engine itself is the
  * `orchestrator` port's resource), `runner` is the job program the executors start, and `reviewer`
- * is a managed AI reviewer function the deployment hosts itself.
+ * is a managed AI reviewer function the deployment hosts itself (TODO(S11b): the reference
+ * reviewer; S11a's `reviewers` slot calls existing functions and endpoints, and the platforms
+ * refuse this role until then).
  */
 export type FunctionRole =
   | "api"
@@ -74,7 +76,6 @@ export const SLOT_KINDS: Readonly<Record<string, PortKind>> = {
   blob: "blob",
   vault: "vault",
   notifier: "notifier",
-  reviewer: "reviewer",
   signer: "signer",
   audit: "audit",
 };
@@ -85,6 +86,8 @@ export const SLOT_KINDS: Readonly<Record<string, PortKind>> = {
 export const KEYED_SLOTS = {
   executors: { kind: "executor", prefix: "executor-" },
   sources: { kind: "source", prefix: "source-" },
+  /** Managed AI reviewers (S11a), named by obligations as `<key>` or `reviewer:<key>`. */
+  reviewers: { kind: "reviewer", prefix: "reviewer-" },
 } as const satisfies Record<string, { kind: PortKind; prefix: string }>;
 /** The manifest kind of a top-level selection path. */
 export function slotKind(path: string): PortKind | undefined {
@@ -550,7 +553,11 @@ export interface DeploymentConfig {
   blob: AdapterSelection;
   vault: AdapterSelection;
   notifier?: AdapterSelection;
-  reviewer?: AdapterSelection;
+  /**
+   * Managed AI reviewers by name (S11a): the principal `reviewer:<name>`, called when a stage
+   * whose obligations name it opens. Each selection's config carries its evaluation record.
+   */
+  reviewers?: Record<string, AdapterSelection>;
   /** Signs Seifert-issued tokens (later: machine clients). */
   signer?: AdapterSelection;
   /** The audit archive (S3 with Object Lock) the workflow exports audit and decision records to. */

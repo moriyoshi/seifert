@@ -65,6 +65,15 @@
                   }
                 ]
               }
+            },
+            {
+              "id": "ai-review",
+              "scope": "all",
+              "require": {
+                "ai": 1,
+                "reviewers": ["planreview"]
+              },
+              "carryOver": false
             }
           ]
         }

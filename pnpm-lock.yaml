@@ -211,6 +211,9 @@ importers:
       '@moriyoshi/seifert-platform-aws':
         specifier: workspace:*
         version: link:../../packages/platforms/aws
+      '@moriyoshi/seifert-reviewer-lambda':
+        specifier: workspace:*
+        version: link:../../packages/adapters/reviewer-lambda
       '@moriyoshi/seifert-source-github-app':
         specifier: workspace:*
         version: link:../../packages/adapters/source-github-app
@@ -372,6 +375,35 @@ importers:
         specifier: workspace:*
         version: link:../../testing
 
+  packages/adapters/reviewer-http:
+    dependencies:
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@moriyoshi/seifert-core':
+        specifier: workspace:*
+        version: link:../../core
+      '@moriyoshi/seifert-testing':
+        specifier: workspace:*
+        version: link:../../testing
+
+  packages/adapters/reviewer-lambda:
+    dependencies:
+      '@moriyoshi/seifert-aws-signing':
+        specifier: workspace:*
+        version: link:../../aws-signing
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@moriyoshi/seifert-core':
+        specifier: workspace:*
+        version: link:../../core
+      '@moriyoshi/seifert-testing':
+        specifier: workspace:*
+        version: link:../../testing
+
   packages/adapters/signer-aws-kms:
     dependencies:
       '@moriyoshi/seifert-aws-signing':
@@ -508,6 +540,9 @@ importers:
       '@moriyoshi/seifert-platform-aws':
         specifier: workspace:*
         version: link:../platforms/aws
+      '@moriyoshi/seifert-platform-standalone':
+        specifier: workspace:*
+        version: link:../platforms/standalone
       '@moriyoshi/seifert-runner':
         specifier: workspace:*
         version: link:../runner
@@ -521,6 +556,9 @@ importers:
       '@moriyoshi/seifert-deployment-aws-example':
         specifier: workspace:*
         version: link:../../deployments/aws-example
+      '@moriyoshi/seifert-testing':
+        specifier: workspace:*
+        version: link:../testing
 
   packages/core:
     dependencies:
@@ -582,6 +620,12 @@ importers:
       '@moriyoshi/seifert-orchestrator-sfn':
         specifier: workspace:*
         version: link:../../adapters/orchestrator-sfn
+      '@moriyoshi/seifert-reviewer-http':
+        specifier: workspace:*
+        version: link:../../adapters/reviewer-http
+      '@moriyoshi/seifert-reviewer-lambda':
+        specifier: workspace:*
+        version: link:../../adapters/reviewer-lambda
       '@moriyoshi/seifert-source-github-app':
         specifier: workspace:*
         version: link:../../adapters/source-github-app
@@ -628,6 +672,9 @@ importers:
       '@moriyoshi/seifert-orchestrator-inprocess':
         specifier: workspace:*
         version: link:../../adapters/orchestrator-inprocess
+      '@moriyoshi/seifert-reviewer-http':
+        specifier: workspace:*
+        version: link:../../adapters/reviewer-http
       '@moriyoshi/seifert-source-s3':
         specifier: workspace:*
         version: link:../../adapters/source-s3

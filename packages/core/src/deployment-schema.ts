@@ -137,6 +137,14 @@ const selectionSchema: z.ZodType<AdapterSelection> = z.lazy(() =>
 const keyedSelections = z
   .record(slotKey, selectionSchema)
   .refine((value) => Object.keys(value).length > 0, "At least one is required");
+/** A managed reviewer's name is also its principal's ID (`reviewer:<name>`): at most 32 characters. */
+const reviewerSelections = z
+  .record(z.string().regex(/^[a-z][a-z0-9]{0,31}$/), selectionSchema)
+  .refine(
+    (value) => Object.keys(value).length > 0,
+    "At least one, or none at all",
+  )
+  .refine((value) => Object.keys(value).length <= 8, "At most 8 reviewers");
 export const rootSchema = z.strictObject({
   name: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
   protection: z.enum(["production", "disposable"]).default("production"),
@@ -173,7 +181,7 @@ export const rootSchema = z.strictObject({
   blob: selectionSchema,
   vault: selectionSchema,
   notifier: selectionSchema.optional(),
-  reviewer: selectionSchema.optional(),
+  reviewers: reviewerSelections.optional(),
   signer: selectionSchema.optional(),
   audit: selectionSchema.optional(),
   // Checked by `authSettingsIssues` (auth-settings.ts), which names each problem's setting path.

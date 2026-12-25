@@ -40,6 +40,11 @@ export const CANONICAL_ID_PREFIX =
   /^[a-z][a-z0-9-]{0,31}:[A-Za-z0-9._~/:-]{0,64}$/;
 /** Namespace of the email rule; a claim rule may not produce it. */
 export const EMAIL_NAMESPACE = "email:";
+/**
+ * Namespace of the deployment's managed reviewers (S11a, `reviewer.ts`): only the workflow records
+ * decisions as them, so no token's canonical ID may be in it.
+ */
+export const RESERVED_REVIEWER_NAMESPACE = "reviewer:";
 const EMAIL = /^[^\s@\p{Cc}]+@[^\s@\p{Cc}]+$/u;
 const MAX_EMAIL_LENGTH = 320;
 const MAX_CLAIM_ID_LENGTH = 256;
@@ -84,6 +89,7 @@ export function canonicalIdOf(
         : undefined;
   if (!value || value.length > MAX_CLAIM_ID_LENGTH) return undefined;
   const id = `${rule.prefix ?? ""}${value}`;
+  if (id.startsWith(RESERVED_REVIEWER_NAMESPACE)) return undefined;
   return CANONICAL_ID.test(id) ? id : undefined;
 }
 

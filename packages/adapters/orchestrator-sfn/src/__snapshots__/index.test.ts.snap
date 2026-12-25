@@ -276,6 +276,44 @@ exports[`orchestrator-sfn > generates the job workflow's state machine 1`] = `
       ],
       "Type": "Task",
     },
+    "Review": {
+      "Arguments": {
+        "FunctionName": "arn:aws:lambda:ap-northeast-1:111111111111:function:seifert-steps",
+        "InvocationType": "Event",
+        "Payload": {
+          "state": "{% $states.input %}",
+          "step": "review",
+        },
+      },
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL",
+          ],
+          "Next": "Gate",
+          "Output": "{% $merge([$sift($states.input, function($v, $k) { $k != 'review' }), {'next': 'gate'}]) %}",
+        },
+      ],
+      "Next": "Gate",
+      "Output": "{% $merge([$sift($states.input, function($v, $k) { $k != 'review' }), {'next': 'gate'}]) %}",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Retry": [
+        {
+          "BackoffRate": 2,
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException",
+            "Lambda.ClientExecutionTimeoutException",
+          ],
+          "IntervalSeconds": 2,
+          "JitterStrategy": "FULL",
+          "MaxAttempts": 6,
+        },
+      ],
+      "Type": "Task",
+    },
     "Route": {
       "Choices": [
         {
@@ -309,6 +347,10 @@ exports[`orchestrator-sfn > generates the job workflow's state machine 1`] = `
         {
           "Condition": "{% $states.input.next = 'gateWait' %}",
           "Next": "GateWait",
+        },
+        {
+          "Condition": "{% $states.input.next = 'review' %}",
+          "Next": "Review",
         },
         {
           "Condition": "{% $states.input.next = 'notify' %}",

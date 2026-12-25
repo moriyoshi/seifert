@@ -225,7 +225,12 @@ export function jobView(job: JobRecord): JobView {
       : {}),
     ...(job.gate
       ? {
-          gate: { openedAt: job.gate.openedAt, stages: { ...job.gate.stages } },
+          gate: {
+            openedAt: job.gate.openedAt,
+            stages: { ...job.gate.stages },
+            // The managed reviews the gate asked for (S11a), by reviewer.
+            ...(job.gate.reviews ? { reviews: { ...job.gate.reviews } } : {}),
+          },
         }
       : {}),
     ...(job.carryOverFrom ? { carryOverFrom: job.carryOverFrom } : {}),
@@ -275,6 +280,19 @@ export function decisionView(decision: DecisionRecord): DecisionView {
     ...(decision.comment === undefined ? {} : { comment: decision.comment }),
     ...(decision.carriedFrom
       ? { carriedFrom: { ...decision.carriedFrom } }
+      : {}),
+    ...(decision.review
+      ? {
+          review: {
+            reviewer: decision.review.reviewer,
+            risk: decision.review.risk,
+            rationale: decision.review.rationale,
+            findings: decision.review.findings.map((f) => ({ ...f })),
+            ...(decision.review.abstain
+              ? { abstain: { ...decision.review.abstain } }
+              : {}),
+          },
+        }
       : {}),
   };
 }

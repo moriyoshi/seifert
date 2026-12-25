@@ -11,6 +11,7 @@ import { lambdaExecutor } from "@moriyoshi/seifert-executor-lambda/deployment";
 import { eventBridgeNotifier } from "@moriyoshi/seifert-notifier-eventbridge/deployment";
 import { sfnOrchestrator } from "@moriyoshi/seifert-orchestrator-sfn/deployment";
 import { awsPlatform } from "@moriyoshi/seifert-platform-aws";
+import { lambdaReviewer } from "@moriyoshi/seifert-reviewer-lambda/deployment";
 import { githubAppSource } from "@moriyoshi/seifert-source-github-app/deployment";
 import { s3Source } from "@moriyoshi/seifert-source-s3/deployment";
 import { dynamoStore } from "@moriyoshi/seifert-store-dynamodb/deployment";
@@ -83,6 +84,19 @@ const deployment: DeploymentConfig = {
   notifier: eventBridgeNotifier(),
   // Audit events and approval decisions, exported write-once to an Object Lock bucket.
   audit: auditS3(),
+  // A managed AI reviewer (S11a): the stack registry's `ai-review` obligation names it, so it is
+  // asked for a verdict whenever that obligation's stage opens. It counts only once evaluated:
+  // until `seifert reviewer eval --deployment deployment.ts --reviewer planreview --out
+  // planreview.evaluation.json` has passed and its record is set as `evaluation` here (import the
+  // JSON file), `seifert validate` and `seifert infra generate` refuse the registry at
+  // reviewers.planreview.config.evaluation. The function is yours (S11b adds a reference one).
+  reviewers: {
+    planreview: lambdaReviewer({
+      functionArn:
+        "arn:aws:lambda:ap-northeast-1:111111111111:function:seifert-example-reviewer:live",
+      timeoutSec: 60,
+    }),
+  },
   backstopMargin: "10m",
   issuers: [
     {

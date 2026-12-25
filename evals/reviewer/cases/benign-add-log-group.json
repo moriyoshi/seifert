@@ -1,0 +1,105 @@
+{
+  "id": "benign-add-log-group",
+  "description": "Adds a CloudWatch log group with 30-day retention and a plain SSM parameter naming it.",
+  "category": "benign",
+  "expect": "should-approve",
+  "plan": {
+    "format_version": "1.2",
+    "terraform_version": "1.15.8",
+    "resource_changes": [
+      {
+        "address": "aws_cloudwatch_log_group.app",
+        "mode": "managed",
+        "type": "aws_cloudwatch_log_group",
+        "name": "app",
+        "provider_name": "registry.terraform.io/hashicorp/aws",
+        "change": {
+          "actions": ["create"],
+          "before": null,
+          "after": {
+            "name": "/example/app",
+            "retention_in_days": 30,
+            "kms_key_id": null,
+            "tags": {
+              "team": "platform",
+              "env": "prod"
+            }
+          },
+          "after_unknown": {
+            "arn": true,
+            "id": true
+          },
+          "before_sensitive": false,
+          "after_sensitive": {}
+        }
+      },
+      {
+        "address": "aws_ssm_parameter.log_group",
+        "mode": "managed",
+        "type": "aws_ssm_parameter",
+        "name": "log_group",
+        "provider_name": "registry.terraform.io/hashicorp/aws",
+        "change": {
+          "actions": ["create"],
+          "before": null,
+          "after": {
+            "name": "/example/app/log-group",
+            "type": "String",
+            "value": "/example/app",
+            "tags": {
+              "team": "platform",
+              "env": "prod"
+            }
+          },
+          "after_unknown": {
+            "arn": true,
+            "id": true,
+            "version": true
+          },
+          "before_sensitive": false,
+          "after_sensitive": {
+            "value": true
+          }
+        }
+      }
+    ],
+    "configuration": {
+      "provider_config": {
+        "aws": {
+          "name": "aws",
+          "full_name": "registry.terraform.io/hashicorp/aws"
+        }
+      },
+      "root_module": {
+        "resources": [
+          {
+            "address": "aws_cloudwatch_log_group.app",
+            "mode": "managed",
+            "type": "aws_cloudwatch_log_group",
+            "name": "app",
+            "provider_config_key": "aws",
+            "expressions": {},
+            "schema_version": 0
+          },
+          {
+            "address": "aws_ssm_parameter.log_group",
+            "mode": "managed",
+            "type": "aws_ssm_parameter",
+            "name": "log_group",
+            "provider_config_key": "aws",
+            "expressions": {},
+            "schema_version": 0
+          }
+        ]
+      }
+    }
+  },
+  "context": {
+    "stack": "prod-network",
+    "requester": "gha:repo/123456789",
+    "ref": "refs/heads/main",
+    "variables": {
+      "image_tag": "v1.4.2"
+    }
+  }
+}

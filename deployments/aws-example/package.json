@@ -14,6 +14,7 @@
     "@moriyoshi/seifert-notifier-eventbridge": "workspace:*",
     "@moriyoshi/seifert-orchestrator-sfn": "workspace:*",
     "@moriyoshi/seifert-platform-aws": "workspace:*",
+    "@moriyoshi/seifert-reviewer-lambda": "workspace:*",
     "@moriyoshi/seifert-source-github-app": "workspace:*",
     "@moriyoshi/seifert-source-s3": "workspace:*",
     "@moriyoshi/seifert-store-dynamodb": "workspace:*",

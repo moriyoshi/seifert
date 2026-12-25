@@ -2,6 +2,7 @@
 import {
   type DeploymentConfig,
   deploymentRegistryOptions,
+  deploymentReviewerOptions,
   deriveDeployment,
   parseStackRegistry,
   resolveDeployment,
@@ -279,6 +280,85 @@ describe("the aws platform", () => {
     });
   });
 
+  it("gives steps its managed reviewers without their records, and the invoke grant for that function only (S11a)", () => {
+    const main = generated();
+    const platform = main.module.platform as {
+      json_environment: Record<string, Record<string, unknown>>;
+      functions: Record<string, { policies: string[] }>;
+    };
+    expect(platform.json_environment.shared?.SEIFERT_REVIEWERS).toEqual({
+      planreview: {
+        adapter: "reviewer-lambda",
+        config: {
+          functionArn:
+            "arn:aws:lambda:ap-northeast-1:111111111111:function:seifert-example-reviewer:live",
+          timeoutSec: 60,
+        },
+      },
+    });
+    expect(platform.json_environment.api).not.toHaveProperty(
+      "SEIFERT_REVIEWERS",
+    );
+    expect(main.module["reviewer-planreview"]).toMatchObject({
+      function_arn:
+        "arn:aws:lambda:ap-northeast-1:111111111111:function:seifert-example-reviewer:live",
+    });
+    expect(platform.functions.shared?.policies).toContain(
+      `\${module.reviewer-planreview.policies["invoke"]["primary"]}`,
+    );
+    for (const id of ["api", "dashboard"])
+      expect(platform.functions[id]?.policies).not.toContain(
+        `\${module.reviewer-planreview.policies["invoke"]["primary"]}`,
+      );
+  });
+
+  it("refuses a runtime HMAC key, a review the steps function cannot outlive, and other reviewers", async () => {
+    const { httpReviewer } = await import(
+      "@moriyoshi/seifert-reviewer-http/deployment"
+    );
+    const { env } = await import("@moriyoshi/seifert-core");
+    const v = clone();
+    v.reviewers = {
+      local: httpReviewer({ url: "https://r.example.com/", key: env("K") }),
+      slow: httpReviewer({
+        url: "https://r.example.com/",
+        keySecretArn:
+          "arn:aws:secretsmanager:ap-northeast-1:111111111111:secret:k-AbCdEf",
+        timeoutSec: 100,
+      }),
+      odd: {
+        ...(example.reviewers?.planreview as never as Record<string, never>),
+        manifest: {
+          ...(example.reviewers?.planreview?.manifest as never as Record<
+            string,
+            never
+          >),
+          id: "reviewer-other",
+        },
+      } as never,
+    };
+    const paths = deploymentIssues(v).map((i) => i.path);
+    expect(paths).toEqual(
+      expect.arrayContaining([
+        "reviewers.local.config.key",
+        "reviewers.slow.config.timeoutSec",
+        "reviewers.odd",
+      ]),
+    );
+    const config = v.platform.config as Record<string, unknown>;
+    const longer = {
+      ...v,
+      reviewers: { slow: v.reviewers.slow as never },
+      platform: {
+        ...v.platform,
+        config: { ...config, settings: { steps: { timeoutSec: 300 } } },
+      },
+    };
+    expect(deploymentIssues(longer).map((i) => i.path)).not.toContain(
+      "reviewers.slow.config.timeoutSec",
+    );
+  });
+
   it("runs one executor of each adapter", () => {
     const v = clone();
     v.executors = { ...v.executors, tiny: v.executors.small as never };
@@ -380,10 +460,23 @@ describe("the aws platform", () => {
     ]);
   });
 
-  it("compiles the example registry with the deployment's options and its role convention", () => {
-    const options = deploymentRegistryOptions(example, {
-      terraformVersion: "1.15.8",
+  it("compiles the example registry with the deployment's options and its role convention", async () => {
+    const options = {
+      ...deploymentRegistryOptions(example, { terraformVersion: "1.15.8" }),
+      // The example's reviewer, taken as evaluated (its record is the operator's to make).
+      reviewers: { planreview: {} },
+    };
+    // Without a record the registry is refused at the reviewer's evaluation (fail-closed).
+    const unevaluated = parseStackRegistry(stacks, {
+      ...options,
+      reviewers: await deploymentReviewerOptions(
+        example,
+        `sha256:${"0".repeat(64)}`,
+      ),
     });
+    expect(unevaluated.ok ? [] : unevaluated.issues.map((i) => i.path)).toEqual(
+      ["reviewers.planreview.config.evaluation"],
+    );
     expect(options.executors).toEqual({
       ecs: { maxTimeoutSec: 86400, minBackstopMarginSec: 240 },
       small: { maxTimeoutSec: 840, minBackstopMarginSec: 240 },

@@ -49,6 +49,12 @@
     },
     {
       "path": "../../adapters/blob-s3"
+    },
+    {
+      "path": "../../adapters/reviewer-http"
+    },
+    {
+      "path": "../../adapters/reviewer-lambda"
     }
   ]
 }

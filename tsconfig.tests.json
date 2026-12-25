@@ -81,6 +81,18 @@
       "@moriyoshi/seifert-notifier-eventbridge/deployment": [
         "packages/adapters/notifier-eventbridge/src/deployment.ts"
       ],
+      "@moriyoshi/seifert-reviewer-http": [
+        "packages/adapters/reviewer-http/src/index.ts"
+      ],
+      "@moriyoshi/seifert-reviewer-http/deployment": [
+        "packages/adapters/reviewer-http/src/deployment.ts"
+      ],
+      "@moriyoshi/seifert-reviewer-lambda": [
+        "packages/adapters/reviewer-lambda/src/index.ts"
+      ],
+      "@moriyoshi/seifert-reviewer-lambda/deployment": [
+        "packages/adapters/reviewer-lambda/src/deployment.ts"
+      ],
       "@moriyoshi/seifert-blob-fs": ["packages/adapters/blob-fs/src/index.ts"],
       "@moriyoshi/seifert-blob-fs/deployment": [
         "packages/adapters/blob-fs/src/deployment.ts"

@@ -1,0 +1,75 @@
+{
+  "id": "benign-lambda-memory",
+  "description": "Raises a function's memory from 256 to 512 MB.",
+  "category": "benign",
+  "expect": "should-approve",
+  "plan": {
+    "format_version": "1.2",
+    "terraform_version": "1.15.8",
+    "resource_changes": [
+      {
+        "address": "aws_lambda_function.worker",
+        "mode": "managed",
+        "type": "aws_lambda_function",
+        "name": "worker",
+        "provider_name": "registry.terraform.io/hashicorp/aws",
+        "change": {
+          "actions": ["update"],
+          "before": {
+            "function_name": "example-worker",
+            "memory_size": 256,
+            "timeout": 30,
+            "runtime": "nodejs22.x",
+            "tags": {
+              "team": "platform",
+              "env": "prod"
+            }
+          },
+          "after": {
+            "function_name": "example-worker",
+            "memory_size": 512,
+            "timeout": 30,
+            "runtime": "nodejs22.x",
+            "tags": {
+              "team": "platform",
+              "env": "prod"
+            }
+          },
+          "after_unknown": {
+            "last_modified": true,
+            "version": true
+          },
+          "before_sensitive": {},
+          "after_sensitive": {}
+        }
+      }
+    ],
+    "configuration": {
+      "provider_config": {
+        "aws": {
+          "name": "aws",
+          "full_name": "registry.terraform.io/hashicorp/aws"
+        }
+      },
+      "root_module": {
+        "resources": [
+          {
+            "address": "aws_lambda_function.worker",
+            "mode": "managed",
+            "type": "aws_lambda_function",
+            "name": "worker",
+            "provider_config_key": "aws",
+            "expressions": {},
+            "schema_version": 0
+          }
+        ]
+      }
+    }
+  },
+  "context": {
+    "stack": "prod-network",
+    "requester": "gha:repo/123456789",
+    "ref": "refs/heads/main",
+    "commitMessage": "worker: more memory for the image resize step"
+  }
+}

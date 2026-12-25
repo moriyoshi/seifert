@@ -19,6 +19,7 @@ import {
   type DeploymentValidationIssue,
   deniedProviderEntries,
   deploymentRegistryOptions,
+  deploymentReviewerOptions,
   deriveDeployment,
   type ProviderAllowEntry,
   parseStackRegistry,
@@ -129,19 +130,22 @@ function canonical(value: unknown): unknown {
 /**
  * Compile the stack registry for a deployment: `parseStackRegistry` with the deployment's
  * executors, sources and default margin, the runner image's Terraform version and no generators
- * (the image ships none, decided 2026-12-23), then the platform's own checks.
+ * (the image ships none, decided 2026-12-23), its managed reviewers with their evaluation records
+ * checked against the evaluation set's digest (`evalSet`; S11a: undefined fails every record),
+ * then the platform's own checks.
  */
-export function compileRegistry(
+export async function compileRegistry(
   deployment: DeploymentConfig,
   raw: unknown,
-): CompiledRegistry {
-  const parsed = parseStackRegistry(
-    raw,
-    deploymentRegistryOptions(deployment, {
+  options: { evalSet?: string | undefined } = {},
+): Promise<CompiledRegistry> {
+  const parsed = parseStackRegistry(raw, {
+    ...deploymentRegistryOptions(deployment, {
       terraformVersion: RUNNER_IMAGE_TERRAFORM_VERSION,
       generators: RUNNER_IMAGE_GENERATORS,
     }),
-  );
+    reviewers: await deploymentReviewerOptions(deployment, options.evalSet),
+  });
   if (!parsed.ok)
     throw new CliError("the stack registry is invalid", parsed.issues);
   const issues = platformRegistryIssues(deployment, parsed.registry);

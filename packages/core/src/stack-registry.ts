@@ -10,6 +10,7 @@ import { z } from "zod";
 import {
   type ApprovalPolicy,
   approvalPolicySchema,
+  managedReviewerEntries,
   policyObligations,
 } from "./approval-policy.js";
 import {
@@ -25,6 +26,11 @@ import {
   validateProviderAllowList,
 } from "./provider-allowlist.js";
 import { provisionerPolicySchema } from "./provisioner-exclusion.js";
+import {
+  evaluationIssue,
+  reviewerConfigDigest,
+  reviewerSettingsSchema,
+} from "./reviewer.js";
 import {
   type GeneratorSpec,
   parseGenerator,
@@ -258,6 +264,12 @@ export interface RegistryOptions {
   sources?: Readonly<Record<string, RegistrySourceOptions>>;
   /** The generator versions the runner image ships, by tool; each stack's pin must be one of them. */
   generators?: Readonly<Record<string, readonly string[]>>;
+  /**
+   * The deployment's managed reviewers by name (S11a, `deploymentReviewerOptions`), each with why
+   * it may not count yet (`issue`: its evaluation record is missing, failing or stale). Without
+   * it, an obligation naming a managed reviewer is refused (fail-closed).
+   */
+  reviewers?: Readonly<Record<string, { issue?: string }>>;
 }
 
 function zodIssues(error: z.ZodError, at: string): RegistryIssue[] {
@@ -284,6 +296,8 @@ export function parseStackRegistry(
       issues: [{ path: "stacks", message: "must be an object of stacks" }],
     };
   const registry = new Map<string, StackEntryView>();
+  /** Reviewers whose evaluation issue was reported already (once per registry). */
+  const reported = new Set<string>();
   const imageVersion =
     options.terraformVersion === undefined
       ? undefined
@@ -328,6 +342,34 @@ export function parseStackRegistry(
       const policy = approvalPolicySchema.safeParse(entry.approval);
       if (policy.success) approval = policy.data;
       else issues.push(...zodIssues(policy.error, `${at}.approval`));
+    }
+    if (approval !== "none") {
+      for (const [s, stage] of approval.stages.entries())
+        for (const [o, obligation] of stage.obligations.entries())
+          for (const { name, path } of managedReviewerEntries(
+            obligation.require,
+            [at, "approval", "stages", s, "obligations", o, "require"],
+          )) {
+            const where = path.join(".");
+            const reviewer =
+              options.reviewers && Object.hasOwn(options.reviewers, name)
+                ? options.reviewers[name]
+                : undefined;
+            if (!reviewer)
+              issues.push({
+                path: where,
+                message: options.reviewers
+                  ? `no reviewer ${name} in the deployment's reviewers`
+                  : `names the managed reviewer ${name}, but the registry was compiled without the deployment's reviewers`,
+              });
+            else if (reviewer.issue && !reported.has(name)) {
+              reported.add(name);
+              issues.push({
+                path: `reviewers.${name}.config.evaluation`,
+                message: `${reviewer.issue} (named at ${where}; a reviewer counts only once evaluated)`,
+              });
+            }
+          }
     }
     const obligationIds =
       approval === "none"
@@ -600,6 +642,33 @@ export function validateJobVariables(
       fail(`must be one of ${JSON.stringify(declaration.enum)}`);
   }
   return issues;
+}
+
+/**
+ * The registry options for a deployment's managed reviewers (S11a): each `reviewers.<name>` with
+ * its evaluation record checked against the evaluation set's digest (`evalSet`, computed from the
+ * repository's set by the CLI; undefined when the set could not be read, which fails every
+ * record) and the digest of the reviewer's own configuration.
+ */
+export async function deploymentReviewerOptions(
+  deployment: Pick<DeploymentConfig, "reviewers">,
+  evalSet: string | undefined,
+): Promise<Record<string, { issue?: string }>> {
+  const out: Record<string, { issue?: string }> = {};
+  for (const [name, selection] of Object.entries(deployment.reviewers ?? {})) {
+    const settings = reviewerSettingsSchema.safeParse(selection.config);
+    const issue = settings.success
+      ? evaluationIssue(settings.data.evaluation, {
+          evalSet,
+          reviewerConfig: await reviewerConfigDigest(
+            selection.manifest.id,
+            selection.config,
+          ),
+        })
+      : "the reviewer's config has no valid timeoutSec or evaluation";
+    out[name] = issue ? { issue } : {};
+  }
+  return out;
 }
 
 /**

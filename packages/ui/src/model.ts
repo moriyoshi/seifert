@@ -6,6 +6,7 @@ import type {
   Approval,
   ChangeView,
   CredentialSlotView,
+  DecisionView,
   JobView,
   Json,
   ProgressEntry,
@@ -182,9 +183,29 @@ export interface TimelineEntry {
   detail?: string;
 }
 /** The job's timeline: submission, the gate's openings, the runner's progress, its outcome. */
+/**
+ * A managed reviewer's verdict as the pages show it (S11a): always marked as an AI's, the
+ * abstention's reason spelled out, and a reminder that an abstention never counts.
+ */
+export function reviewSummary(decision: DecisionView): string | undefined {
+  const review = decision.review;
+  if (!review) return undefined;
+  const verdict =
+    decision.decision === "abstain"
+      ? `abstained (${review.abstain?.reason ?? "reviewer"}; never counts)`
+      : decision.decision === "approve"
+        ? "approved"
+        : decision.decision === "reject"
+          ? "rejected"
+          : decision.decision;
+  return `AI reviewer ${review.reviewer} ${verdict}, risk ${review.risk}${review.findings.length ? `, ${review.findings.length} finding${review.findings.length === 1 ? "" : "s"}` : ""}`;
+}
+
 export function timeline(
   job: JobView,
   progress: readonly ProgressEntry[],
+  /** The plan's decisions, for managed reviewers' verdicts (S11a). */
+  decisions: readonly DecisionView[] = [],
 ): TimelineEntry[] {
   const entries: TimelineEntry[] = [
     {
@@ -199,6 +220,17 @@ export function timeline(
     entries.push({ at: job.gate.openedAt, label: "approval gate opened" });
     for (const [stage, at] of Object.entries(job.gate.stages))
       entries.push({ at, label: `stage ${stage} opened` });
+    for (const [reviewer, at] of Object.entries(job.gate.reviews ?? {}))
+      entries.push({ at, label: `AI review requested`, detail: reviewer });
+  }
+  for (const decision of decisions) {
+    const summary = reviewSummary(decision);
+    if (summary)
+      entries.push({
+        at: decision.at,
+        label: summary,
+        detail: decision.review?.rationale,
+      });
   }
   if (job.cancelRequested)
     entries.push({

@@ -10,6 +10,7 @@
  */
 import type { Job, JobPhase, JobStatus } from "./job-state.js";
 import type { Actor, PrincipalKind } from "./principal.js";
+import type { ReviewRecord } from "./reviewer.js";
 import type { GeneratorRecord, PinnedSource } from "./sources.js";
 import {
   type PlansMode,
@@ -130,6 +131,8 @@ export interface GateRecord {
   token?: string;
   /** Carry-over links were recorded (once, when the gate opened). */
   linked?: boolean;
+  /** Managed reviews requested (S11a): each reviewer's name and when it was asked. */
+  reviews?: Record<string, number>;
 }
 
 /** `ExecutorHandle` (`executor.ts`) as the store keeps it. */
@@ -281,7 +284,8 @@ export interface DecisionRecord {
   planId: string;
   stack: string;
   at: number;
-  decision: "approve" | "reject" | "withdraw";
+  /** `abstain` is a managed reviewer's only (S11a): recorded, never counted. */
+  decision: "approve" | "reject" | "withdraw" | "abstain";
   obligationIds: string[];
   principal: PrincipalSnapshot;
   /** What the approver saw: the plan hash and the obligation fingerprints. */
@@ -291,6 +295,8 @@ export interface DecisionRecord {
   carriedFrom?: { planId: string; decisionId: string; givenAt: number };
   /** The client's idempotency key digest, when the decision was recorded with one. */
   idempotency?: { request: string };
+  /** A managed reviewer's verdict (S11a): its risk, rationale, findings and any abstention reason. */
+  review?: ReviewRecord;
 }
 
 /**
@@ -727,7 +733,8 @@ export function checkRunnerStop(request: RunnerStopRequest): void {
 export function sameJson(a: unknown, b: unknown): boolean {
   return canonicalJson(a) === canonicalJson(b);
 }
-function canonicalJson(value: unknown): string {
+/** JSON with object keys sorted and `undefined` members dropped (digests of configuration). */
+export function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
   if (value !== null && typeof value === "object")
     return `{${Object.keys(value)

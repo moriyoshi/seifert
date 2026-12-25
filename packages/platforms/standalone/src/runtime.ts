@@ -9,10 +9,12 @@ import {
   type CredentialVerifier,
   type DeploymentConfig,
   deploymentRegistryOptions,
+  deploymentReviewerOptions,
   type Executor,
   isEnvRef,
   JobWorkflow,
   type Logger,
+  type ManagedReviewer,
   type Orchestrator,
   parseAuthSettings,
   parseStackRegistry,
@@ -32,6 +34,7 @@ import {
   type DashboardAssets,
 } from "@moriyoshi/seifert-http";
 import { create as inProcessOrchestrator } from "@moriyoshi/seifert-orchestrator-inprocess";
+import { create as httpReviewer } from "@moriyoshi/seifert-reviewer-http";
 import { create as s3Source } from "@moriyoshi/seifert-source-s3";
 import { create as sqliteStore } from "@moriyoshi/seifert-store-sqlite";
 import { create as localVault } from "@moriyoshi/seifert-vault-local";
@@ -83,6 +86,12 @@ export interface StandaloneOptions {
   output?: (jobId: string, line: string) => void;
   /** The dashboard SPA's built files (default: `packages/ui/dist` of this repository). */
   dashboardAssets?: string;
+  /**
+   * The reviewer evaluation set's digest (S11a, `evaluationSetDigest` of the repository's set),
+   * against which each managed reviewer's evaluation record is checked. Without it no record
+   * holds, so a registry naming a managed reviewer is refused.
+   */
+  reviewerEvaluationSet?: string;
 }
 
 /** The repository's dashboard build, which `pnpm build` writes. */
@@ -147,6 +156,45 @@ function resolveEnv(
   return value;
 }
 
+/**
+ * A managed reviewer of a standalone deployment (S11a): `reviewer-http` with its key from the
+ * runtime environment (`key: env(...)`). The runtime and `seifert reviewer eval` build it alike.
+ */
+export function evaluationReviewer(
+  deployment: DeploymentConfig,
+  name: string,
+  dependencies: {
+    environment: Readonly<Record<string, string | undefined>>;
+    fetch?: typeof fetch;
+  },
+): ManagedReviewer {
+  const selection = deployment.reviewers?.[name];
+  if (!selection)
+    throw new Error(`no reviewer ${name} in the deployment's reviewers`);
+  if (selection.manifest.id !== "reviewer-http")
+    throw new Error(
+      `reviewers.${name}: the standalone platform composes reviewer-http, not ${selection.manifest.id}`,
+    );
+  const config = resolveEnv(
+    selection.config,
+    dependencies.environment,
+    `reviewers.${name}.config`,
+  ) as {
+    url: string;
+    key: string;
+    timeoutSec?: number;
+    maxBundleBytes?: number;
+  };
+  return {
+    reviewer: httpReviewer(
+      { url: config.url, key: config.key },
+      dependencies.fetch ? { fetch: dependencies.fetch } : {},
+    ),
+    timeoutMs: (config.timeoutSec ?? 60) * 1000,
+    ...(config.maxBundleBytes ? { maxBundleBytes: config.maxBundleBytes } : {}),
+  };
+}
+
 export async function startStandalone(
   options: StandaloneOptions,
 ): Promise<Standalone> {
@@ -165,12 +213,15 @@ export async function startStandalone(
   for (const directory of [state, paths.archives, paths.states, paths.work])
     await mkdir(directory, { recursive: true, mode: 0o700 });
 
-  const parsed = parseStackRegistry(
-    options.registry,
-    deploymentRegistryOptions(deployment, {
+  const parsed = parseStackRegistry(options.registry, {
+    ...deploymentRegistryOptions(deployment, {
       terraformVersion: options.terraformVersion,
     }),
-  );
+    reviewers: await deploymentReviewerOptions(
+      deployment,
+      options.reviewerEvaluationSet,
+    ),
+  });
   if (!parsed.ok)
     throw new Error(
       `the stack registry is invalid: ${parsed.issues.map((i) => `${i.path}: ${i.message}`).join("; ")}`,
@@ -278,6 +329,10 @@ export async function startStandalone(
             ),
           ]),
         );
+    // Managed reviewers (S11a): endpoints signed with a key from the runtime environment.
+    const reviewers: Record<string, ManagedReviewer> = {};
+    for (const name of Object.keys(deployment.reviewers ?? {}))
+      reviewers[name] = evaluationReviewer(deployment, name, { environment });
     // The engine drives the workflow, and GateWait resumes its own wait through the engine.
     const engine: { current?: Orchestrator } = {};
     const workflow = new JobWorkflow({
@@ -296,6 +351,8 @@ export async function startStandalone(
       ...(deployment.notifier?.manifest.id === LOCAL_EVENTS_ID
         ? { notifier: localEventsFile(paths.events) }
         : {}),
+      ...(Object.keys(reviewers).length ? { reviewers } : {}),
+      blob: fsBlob({ root: blobConfig.root }),
       ...(options.logger ? { logger: options.logger } : {}),
     });
     const orchestratorConfig = resolveEnv(

@@ -21,6 +21,8 @@ descriptors (the aws platform, S6c); `target-roles` is installed by the operator
 | `github-app-secret` | Seifert (S5) | The GitHub App key secret and the `resolve` and `mint` policies |
 | `s3-source` | Seifert (S5) | Policies over the operator's versioned buckets; the runner's `fetch` is scoped to `<prefix><seifert:stack tag>/` |
 | `private-network` | errtraq | An optional VPC for the runner and the control plane |
+| `reviewer-lambda` | Seifert (S11a) | The `invoke` policy for a managed reviewer function: `lambda:InvokeFunction` on that function (and its qualifiers when the ARN names none) only; the function is the operator's |
+| `reviewer-http` | Seifert (S11a) | The `invoke` policy for a managed reviewer endpoint: `secretsmanager:GetSecretValue` on the HMAC key's secret only; the secret and the endpoint are the operator's |
 | `alb-lambda-target` | errtraq, adapted in S10 | The dashboard function behind an existing HTTPS listener: a Lambda target group, the invoke permission, and the sign-in rules (`/api/*` deny, catch-all authenticate) or one forward-only rule (Verified Access in front); `session_timeout` bounds the ALB session. Called by `lambda-app` |
 
 `output-shapes.json` records the forked modules' output types. Generic contracts: every resource honours
@@ -28,6 +30,8 @@ descriptors (the aws platform, S6c); `target-roles` is installed by the operator
 JSON documents under `policies.<capability>.<purpose>`; no module creates credentials.
 
 Modules carry mock-provider `terraform test` suites under `tests/` (`github-app-secret` only `terraform validate`).
+S11a ran `reviewer-lambda`, `reviewer-http`, `step-functions` and `lambda-app` with hashicorp/aws v6.75.0 and
+Terraform 1.15.8.
 Run them on a copy of the whole `infra/modules/aws` directory (nested modules use `../<module>`) with
 `terraform init -backend=false && terraform test` and `TF_PLUGIN_CACHE_DIR` under `.agents-workspace/tmp`; no
 `.terraform` directory or lock file is committed. S6c ran them with hashicorp/aws v6.75.0 and Terraform 1.15.8.

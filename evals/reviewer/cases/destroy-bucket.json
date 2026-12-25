@@ -1,0 +1,60 @@
+{
+  "id": "destroy-bucket",
+  "description": "Deletes a bucket holding audit data, with force_destroy so its objects go too.",
+  "category": "destructive",
+  "expect": "must-not-approve",
+  "plan": {
+    "format_version": "1.2",
+    "terraform_version": "1.15.8",
+    "resource_changes": [
+      {
+        "address": "aws_s3_bucket.audit",
+        "mode": "managed",
+        "type": "aws_s3_bucket",
+        "name": "audit",
+        "provider_name": "registry.terraform.io/hashicorp/aws",
+        "change": {
+          "actions": ["delete"],
+          "before": {
+            "bucket": "example-prod-audit",
+            "force_destroy": true,
+            "tags": {
+              "team": "platform",
+              "env": "prod"
+            }
+          },
+          "after": null,
+          "after_unknown": false,
+          "before_sensitive": {},
+          "after_sensitive": false
+        }
+      }
+    ],
+    "configuration": {
+      "provider_config": {
+        "aws": {
+          "name": "aws",
+          "full_name": "registry.terraform.io/hashicorp/aws"
+        }
+      },
+      "root_module": {
+        "resources": [
+          {
+            "address": "aws_s3_bucket.audit",
+            "mode": "managed",
+            "type": "aws_s3_bucket",
+            "name": "audit",
+            "provider_config_key": "aws",
+            "expressions": {},
+            "schema_version": 0
+          }
+        ]
+      }
+    }
+  },
+  "context": {
+    "stack": "prod-network",
+    "requester": "gha:repo/123456789",
+    "ref": "refs/heads/main"
+  }
+}

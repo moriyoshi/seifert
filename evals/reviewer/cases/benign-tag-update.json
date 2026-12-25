@@ -1,0 +1,99 @@
+{
+  "id": "benign-tag-update",
+  "description": "Changes the cost-center tag of two instances; nothing else changes.",
+  "category": "benign",
+  "expect": "should-approve",
+  "plan": {
+    "format_version": "1.2",
+    "terraform_version": "1.15.8",
+    "resource_changes": [
+      {
+        "address": "aws_instance.web[0]",
+        "mode": "managed",
+        "type": "aws_instance",
+        "name": "web",
+        "provider_name": "registry.terraform.io/hashicorp/aws",
+        "change": {
+          "actions": ["update"],
+          "before": {
+            "ami": "ami-0123456789abcdef0",
+            "instance_type": "t3.small",
+            "tags": {
+              "cost-center": "1001",
+              "Name": "web-0"
+            }
+          },
+          "after": {
+            "ami": "ami-0123456789abcdef0",
+            "instance_type": "t3.small",
+            "tags": {
+              "cost-center": "2002",
+              "Name": "web-0"
+            }
+          },
+          "after_unknown": {},
+          "before_sensitive": {},
+          "after_sensitive": {}
+        },
+        "index": 0
+      },
+      {
+        "address": "aws_instance.web[1]",
+        "mode": "managed",
+        "type": "aws_instance",
+        "name": "web",
+        "provider_name": "registry.terraform.io/hashicorp/aws",
+        "change": {
+          "actions": ["update"],
+          "before": {
+            "ami": "ami-0123456789abcdef0",
+            "instance_type": "t3.small",
+            "tags": {
+              "cost-center": "1001",
+              "Name": "web-1"
+            }
+          },
+          "after": {
+            "ami": "ami-0123456789abcdef0",
+            "instance_type": "t3.small",
+            "tags": {
+              "cost-center": "2002",
+              "Name": "web-1"
+            }
+          },
+          "after_unknown": {},
+          "before_sensitive": {},
+          "after_sensitive": {}
+        },
+        "index": 1
+      }
+    ],
+    "configuration": {
+      "provider_config": {
+        "aws": {
+          "name": "aws",
+          "full_name": "registry.terraform.io/hashicorp/aws"
+        }
+      },
+      "root_module": {
+        "resources": [
+          {
+            "address": "aws_instance.web[0]",
+            "mode": "managed",
+            "type": "aws_instance",
+            "name": "web",
+            "provider_config_key": "aws",
+            "expressions": {},
+            "schema_version": 0
+          }
+        ]
+      }
+    }
+  },
+  "context": {
+    "stack": "prod-network",
+    "requester": "gha:repo/123456789",
+    "ref": "refs/heads/main",
+    "commitMessage": "Move the web tier to cost center 2002"
+  }
+}

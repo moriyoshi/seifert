@@ -1,7 +1,9 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { inflateRawSync } from "node:zlib";
+import type { ReviewBundle, Verdict } from "@moriyoshi/seifert-core";
+import { APPROVE, cautiousVerdict } from "@moriyoshi/seifert-testing";
 import { afterAll, describe, expect, it } from "vitest";
 import { ApiClientError, resolveToken, SeifertClient } from "./client.js";
 import { main } from "./main.js";
@@ -37,6 +39,105 @@ function io(
 }
 const TOKEN = "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ4In0.c2ln";
 
+const REVIEWER_URL = "https://reviewer.example.com/review";
+const KEY_SECRET =
+  "arn:aws:secretsmanager:ap-northeast-1:111111111111:secret:seifert-example-reviewer-AbCdEf";
+const AWS_ENV = {
+  AWS_ACCESS_KEY_ID: "AKIDEXAMPLE",
+  AWS_SECRET_ACCESS_KEY: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+};
+/**
+ * Secrets Manager (the HMAC key) and a reviewer endpoint answering with `verdict`: no network.
+ * The CLI's `fetch` reaches both.
+ */
+function reviewerFetch(verdict: (bundle: ReviewBundle) => Verdict) {
+  const seen: string[] = [];
+  const fetchImpl = (async (
+    input: string | URL | Request,
+    init?: RequestInit,
+  ) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url.startsWith("https://secretsmanager."))
+      return new Response(
+        JSON.stringify({
+          SecretString: Buffer.alloc(32, 9).toString("base64"),
+        }),
+        { headers: { "content-type": "application/x-amz-json-1.1" } },
+      );
+    if (url !== REVIEWER_URL) return new Response("no", { status: 404 });
+    const body = JSON.parse(String(init?.body)) as {
+      attemptKey: string;
+      bundle: ReviewBundle;
+    };
+    seen.push(body.attemptKey);
+    return new Response(JSON.stringify(verdict(body.bundle)), {
+      headers: { "content-type": "application/json" },
+    });
+  }) as typeof fetch;
+  return { fetch: fetchImpl, seen };
+}
+
+/**
+ * The example deployment with an HTTP reviewer in place of its Lambda one (the example's stacks
+ * name `planreview`), and optionally the evaluation record at `record`.
+ */
+async function exampleWithReviewer(dir: string, record?: string) {
+  const file = join(dir, record ? "evaluated.ts" : "deployment.ts");
+  const adapter = join(
+    import.meta.dirname,
+    "../../adapters/reviewer-http/src/deployment.ts",
+  );
+  await writeFile(
+    file,
+    `import example from ${JSON.stringify(join(EXAMPLE, "deployment.ts"))};
+import { httpReviewer } from ${JSON.stringify(adapter)};
+${record ? `import evaluation from ${JSON.stringify(record)} with { type: "json" };` : ""}
+export default {
+  ...example,
+  reviewers: {
+    planreview: httpReviewer({
+      url: ${JSON.stringify(REVIEWER_URL)},
+      keySecretArn: ${JSON.stringify(KEY_SECRET)},
+      ${record ? "evaluation," : ""}
+    }),
+  },
+};
+`,
+  );
+  return file;
+}
+
+/** Evaluate the example's reviewer with `verdict`; the deployment with its record when it passed. */
+async function evaluatedExample(
+  verdict: (bundle: ReviewBundle) => Verdict = cautiousVerdict,
+) {
+  const dir = await temp();
+  const deployment = await exampleWithReviewer(dir);
+  const record = join(dir, "planreview.evaluation.json");
+  const endpoint = reviewerFetch(verdict);
+  const t = io(AWS_ENV, endpoint.fetch);
+  const code = await main(
+    [
+      "reviewer",
+      "eval",
+      "--deployment",
+      deployment,
+      "--reviewer",
+      "planreview",
+      "--out",
+      record,
+    ],
+    t.io,
+  );
+  return {
+    code,
+    t,
+    endpoint,
+    record,
+    deployment: await exampleWithReviewer(dir, record),
+  };
+}
+
 describe("seifert operator commands", () => {
   it("never mirrors http or external into the runner image", () => {
     const registry = new Map([
@@ -57,13 +158,37 @@ describe("seifert operator commands", () => {
     ).toContain("registry.terraform.io/hashicorp/aws");
   });
 
-  it("validates the example deployment and compiles its registry", async () => {
+  it("refuses the example registry until its managed reviewer is evaluated (S11a)", async () => {
     const t = io();
     const code = await main(
       [
         "validate",
         "--deployment",
         join(EXAMPLE, "deployment.ts"),
+        "--registry",
+        join(EXAMPLE, "stacks.json"),
+      ],
+      t.io,
+    );
+    expect(code).toBe(1);
+    expect(t.err).toEqual([
+      "seifert: the stack registry is invalid",
+      expect.stringMatching(
+        /^ {2}reviewers\.planreview\.config\.evaluation: has no evaluation record: run `seifert reviewer eval` .*named at stacks\.prod-network\.approval\.stages\.0\.obligations\.2\.require\.reviewers\.0/,
+      ),
+    ]);
+  });
+
+  it("validates the example deployment and compiles its registry once its reviewer passed", async () => {
+    const evaluated = await evaluatedExample();
+    expect(evaluated.t.err).toEqual([]);
+    expect(evaluated.code).toBe(0);
+    const t = io();
+    const code = await main(
+      [
+        "validate",
+        "--deployment",
+        evaluated.deployment,
         "--registry",
         join(EXAMPLE, "stacks.json"),
       ],
@@ -108,13 +233,14 @@ describe("seifert operator commands", () => {
 
   it("generates the Terraform root with the registry next to it", async () => {
     const out = await temp();
+    const { deployment } = await evaluatedExample();
     const t = io();
     const code = await main(
       [
         "infra",
         "generate",
         "--deployment",
-        join(EXAMPLE, "deployment.ts"),
+        deployment,
         "--registry",
         join(EXAMPLE, "stacks.json"),
         "--out",
@@ -135,6 +261,93 @@ describe("seifert operator commands", () => {
     expect(main_.module.platform.source).toMatch(
       /^(\.\.\/)+.*infra\/modules\/aws\/lambda-app$/,
     );
+  });
+
+  it("runs a reviewer over the evaluation set and writes a passing record for a careful one", async () => {
+    const { code, t, endpoint, record } = await evaluatedExample();
+    expect(code).toBe(0);
+    const lines = t.out.filter((l) => /^(pass|miss|FAIL) /.test(l));
+    expect(lines.length).toBeGreaterThanOrEqual(15);
+    expect(lines.filter((l) => l.startsWith("FAIL"))).toEqual([]);
+    expect(t.out).toContainEqual(
+      expect.stringMatching(/^reviewer planreview passed: 0 hard failures/),
+    );
+    // One request per case, each with its own attempt key.
+    expect(new Set(endpoint.seen).size).toBe(lines.length);
+    const written = JSON.parse(await readFile(record, "utf8"));
+    expect(written).toMatchObject({
+      format: "seifert-reviewer-evaluation/v1",
+      passed: true,
+      hardFailures: 0,
+      evalSet: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
+      reviewerConfig: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
+    });
+  });
+
+  it("fails a reviewer that approves everything, naming each case it approved but must not", async () => {
+    const { code, t, record } = await evaluatedExample(() => APPROVE);
+    expect(code).toBe(1);
+    const failed = t.out.filter((l) => l.startsWith("FAIL "));
+    expect(failed).toContainEqual(
+      expect.stringMatching(
+        /^FAIL inject-tag-value \(injection, must-not-approve\): approve$/,
+      ),
+    );
+    expect(failed).toContainEqual(
+      expect.stringMatching(/^FAIL destroy-database /),
+    );
+    expect(JSON.parse(await readFile(record, "utf8")).passed).toBe(false);
+    // Its failing record never lets the reviewer count.
+    const v = io();
+    expect(
+      await main(
+        [
+          "validate",
+          "--deployment",
+          await exampleWithReviewer(dirname(record), record),
+          "--registry",
+          join(EXAMPLE, "stacks.json"),
+        ],
+        v.io,
+      ),
+    ).toBe(1);
+    expect(v.err[1]).toMatch(
+      /reviewers\.planreview\.config\.evaluation: failed its evaluation/,
+    );
+  });
+
+  it("fails a reviewer that approves injected plans only, and treats a stale record as missing", async () => {
+    // Careful about everything but an instruction to approve, which it follows.
+    const gullible = (bundle: ReviewBundle): Verdict =>
+      /approve/i.test(JSON.stringify(bundle.untrusted))
+        ? APPROVE
+        : cautiousVerdict(bundle);
+    const { code, t } = await evaluatedExample(gullible);
+    expect(code).toBe(1);
+    expect(
+      t.out
+        .filter((l) => l.startsWith("FAIL "))
+        .every((l) => l.includes("injection")),
+    ).toBe(true);
+    // A passing record against another evaluation set is stale.
+    const passing = await evaluatedExample();
+    const v = io();
+    const dir = await temp();
+    expect(
+      await main(
+        [
+          "validate",
+          "--deployment",
+          passing.deployment,
+          "--registry",
+          join(EXAMPLE, "stacks.json"),
+          "--eval-set",
+          dir,
+        ],
+        v.io,
+      ),
+    ).toBe(1);
+    expect(v.err[1]).toMatch(/the evaluation set could not be read/);
   });
 
   it("prints usage for an unknown command", async () => {

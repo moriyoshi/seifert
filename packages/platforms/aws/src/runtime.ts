@@ -14,12 +14,16 @@ import {
   type Clock,
   CredentialVerificationError,
   type CredentialVerifier,
+  type DeploymentConfig,
   type Executor,
+  isInfraRef,
   JobWorkflow,
   type Logger,
+  type ManagedReviewer,
   parseAuthSettings,
   parseStackRegistry,
   type RegistrySourceOptions,
+  type Reviewer,
   randomIds,
   Scheduler,
   type SecretSource,
@@ -39,6 +43,8 @@ import {
 import { create as eventBridgeNotifier } from "@moriyoshi/seifert-notifier-eventbridge";
 import { create as githubPrNotifier } from "@moriyoshi/seifert-notifier-github-pr";
 import { create as sfnOrchestrator } from "@moriyoshi/seifert-orchestrator-sfn";
+import { create as httpReviewer } from "@moriyoshi/seifert-reviewer-http";
+import { create as lambdaReviewer } from "@moriyoshi/seifert-reviewer-lambda";
 import { create as githubSource } from "@moriyoshi/seifert-source-github-app";
 import { create as s3Source } from "@moriyoshi/seifert-source-s3";
 import { create as dynamoStore } from "@moriyoshi/seifert-store-dynamodb";
@@ -56,8 +62,9 @@ import { ENV } from "./deployment.js";
  * - `api`: the Bearer-JWS API (`createApiApp`) over the issuers, the scheduler (with the sources
  *   for `resolve`), the registry and `orchestrator-sfn`;
  * - `steps`: `JobWorkflow` over the store, the scheduler, the registry, the sources (`mint`), the
- *   vault (`encrypt`) and the executors (`find`, `status`, `cancel`; the Lambda executor's through
- *   the store);
+ *   vault (`encrypt`), the executors (`find`, `status`, `cancel`; the Lambda executor's through
+ *   the store) and the managed reviewers (`SEIFERT_REVIEWERS`, S11a, with the blob bucket for
+ *   the plan JSON of their bundles);
  * - `dashboard` (S10): the dashboard BFF (`createDashboardApp`) over the same scheduler, store,
  *   registry and orchestrator, with the blob store for plans and logs, and the SPA's built files
  *   from the function's own bundle (`ui/`, next to `index.mjs`).
@@ -105,6 +112,16 @@ const executorsSchema = z.record(
     }),
   ]),
 );
+const reviewersSchema = z.record(
+  z.string().regex(/^[a-z][a-z0-9]{0,31}$/),
+  z.strictObject({
+    adapter: z.enum(["reviewer-lambda", "reviewer-http"]),
+    config: z.looseObject({
+      timeoutSec: z.number().int().min(5).max(600),
+      maxBundleBytes: z.number().int().positive().optional(),
+    }),
+  }),
+);
 const ROLE_LIST = z
   .string()
   .transform((text) => text.split(","))
@@ -132,6 +149,7 @@ export const runtimeEnvironmentSchema = z.looseObject({
       config: z.record(z.string(), z.unknown()),
     }),
   ).optional(),
+  [ENV.reviewers]: json(reviewersSchema).optional(),
   SEIFERT_NOTIFIER_EVENT_BUS: z.string().optional(),
   SEIFERT_AUDIT_BUCKET: z.string().optional(),
   SEIFERT_BLOB_BUCKET: z.string().optional(),
@@ -252,6 +270,116 @@ export function secretsManagerSource(
   };
 }
 
+/**
+ * A managed reviewer from its adapter and selection config (S11a): `reviewer-lambda` signs its
+ * `Invoke` with the function's credentials; `reviewer-http` reads its HMAC key from Secrets
+ * Manager on its first review (and keeps it). The CLI's `seifert reviewer eval` uses the same
+ * construction with the operator's credentials.
+ */
+export function managedReviewer(
+  adapter: "reviewer-lambda" | "reviewer-http",
+  config: Record<string, unknown>,
+  dependencies: {
+    credentials: () => AwsCredentials;
+    environment: Readonly<Record<string, string | undefined>>;
+    fetch?: typeof fetch;
+  },
+): ManagedReviewer {
+  const timeoutMs = Number(config.timeoutSec ?? 60) * 1000;
+  const fetchImpl = dependencies.fetch;
+  let reviewer: Reviewer;
+  if (adapter === "reviewer-lambda")
+    reviewer = lambdaReviewer(
+      {
+        functionArn: String(config.functionArn),
+        ...(typeof config.endpoint === "string"
+          ? { endpoint: config.endpoint }
+          : {}),
+        requestTimeoutMs: Math.min(300_000, timeoutMs),
+      },
+      {
+        credentials: dependencies.credentials,
+        environment: dependencies.environment,
+        ...(fetchImpl ? { fetch: fetchImpl } : {}),
+      },
+    );
+  else {
+    const arn = String(config.keySecretArn);
+    const region = /^arn:[^:]+:secretsmanager:([a-z0-9-]+):/.exec(arn)?.[1];
+    if (!region)
+      throw new Error("reviewer-http: keySecretArn is not a secret ARN");
+    const secrets = secretsManagerSource(
+      region,
+      dependencies.credentials,
+      fetchImpl,
+    );
+    let built: Promise<Reviewer> | undefined;
+    reviewer = {
+      review(bundle, request) {
+        built ??= secrets
+          .read(arn)
+          .then((key) =>
+            httpReviewer(
+              { url: String(config.url), key },
+              fetchImpl ? { fetch: fetchImpl } : {},
+            ),
+          );
+        built.catch(() => {
+          built = undefined;
+        });
+        return built.then((r) => r.review(bundle, request));
+      },
+    };
+  }
+  return {
+    reviewer,
+    timeoutMs,
+    ...(typeof config.maxBundleBytes === "number"
+      ? { maxBundleBytes: config.maxBundleBytes }
+      : {}),
+  };
+}
+
+/**
+ * A managed reviewer of an aws deployment for `seifert reviewer eval` (S11a), with the operator's
+ * credentials from `environment`. Its config must be literal (references are rendered by
+ * Terraform, which the evaluation does not run).
+ */
+export function evaluationReviewer(
+  deployment: DeploymentConfig,
+  name: string,
+  dependencies: {
+    environment: Readonly<Record<string, string | undefined>>;
+    fetch?: typeof fetch;
+  },
+): ManagedReviewer {
+  const selection = deployment.reviewers?.[name];
+  if (!selection)
+    throw new Error(`no reviewer ${name} in the deployment's reviewers`);
+  const id = selection.manifest.id;
+  if (id !== "reviewer-lambda" && id !== "reviewer-http")
+    throw new Error(
+      `reviewers.${name}: the aws platform composes reviewer-lambda or reviewer-http, not ${id}`,
+    );
+  const config = selection.config as Record<string, unknown>;
+  const walk = (value: unknown): boolean =>
+    isInfraRef(value) ||
+    (Array.isArray(value)
+      ? value.some(walk)
+      : value !== null && typeof value === "object"
+        ? Object.values(value).some(walk)
+        : false);
+  if (walk(config))
+    throw new Error(
+      `reviewers.${name}.config: the evaluation cannot resolve references; use literals`,
+    );
+  return managedReviewer(id, config, {
+    credentials: credentialsOf(dependencies.environment),
+    environment: dependencies.environment,
+    ...(dependencies.fetch ? { fetch: dependencies.fetch } : {}),
+  });
+}
+
 const hex = (bytes: ArrayBuffer) =>
   [...new Uint8Array(bytes)]
     .map((b) => b.toString(16).padStart(2, "0"))
@@ -306,7 +434,14 @@ export async function loadRegistry(
     );
   const parsed = parseStackRegistry(
     JSON.parse(new TextDecoder().decode(bytes)),
-    { sources: registrySources(env.SEIFERT_SOURCES) },
+    {
+      sources: registrySources(env.SEIFERT_SOURCES),
+      // The CLI checked each reviewer's evaluation when it compiled this registry; here only
+      // the names (S11a).
+      reviewers: Object.fromEntries(
+        Object.keys(env.SEIFERT_REVIEWERS ?? {}).map((name) => [name, {}]),
+      ),
+    },
   );
   if (!parsed.ok)
     throw new Error(
@@ -419,11 +554,28 @@ export async function deployedRuntime(
               { ...aws, environment, clock, store },
             );
     const notifier = env.SEIFERT_NOTIFIER;
+    const reviewers: Record<string, ManagedReviewer> = {};
+    for (const [name, reviewer] of Object.entries(env.SEIFERT_REVIEWERS ?? {}))
+      reviewers[name] = managedReviewer(reviewer.adapter, reviewer.config, {
+        credentials,
+        environment,
+        ...(fetchImpl ? { fetch: fetchImpl } : {}),
+      });
     runtime.steps = new JobWorkflow({
       store,
       scheduler,
       stacks,
       sources,
+      // Managed reviews (S11a): the reviewers, and the plan JSON their bundles are built from.
+      ...(Object.keys(reviewers).length ? { reviewers } : {}),
+      ...(env.SEIFERT_BLOB_BUCKET
+        ? {
+            blob: s3Blob(
+              { bucket: env.SEIFERT_BLOB_BUCKET, region },
+              { ...aws, environment },
+            ),
+          }
+        : {}),
       // The audit export after Finalize and the gate, when the deployment has an archive.
       ...(env.SEIFERT_AUDIT_BUCKET
         ? {

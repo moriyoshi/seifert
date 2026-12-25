@@ -99,6 +99,8 @@ export const jobViewSchema = z.strictObject({
     .strictObject({
       openedAt: z.number(),
       stages: z.record(z.string(), z.number()),
+      /** When each managed reviewer was asked (S11a). */
+      reviews: z.record(z.string(), z.number()).optional(),
     })
     .optional(),
   carryOverFrom: z.string().optional(),
@@ -164,11 +166,29 @@ export const decisionRequestSchema = z.strictObject({
 });
 export type DecisionRequest = z.input<typeof decisionRequestSchema>;
 
+/** A managed reviewer's verdict on a decision (S11a): always an AI's, never a human's. */
+export const reviewViewSchema = z.strictObject({
+  reviewer: z.string(),
+  risk: z.string(),
+  rationale: z.string(),
+  findings: z.array(
+    z.strictObject({
+      severity: z.string(),
+      address: z.string().optional(),
+      message: z.string(),
+    }),
+  ),
+  abstain: z
+    .strictObject({ reason: z.string(), detail: z.string().optional() })
+    .optional(),
+});
+
 export const decisionViewSchema = z.strictObject({
   id: z.string(),
   planId: z.string(),
   at: z.number(),
-  decision: z.enum(["approve", "reject", "withdraw"]),
+  /** `abstain` only from a managed reviewer (S11a): recorded, never counted. */
+  decision: z.enum(["approve", "reject", "withdraw", "abstain"]),
   obligations: z.array(z.string()),
   principal: principalViewSchema,
   comment: z.string().optional(),
@@ -179,6 +199,7 @@ export const decisionViewSchema = z.strictObject({
       givenAt: z.number(),
     })
     .optional(),
+  review: reviewViewSchema.optional(),
 });
 export type DecisionView = z.output<typeof decisionViewSchema>;
 

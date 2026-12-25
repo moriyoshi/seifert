@@ -25,11 +25,13 @@
     "@moriyoshi/seifert-http": "workspace:*",
     "@moriyoshi/seifert-infra-gen": "workspace:*",
     "@moriyoshi/seifert-platform-aws": "workspace:*",
+    "@moriyoshi/seifert-platform-standalone": "workspace:*",
     "@moriyoshi/seifert-runner": "workspace:*",
     "esbuild": "0.28.2",
     "zod": "4.6.7"
   },
   "devDependencies": {
-    "@moriyoshi/seifert-deployment-aws-example": "workspace:*"
+    "@moriyoshi/seifert-deployment-aws-example": "workspace:*",
+    "@moriyoshi/seifert-testing": "workspace:*"
   }
 }

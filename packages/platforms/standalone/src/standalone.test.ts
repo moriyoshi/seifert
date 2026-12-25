@@ -6,21 +6,37 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
+import { create as fsBlobStore } from "@moriyoshi/seifert-blob-fs";
 import { fsBlob } from "@moriyoshi/seifert-blob-fs/deployment";
 import {
   type DeploymentConfig,
   env,
+  evaluationSetDigest,
+  parseEvalSet,
+  planBlobKey,
+  type ReviewBundle,
+  type ReviewerEvaluation,
+  reviewerConfigDigest,
+  runReviewerEvaluation,
   validateDeployment,
 } from "@moriyoshi/seifert-core";
 import { localExecutor } from "@moriyoshi/seifert-executor-local/deployment";
 import { inProcessOrchestrator } from "@moriyoshi/seifert-orchestrator-inprocess/deployment";
+import { signature, signedPayload } from "@moriyoshi/seifert-reviewer-http";
+import { httpReviewer } from "@moriyoshi/seifert-reviewer-http/deployment";
 import { s3Source } from "@moriyoshi/seifert-source-s3/deployment";
 import { create as openStore } from "@moriyoshi/seifert-store-sqlite";
 import { sqliteStore } from "@moriyoshi/seifert-store-sqlite/deployment";
-import { reportingRunner, ScriptedExecutor } from "@moriyoshi/seifert-testing";
+import {
+  cautiousVerdict,
+  type RunnerScript,
+  reportingRunner,
+  ScriptedExecutor,
+} from "@moriyoshi/seifert-testing";
 import { localVault } from "@moriyoshi/seifert-vault-local/deployment";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
+  evaluationReviewer,
   localArchiveSource,
   localEventsNotifier,
   type Standalone,
@@ -99,9 +115,25 @@ function deploymentOf(
   runner?: { bundle: string; mirror: string },
   sts?: string,
   dashboard = false,
+  /** A managed reviewer `scripted` at this endpoint (S11a), with its record when evaluated. */
+  reviewer?: { url: string; evaluation?: ReviewerEvaluation },
 ): DeploymentConfig {
   return {
     name: "standalone-test",
+    ...(reviewer
+      ? {
+          reviewers: {
+            scripted: httpReviewer({
+              url: reviewer.url,
+              key: env("SEIFERT_TEST_REVIEWER_KEY"),
+              timeoutSec: 10,
+              ...(reviewer.evaluation
+                ? { evaluation: reviewer.evaluation }
+                : {}),
+            }),
+          },
+        }
+      : {}),
     platform: standalonePlatform({
       roles: dashboard
         ? ["api", "steps", "runner", "dashboard"]
@@ -184,7 +216,7 @@ function deploymentOf(
           {
             claim: "repository_id",
             value: "1",
-            stacks: ["demo", "gated", "lent"],
+            stacks: ["demo", "gated", "lent", "reviewed"],
             scopes: ["plan:create", "apply:create", "job:cancel"],
           },
           {
@@ -202,8 +234,8 @@ function deploymentOf(
           {
             claim: "repository_id",
             value: "2",
-            stacks: ["gated"],
-            scopes: ["plan:approve", "apply:create"],
+            stacks: ["gated", "reviewed"],
+            scopes: ["plan:approve", "apply:create", "stack:read"],
           },
         ],
       },
@@ -288,6 +320,231 @@ const lentRegistry = {
     },
   },
 };
+
+/** The `reviewed` stack (S11a): the managed reviewer `scripted` and one human, in one stage. */
+const reviewedRegistry = {
+  ...lentRegistry,
+  reviewed: {
+    ...registry.gated,
+    source: { ...registry.gated.source, key: "stacks/reviewed/stack.tar.gz" },
+    approval: {
+      timeout: "1h",
+      stages: [
+        {
+          name: "owners",
+          obligations: [
+            {
+              id: "ai-review",
+              scope: "all",
+              require: { ai: 1, reviewers: ["scripted"] },
+            },
+            { id: "owners", scope: "all", require: { human: 1 } },
+          ],
+        },
+      ],
+    },
+  },
+};
+
+const REVIEWER_KEY = Buffer.alloc(32, 5).toString("base64");
+
+/** A reviewer endpoint on loopback: checks Seifert's signature and answers `cautiousVerdict`. */
+async function reviewerServer(): Promise<{
+  url: string;
+  close(): void;
+  reviewed: string[];
+}> {
+  const reviewed: string[] = [];
+  const server = createServer((request, response) => {
+    let body = "";
+    request.on("data", (chunk) => {
+      body += chunk;
+    });
+    request.on("end", async () => {
+      const timestamp = Number(request.headers["x-seifert-timestamp"]);
+      const key = String(request.headers["idempotency-key"]);
+      const expected = await signature(
+        Buffer.from(REVIEWER_KEY, "base64"),
+        signedPayload(timestamp, key, body),
+      );
+      if (request.headers["x-seifert-signature"] !== expected) {
+        response.writeHead(401).end();
+        return;
+      }
+      const parsed = JSON.parse(body) as {
+        planId: string;
+        bundle: ReviewBundle;
+      };
+      reviewed.push(parsed.planId);
+      response
+        .writeHead(200, { "content-type": "application/json" })
+        .end(JSON.stringify(cautiousVerdict(parsed.bundle)));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return {
+    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/review`,
+    close: () => server.close(),
+    reviewed,
+  };
+}
+
+/**
+ * The deployment with the scripted reviewer evaluated against the repository's set (it is the
+ * reviewer that will run, so the record is honest), and the set's digest for the platform.
+ */
+async function evaluatedDeployment(
+  state: string,
+  reviewer: { url: string },
+  options: {
+    runner?: { bundle: string; mirror: string };
+    sts?: string;
+    dashboard?: boolean;
+  } = {},
+) {
+  const directory = join(
+    import.meta.dirname,
+    "../../../../evals/reviewer/cases",
+  );
+  const { readdir } = await import("node:fs/promises");
+  const set = parseEvalSet(
+    await Promise.all(
+      (await readdir(directory))
+        .filter((n) => n.endsWith(".json"))
+        .sort()
+        .map(async (n) =>
+          JSON.parse(await readFile(join(directory, n), "utf8")),
+        ),
+    ),
+  );
+  if (!set.ok) throw new Error(set.issues.join("; "));
+  const plain = deploymentOf(
+    state,
+    options.runner,
+    options.sts,
+    options.dashboard,
+    reviewer,
+  );
+  const environment = { SEIFERT_TEST_REVIEWER_KEY: REVIEWER_KEY };
+  const selection = plain.reviewers?.scripted;
+  const run = await runReviewerEvaluation({
+    reviewer: evaluationReviewer(plain, "scripted", { environment }).reviewer,
+    reviewerName: "scripted",
+    cases: set.cases,
+    reviewerConfig: await reviewerConfigDigest(
+      "reviewer-http",
+      selection?.config,
+    ),
+    timeoutMs: 10_000,
+    now: Date.now(),
+  });
+  expect(run.record.passed).toBe(true);
+  return {
+    deployment: deploymentOf(
+      state,
+      options.runner,
+      options.sts,
+      options.dashboard,
+      {
+        ...reviewer,
+        evaluation: run.record,
+      },
+    ),
+    evalSet: await evaluationSetDigest(set.cases),
+  };
+}
+
+/** The reviewed stack: the reviewer and a human approve (in either order), then the apply runs. */
+async function planReviewApply(standalone: Standalone, timeoutMs: number) {
+  const submitted = await call(
+    standalone,
+    "POST",
+    "/v1/stacks/reviewed/jobs",
+    { kind: "plan", variables: { message: "reviewed" } },
+    REQUESTER,
+  );
+  expect(submitted.status, JSON.stringify(submitted.body)).toBe(201);
+  const jobId = submitted.body.job.id;
+  const end = Date.now() + timeoutMs;
+  let waiting: Answer;
+  for (;;) {
+    waiting = (await call(standalone, "GET", `/v1/jobs/${jobId}`)).body;
+    if (waiting.job?.gate?.stages?.owners !== undefined) break;
+    if (
+      ["FAILED", "PRECONDITION_FAILED", "TIMED_OUT"].includes(
+        waiting.job?.status,
+      ) ||
+      Date.now() > end
+    )
+      throw new Error(
+        `job ${jobId} did not reach the gate: ${JSON.stringify(waiting)}`,
+      );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  const planId = waiting.job.planId;
+  // A human decides at once, whether the review has answered or not.
+  const shown = await call(
+    standalone,
+    "GET",
+    `/v1/plans/${planId}/approval`,
+    undefined,
+    APPROVER,
+  );
+  const approved = await call(
+    standalone,
+    "POST",
+    `/v1/plans/${planId}/decisions`,
+    {
+      decision: "approve",
+      obligations: ["owners"],
+      planSha256: shown.body.plan.sha256,
+      fingerprints: {
+        owners: shown.body.plan.obligationFingerprints.owners ?? null,
+      },
+    },
+    APPROVER,
+  );
+  expect(approved.status, JSON.stringify(approved.body)).toBe(201);
+  const plan = await until(
+    standalone,
+    jobId,
+    ["ARMED", "FAILED", "APPROVAL_EXPIRED", "REJECTED"],
+    timeoutMs,
+  );
+  expect(plan.job.status, JSON.stringify(plan)).toBe("ARMED");
+  const view = await call(
+    standalone,
+    "GET",
+    `/v1/plans/${planId}/approval`,
+    undefined,
+    APPROVER,
+  );
+  const verdict = view.body.decisions.find(
+    (d: Answer) => d.principal.canonicalId === "reviewer:scripted",
+  );
+  expect(verdict).toMatchObject({
+    decision: "approve",
+    obligations: ["ai-review"],
+    principal: { actor: "ai" },
+    review: { reviewer: "scripted", risk: "low" },
+  });
+  const apply = await call(
+    standalone,
+    "POST",
+    "/v1/stacks/reviewed/jobs",
+    { kind: "apply", planId },
+    REQUESTER,
+  );
+  expect(apply.status, JSON.stringify(apply.body)).toBe(201);
+  const applied = await until(
+    standalone,
+    apply.body.job.id,
+    ["SUCCEEDED", "FAILED", "PRECONDITION_FAILED", "TIMED_OUT"],
+    timeoutMs,
+  );
+  expect(applied.job.status, JSON.stringify(applied)).toBe("SUCCEEDED");
+  return { plan, applied, verdict };
+}
 
 /** A fake STS answering GetCallerIdentity for the approver's temporary key (no cloud). */
 async function fakeSts(): Promise<{
@@ -954,6 +1211,105 @@ describe("the standalone platform", () => {
     }
   });
 
+  it("asks a managed reviewer while a human decides, arms on both and applies (daemon-free, S11a)", async () => {
+    const state = await stateDirectory();
+    const journals = openStore({ path: join(state, "store.sqlite") });
+    const blob = fsBlobStore({ root: join(state, "blob") });
+    // The scripted runner writes the plan JSON a review bundle is built from, as the runner does.
+    const planned = reportingRunner({
+      plan: {
+        summary: {
+          create: 1,
+          update: 0,
+          delete: 0,
+          replace: 0,
+          forget: 0,
+          read: 0,
+          noOp: 0,
+          changes: 1,
+          destroyed: 0,
+          types: ["terraform_data"],
+        },
+      },
+    });
+    const script: RunnerScript = async (job, journal, signal) => {
+      if (job.phase === "plan" && job.planId)
+        await blob.put(
+          planBlobKey(job.planId, "plan.json"),
+          new TextEncoder().encode(
+            JSON.stringify({
+              format_version: "1.2",
+              resource_changes: [
+                {
+                  address: "terraform_data.demo",
+                  mode: "managed",
+                  type: "terraform_data",
+                  name: "demo",
+                  provider_name: "terraform.io/builtin/terraform",
+                  change: {
+                    actions: ["create"],
+                    before: null,
+                    after: { input: "reviewed" },
+                    after_unknown: { id: true, output: true },
+                    before_sensitive: false,
+                    after_sensitive: {},
+                  },
+                },
+              ],
+              configuration: { root_module: {} },
+            }),
+          ),
+          { contentType: "application/json" },
+        );
+      await planned(job, journal, signal);
+    };
+    const executor = new ScriptedExecutor(
+      (jobId) => journals.runnerJournal(jobId),
+      script,
+    );
+    const server = await reviewerServer();
+    // Without a record (or with the set unknown), the registry naming the reviewer is refused.
+    await expect(
+      startStandalone({
+        deployment: deploymentOf(state, undefined, undefined, false, {
+          url: server.url,
+        }),
+        registry: reviewedRegistry,
+        terraformVersion: "1.15.8",
+        environment: {
+          SEIFERT_TEST_VAULT_KEY: KEY,
+          SEIFERT_TEST_REVIEWER_KEY: REVIEWER_KEY,
+        },
+        executors: { local: executor },
+      }),
+    ).rejects.toThrow(
+      /reviewers\.scripted\.config\.evaluation: has no evaluation record/,
+    );
+    const evaluated = await evaluatedDeployment(state, server);
+    expect(validateDeployment(evaluated.deployment)).toEqual([]);
+    server.reviewed.length = 0;
+    const standalone = await startStandalone({
+      deployment: evaluated.deployment,
+      registry: reviewedRegistry,
+      terraformVersion: "1.15.8",
+      environment: {
+        SEIFERT_TEST_VAULT_KEY: KEY,
+        SEIFERT_TEST_REVIEWER_KEY: REVIEWER_KEY,
+      },
+      executors: { local: executor },
+      reviewerEvaluationSet: evaluated.evalSet,
+    });
+    try {
+      await putStack(standalone, "reviewed", "reviewed");
+      const { applied, plan } = await planReviewApply(standalone, 10_000);
+      expect(applied.runner.reports.apply?.status).toBe("SUCCEEDED");
+      expect(server.reviewed).toEqual([plan.job.planId]);
+    } finally {
+      await standalone.close();
+      server.close();
+    }
+  });
+
   it.skipIf(!E2E)(
     "plans and applies a terraform_data stack with the real runner (SEIFERT_TEST_E2E=1)",
     async () => {
@@ -974,9 +1330,17 @@ describe("the standalone platform", () => {
       });
       const lines: string[] = [];
       const sts = await fakeSts();
+      const reviewer = await reviewerServer();
+      const evaluated = await evaluatedDeployment(state, reviewer, {
+        runner: { bundle, mirror },
+        sts: sts.url,
+        dashboard: true,
+      });
+      reviewer.reviewed.length = 0;
       const standalone = await startStandalone({
-        deployment: deploymentOf(state, { bundle, mirror }, sts.url, true),
-        registry: lentRegistry,
+        deployment: evaluated.deployment,
+        reviewerEvaluationSet: evaluated.evalSet,
+        registry: reviewedRegistry,
         terraformVersion: execFileSync(
           TERRAFORM as string,
           ["version", "-json"],
@@ -984,7 +1348,10 @@ describe("the standalone platform", () => {
             encoding: "utf8",
           },
         ).match(/"terraform_version":\s*"([^"]+)"/)?.[1] as string,
-        environment: { SEIFERT_TEST_VAULT_KEY: KEY },
+        environment: {
+          SEIFERT_TEST_VAULT_KEY: KEY,
+          SEIFERT_TEST_REVIEWER_KEY: REVIEWER_KEY,
+        },
         output: (jobId, line) => lines.push(`${jobId}: ${line}`),
       });
       try {
@@ -1059,9 +1426,29 @@ describe("the standalone platform", () => {
             }
           ).outputs.message.value,
         ).toBe("lent");
+        // The reviewed stack (S11a): the managed reviewer reads the real plan JSON's bundle and
+        // approves beside a human; then the apply runs.
+        await putStack(standalone, "reviewed", "reviewed");
+        const reviewed = await planReviewApply(standalone, 120_000).catch(
+          (error) => {
+            throw new Error(`${error.message}\n${lines.join("\n")}`);
+          },
+        );
+        expect(reviewer.reviewed).toEqual([reviewed.plan.job.planId]);
+        const reviewedState = await fetch(
+          `${standalone.servicesUrl}/_state/reviewed`,
+        );
+        expect(
+          (
+            (await reviewedState.json()) as {
+              outputs: { message: { value: string } };
+            }
+          ).outputs.message.value,
+        ).toBe("reviewed");
       } finally {
         await standalone.close();
         sts.close();
+        reviewer.close();
       }
     },
     180_000,

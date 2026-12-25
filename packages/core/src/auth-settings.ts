@@ -36,6 +36,7 @@ import {
   CANONICAL_ID_PREFIX,
   type CanonicalIdRule,
   EMAIL_NAMESPACE,
+  RESERVED_REVIEWER_NAMESPACE,
 } from "./principal.js";
 import {
   SEIFERT_DEFAULT_AUDIENCE,
@@ -522,6 +523,11 @@ function canonicalIdRule(
       fail(
         `${at}.prefix`,
         `${EMAIL_NAMESPACE} is reserved for the email rule ({ type: "email" }), which requires a verified address`,
+      );
+    if (prefix.startsWith(RESERVED_REVIEWER_NAMESPACE))
+      fail(
+        `${at}.prefix`,
+        `${RESERVED_REVIEWER_NAMESPACE} is reserved for the deployment's managed reviewers: no token may act as one`,
       );
     return { type: "claim", claim, prefix };
   }

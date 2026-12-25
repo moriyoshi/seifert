@@ -15,8 +15,9 @@
  *   carry-over), and, in a stage without `acceptEarly`, given after the stage opened (carried
  *   approvals count once their stage opens). Quorum counts principals by `canonicalId` and
  *   `actor`: only `human` and `ai` principals count (`workload` and `unknown` never do), an AI
- *   only where an `ai` or `any` count names it in `reviewers`; with separation of duties the
- *   plan's requester never counts.
+ *   only where an `ai` or `any` count names it in `reviewers` (a managed reviewer by its name,
+ *   S11a); with separation of duties the plan's requester never counts. An `abstain` (a managed
+ *   reviewer's) changes nothing.
  * - **Destructive plans** need at least one counted human approval, whatever the policy says.
  * - **Rejection** from an eligible approver of an applicable obligation ends the plan (`REJECTED`)
  *   unless the obligation sets `rejectPolicy: count`.
@@ -35,6 +36,7 @@ import {
 } from "./approval-policy.js";
 import { claimAt, conditionsMatch } from "./claims.js";
 import { type ChangeSummary, riskTier } from "./plan-analysis.js";
+import { reviewerCanonicalId } from "./reviewer.js";
 import type { DecisionRecord, PrincipalSnapshot } from "./store.js";
 
 /** What the evaluator reads of a plan record. */
@@ -214,7 +216,8 @@ function leafAccepts(
     if (node.human === undefined && node.any === undefined) return false;
   } else if (p.actor === "ai") {
     if (node.ai === undefined && node.any === undefined) return false;
-    if (!node.reviewers?.includes(p.canonicalId)) return false;
+    if (!node.reviewers?.some((r) => reviewerCanonicalId(r) === p.canonicalId))
+      return false;
   } else return false;
   if (!grants.every((g) => grantHolds(g, p))) return false;
   return distinctValue(p, node.distinctBy) !== undefined;
@@ -345,6 +348,8 @@ function liveDecisions(
   const approvals = new Map<string, Map<string, Live>>();
   const rejections = new Map<string, DecisionRecord[]>();
   for (const decision of ordered(decisions)) {
+    // A managed reviewer's abstention is recorded and never counts, for or against (S11a).
+    if (decision.decision === "abstain") continue;
     for (const obligation of new Set(decision.obligationIds)) {
       if (!bound(decision, plan, obligation)) continue;
       let byPrincipal = approvals.get(obligation);

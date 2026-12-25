@@ -315,6 +315,22 @@ export class InProcessOrchestrator implements Orchestrator {
         case "gateWait":
           step = "gateWait";
           break;
+        case "review": {
+          // Like the state machine's Review: started, not waited for (S11a); the gate goes on.
+          const request = state;
+          void this.options.steps
+            .step("review", request)
+            .catch((error: unknown) =>
+              this.options.logger?.warn("review failed", {
+                jobId: request.jobId,
+                error: failureOf(error),
+              }),
+            );
+          const { review: _r, ...rest } = state;
+          state = { ...rest, next: "gate" };
+          step = "gate";
+          break;
+        }
         case "notify":
           step = "notify";
           break;

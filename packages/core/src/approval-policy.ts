@@ -13,9 +13,11 @@
  *   instance, whatever the tier list says, so a renamed tier cannot switch off the rule that an AI
  *   is never the only approver of a destructive plan.
  * - **`reviewers`** are canonical IDs of AI principals (external agents approving through the
- *   API, identified by their `actor`). Managed reviewers named without a namespace come with S11
- *   and are refused until then. An `ai` count needs `reviewers`; an AI counts towards `ai` or
- *   `any` only when it is listed.
+ *   API, identified by their `actor`) or, by a bare name or `reviewer:<name>`, the deployment's
+ *   managed reviewers (S11a, `reviewer.ts`): the registry compile refuses a name the deployment
+ *   does not define or whose evaluation is missing or stale. A managed reviewer is called once per
+ *   plan, so it may be named in the obligations of one stage only. An `ai` count needs
+ *   `reviewers`; an AI counts towards `ai` or `any` only when it is listed.
  * - **Grants** in an obligation are claim conditions (the grant matcher, `conditionsMatch`) with
  *   an optional `issuer`, matched on top of the `plan:approve` scope the approver's own source
  *   grants: the scope keeps one source's claims from satisfying rules written for another.
@@ -29,6 +31,11 @@ import { z } from "zod";
 import { type ClaimPath, RESERVED_CLAIM_SEGMENTS } from "./claims.js";
 import { changeScopeSchema, tierPolicySchema } from "./plan-analysis.js";
 import { CANONICAL_ID } from "./principal.js";
+import {
+  managedReviewerName,
+  namesManagedReviewer,
+  REVIEWER_NAME,
+} from "./reviewer.js";
 
 /** `30s`, `45m`, `2h`, `7d` (the registry's duration rule). */
 const DURATION = /^([1-9][0-9]{0,6})(s|m|h|d)$/;
@@ -190,6 +197,8 @@ export const approvalPolicySchema = z
       });
     const tiers = new Set(policy.tiers.map((t) => t.name));
     const stages = new Set<string>();
+    /** The stage each managed reviewer is first named in. */
+    const reviewerStage = new Map<string, number>();
     const ids = new Set<string>();
     let humanPossible = false;
     for (const [s, stage] of policy.stages.entries()) {
@@ -219,6 +228,19 @@ export const approvalPolicySchema = z
         ids.add(obligation.id);
         if (requireIssues(obligation.require, [...at, "require"], 0, ctx))
           humanPossible = true;
+        for (const entry of managedReviewerEntries(obligation.require, [
+          ...at,
+          "require",
+        ])) {
+          const first = reviewerStage.get(entry.name);
+          if (first === undefined) reviewerStage.set(entry.name, s);
+          else if (first !== s)
+            ctx.addIssue({
+              code: "custom",
+              path: entry.path,
+              message: `managed reviewer ${entry.name} is named in stage ${policy.stages[first]?.name} already: it is called once per plan, so name it in one stage only`,
+            });
+        }
       }
     }
     if (!humanPossible && policy.stages.length > 0)
@@ -261,14 +283,22 @@ function requireIssues(
     ]);
   if (node.reviewers && node.ai === undefined && node.any === undefined)
     issue("reviewers apply to ai and any counts only", [...path, "reviewers"]);
-  for (const [i, reviewer] of (node.reviewers ?? []).entries())
-    if (!CANONICAL_ID.test(reviewer))
-      issue(
-        reviewer.includes(":")
-          ? "not a canonical ID"
-          : "managed reviewers by name come with S11; name an AI principal's canonical ID",
-        [...path, "reviewers", i],
-      );
+  for (const [i, reviewer] of (node.reviewers ?? []).entries()) {
+    const at = [...path, "reviewers", i];
+    if (namesManagedReviewer(reviewer)) {
+      if (managedReviewerName(reviewer) === undefined)
+        issue(
+          `a managed reviewer's name (${REVIEWER_NAME.source}: a key of the deployment's reviewers), or an AI principal's canonical ID`,
+          at,
+        );
+    } else if (!CANONICAL_ID.test(reviewer)) issue("not a canonical ID", at);
+  }
+  if (
+    node.reviewers &&
+    new Set(node.reviewers.map((r) => managedReviewerName(r) ?? r)).size !==
+      node.reviewers.length
+  )
+    issue("names a reviewer twice", [...path, "reviewers"]);
   let human = node.human !== undefined || node.any !== undefined;
   for (const key of ["all_of", "any_of"] as const)
     for (const [i, child] of (node[key] ?? []).entries())
@@ -283,4 +313,35 @@ export function policyObligations(
   return policy.stages.flatMap((stage) =>
     stage.obligations.map((obligation) => ({ stage, obligation })),
   );
+}
+
+/** The managed reviewers a require tree names, with each entry's path. */
+export function managedReviewerEntries(
+  node: RequireNode,
+  path: (string | number)[] = [],
+): { name: string; path: (string | number)[] }[] {
+  const out: { name: string; path: (string | number)[] }[] = [];
+  for (const [i, entry] of (node.reviewers ?? []).entries()) {
+    const name = managedReviewerName(entry);
+    if (name !== undefined) out.push({ name, path: [...path, "reviewers", i] });
+  }
+  for (const key of ["all_of", "any_of"] as const)
+    for (const [i, child] of (node[key] ?? []).entries())
+      out.push(...managedReviewerEntries(child, [...path, key, i]));
+  return out;
+}
+
+/** The managed reviewers a policy names, each with the obligations naming it. */
+export function policyManagedReviewers(
+  policy: ApprovalPolicy,
+): Map<string, { stage: string; obligations: string[] }> {
+  const out = new Map<string, { stage: string; obligations: string[] }>();
+  for (const { stage, obligation } of policyObligations(policy))
+    for (const { name } of managedReviewerEntries(obligation.require)) {
+      const entry = out.get(name) ?? { stage: stage.name, obligations: [] };
+      if (!entry.obligations.includes(obligation.id))
+        entry.obligations.push(obligation.id);
+      out.set(name, entry);
+    }
+  return out;
 }

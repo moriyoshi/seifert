@@ -4,6 +4,7 @@ import type {
   Approval,
   ChangesPage,
   ChangeView,
+  DecisionView,
   DropCode,
   PlanDetail,
 } from "../api-types.ts";
@@ -13,6 +14,7 @@ import {
   decisionBody,
   groupByModule,
   groupByObligation,
+  reviewSummary,
   show,
   slotStatus,
   summaryLine,
@@ -259,6 +261,30 @@ function Slots({ approval }: { approval: Approval }) {
   );
 }
 
+/** A managed reviewer's verdict (S11a), marked as an AI's; its text is the reviewer's, shown as text. */
+function Verdict({ decision }: { decision: DecisionView }) {
+  const review = decision.review;
+  if (!review) return null;
+  return (
+    <div className="verdict">
+      <strong>{reviewSummary(decision)}</strong>
+      <p>{review.rationale}</p>
+      {review.abstain?.detail && (
+        <p className="muted">{review.abstain.detail}</p>
+      )}
+      {review.findings.length > 0 && (
+        <ul>
+          {review.findings.map((f) => (
+            <li key={`${f.severity}-${f.address ?? ""}-${f.message}`}>
+              [{f.severity}] {f.address && <code>{f.address}</code>} {f.message}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 export default function Plan(props: {
   id: string;
   /** The signed-in principal's canonical ID (`/me`). */
@@ -374,6 +400,7 @@ export default function Plan(props: {
                   </span>
                 )}
                 {d.comment && <q>{d.comment}</q>}
+                {d.review && <Verdict decision={d} />}
               </li>
             ))}
           </ul>

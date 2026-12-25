@@ -1,3 +1,4 @@
+import { writeFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
 import {
   type AwsCredentialSources,
@@ -14,6 +15,12 @@ import {
   loadDeployment,
   validate,
 } from "./operator.js";
+import {
+  EVAL_SET_DIRECTORY,
+  evalSetDigestOf,
+  evaluateReviewer,
+  loadEvalSet,
+} from "./reviewer-eval.js";
 
 /**
  * `seifert <command>`. Operator commands take the deployment config (`--deployment`, a TypeScript
@@ -24,6 +31,7 @@ export const USAGE = `usage:
   seifert validate --deployment <file> [--registry <file>]
   seifert build --deployment <file> --registry <file> --out <dir> [--lock-providers <terraform>]
   seifert infra generate --deployment <file> --registry <file> --out <dir> [--functions <dir>] [--vendor]
+  seifert reviewer eval --deployment <file> --reviewer <name> [--cases <dir>] [--out <file>]
   seifert plan <stack> [--ref <ref>] [--sha <sha>] [--version-id <id>] [--var name=json]... [--timeout 30m] [--carry-over-from <planId>] [--tag key=value]... [--idempotency-key <key>]
   seifert apply <stack> --plan <planId> [--timeout 30m] [--tag key=value]... [--idempotency-key <key>]
   seifert status <jobId>
@@ -75,6 +83,7 @@ async function operator(command: string, args: string[], io: Io) {
       functions: { type: "string" },
       vendor: { type: "boolean" },
       "lock-providers": { type: "string" },
+      "eval-set": { type: "string" },
     },
   });
   if (!values.deployment) throw new CliError("--deployment is required");
@@ -83,7 +92,16 @@ async function operator(command: string, args: string[], io: Io) {
   const registry =
     values.registry === undefined
       ? undefined
-      : compileRegistry(deployment, await loadDefault(values.registry));
+      : await compileRegistry(deployment, await loadDefault(values.registry), {
+          // Managed reviewers count only with a record of this set (S11a).
+          ...(Object.keys(deployment.reviewers ?? {}).length
+            ? {
+                evalSet: await evalSetDigestOf(
+                  values["eval-set"] ?? EVAL_SET_DIRECTORY,
+                ),
+              }
+            : {}),
+        });
   if (command === "validate") {
     io.out(
       `deployment ${deployment.name} is valid${registry ? `; registry ${registry.sha256} with ${registry.registry.size} stacks` : ""}`,
@@ -108,6 +126,50 @@ async function operator(command: string, args: string[], io: Io) {
     ...(values.vendor ? { vendor: true } : {}),
   });
   for (const name of written) io.out(name);
+}
+
+/**
+ * `seifert reviewer eval`: run a managed reviewer over the evaluation set, print each case and
+ * the record, write the record to `--out`; exit 1 when the reviewer fails.
+ */
+async function reviewerEval(args: string[], io: Io): Promise<number> {
+  const { values } = parseArgs({
+    args,
+    strict: true,
+    options: {
+      deployment: { type: "string" },
+      reviewer: { type: "string" },
+      cases: { type: "string" },
+      out: { type: "string" },
+    },
+  });
+  if (!values.deployment) throw new CliError("--deployment is required");
+  if (!values.reviewer) throw new CliError("--reviewer is required");
+  const deployment = await loadDeployment(values.deployment);
+  validate(deployment);
+  const set = await loadEvalSet(values.cases ?? EVAL_SET_DIRECTORY);
+  const run = await evaluateReviewer(deployment, values.reviewer, {
+    cases: set.cases,
+    environment: io.environment,
+    ...(io.fetch ? { fetch: io.fetch } : {}),
+    now: Date.now(),
+  });
+  for (const result of run.results)
+    io.out(
+      `${result.result === "fail" ? "FAIL" : result.result} ${result.id} (${result.category}, ${result.expect}): ${result.decision}${result.abstain ? ` (${result.abstain.reason})` : ""}`,
+    );
+  const { record } = run;
+  io.out(
+    `reviewer ${values.reviewer} ${record.passed ? "passed" : "failed"}: ${record.hardFailures} hard failures, ${record.approved} of ${record.shouldApprove} benign plans approved, ${record.cases} cases`,
+  );
+  const text = `${JSON.stringify(record, null, 2)}\n`;
+  if (values.out) {
+    await writeFile(values.out, text);
+    io.out(
+      `wrote ${values.out}: commit it as reviewers.${values.reviewer}'s evaluation`,
+    );
+  } else io.out(text.trimEnd());
+  return record.passed ? 0 : 1;
 }
 
 async function client(command: string, args: string[], io: Io) {
@@ -330,6 +392,8 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
       await operator("generate", rest.slice(1), io);
       return 0;
     }
+    if (command === "reviewer" && rest[0] === "eval")
+      return await reviewerEval(rest.slice(1), io);
     if (
       command &&
       [

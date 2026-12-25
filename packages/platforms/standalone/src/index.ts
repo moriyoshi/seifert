@@ -13,6 +13,7 @@ export {
 } from "./deployment.js";
 export { localEventsFile } from "./local-events.js";
 export {
+  evaluationReviewer,
   type Standalone,
   type StandaloneOptions,
   startStandalone,

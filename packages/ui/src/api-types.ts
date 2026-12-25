@@ -79,7 +79,12 @@ export interface JobView {
   deadline?: number;
   outcome?: { reason: string; message?: string };
   cancelRequested?: { at: number; by: string; reason?: string };
-  gate?: { openedAt: number; stages: Record<string, number> };
+  gate?: {
+    openedAt: number;
+    stages: Record<string, number>;
+    /** When each managed reviewer was asked (S11a). */
+    reviews?: Record<string, number>;
+  };
   tags?: Record<string, string>;
   credentials?: { since?: number; deadline?: number; expiresAt?: number };
 }
@@ -167,14 +172,24 @@ export interface CredentialSlotView {
   suppliedAt?: number;
   expiresAt?: number;
 }
+/** A managed AI reviewer's verdict (S11a). */
+export interface ReviewView {
+  reviewer: string;
+  risk: string;
+  rationale: string;
+  findings: { severity: string; address?: string; message: string }[];
+  abstain?: { reason: string; detail?: string };
+}
 export interface DecisionView {
   id: string;
   at: number;
-  decision: "approve" | "reject" | "withdraw";
+  /** `abstain` only from a managed reviewer: recorded, never counted. */
+  decision: "approve" | "reject" | "withdraw" | "abstain";
   obligations: string[];
   principal: PrincipalView;
   comment?: string;
   carriedFrom?: { planId: string; decisionId: string; givenAt: number };
+  review?: ReviewView;
 }
 export interface Approval {
   plan: {

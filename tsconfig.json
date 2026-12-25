@@ -81,6 +81,12 @@
     },
     {
       "path": "./packages/adapters/audit-s3"
+    },
+    {
+      "path": "./packages/adapters/reviewer-http"
+    },
+    {
+      "path": "./packages/adapters/reviewer-lambda"
     }
   ]
 }

@@ -39,7 +39,7 @@ export interface NotificationEvent {
   /** `decision.recorded`. */
   decision?: {
     id: string;
-    decision: "approve" | "reject" | "withdraw";
+    decision: "approve" | "reject" | "withdraw" | "abstain";
     canonicalId: string;
     actor: string;
     carried?: boolean;

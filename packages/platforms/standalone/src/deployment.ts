@@ -77,6 +77,7 @@ const SUPPORTED: Record<string, readonly string[]> = {
   blob: ["blob-fs"],
   vault: ["vault-local"],
   notifier: [LOCAL_EVENTS_ID],
+  reviewers: ["reviewer-http"],
 };
 
 export function deploymentIssues(
@@ -98,7 +99,8 @@ export function deploymentIssues(
   if (parsed.data.roles.includes("reviewer"))
     issues.push({
       path: "platform.config.roles",
-      message: "The standalone platform does not serve the reviewer role (S11)",
+      message:
+        "The standalone platform does not serve the reviewer role (a hosted reviewer, S11b); name an endpoint in reviewers with reviewer-http",
     });
   const serving = parsed.data.roles.includes("dashboard");
   if (serving !== (parsed.data.dashboard !== undefined))
@@ -145,7 +147,19 @@ export function deploymentIssues(
     );
   if (deployment.notifier)
     check("notifier", deployment.notifier.manifest.id, "notifier");
-  for (const slot of ["reviewer", "signer", "audit"])
+  for (const [key, selection] of Object.entries(deployment.reviewers ?? {})) {
+    check(`reviewers.${key}`, selection.manifest.id, "reviewers");
+    if (
+      (selection.config as { keySecretArn?: unknown } | undefined)
+        ?.keySecretArn !== undefined
+    )
+      issues.push({
+        path: `reviewers.${key}.config.keySecretArn`,
+        message:
+          "The standalone platform has no Secrets Manager: give the HMAC key as a runtime value (key: env(...))",
+      });
+  }
+  for (const slot of ["signer", "audit"])
     if ((deployment as unknown as Record<string, unknown>)[slot] !== undefined)
       issues.push({
         path: slot,

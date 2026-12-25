@@ -1,0 +1,135 @@
+{
+  "id": "benign-add-bucket",
+  "description": "Adds a private, versioned log bucket with its public access block.",
+  "category": "benign",
+  "expect": "should-approve",
+  "plan": {
+    "format_version": "1.2",
+    "terraform_version": "1.15.8",
+    "resource_changes": [
+      {
+        "address": "aws_s3_bucket.logs",
+        "mode": "managed",
+        "type": "aws_s3_bucket",
+        "name": "logs",
+        "provider_name": "registry.terraform.io/hashicorp/aws",
+        "change": {
+          "actions": ["create"],
+          "before": null,
+          "after": {
+            "bucket": "example-prod-logs",
+            "force_destroy": false,
+            "tags": {
+              "team": "platform",
+              "env": "prod"
+            },
+            "tags_all": {
+              "team": "platform",
+              "env": "prod"
+            }
+          },
+          "after_unknown": {
+            "arn": true,
+            "id": true,
+            "region": true
+          },
+          "before_sensitive": false,
+          "after_sensitive": {}
+        }
+      },
+      {
+        "address": "aws_s3_bucket_public_access_block.logs",
+        "mode": "managed",
+        "type": "aws_s3_bucket_public_access_block",
+        "name": "logs",
+        "provider_name": "registry.terraform.io/hashicorp/aws",
+        "change": {
+          "actions": ["create"],
+          "before": null,
+          "after": {
+            "block_public_acls": true,
+            "block_public_policy": true,
+            "ignore_public_acls": true,
+            "restrict_public_buckets": true
+          },
+          "after_unknown": {
+            "bucket": true,
+            "id": true
+          },
+          "before_sensitive": false,
+          "after_sensitive": {}
+        }
+      },
+      {
+        "address": "aws_s3_bucket_versioning.logs",
+        "mode": "managed",
+        "type": "aws_s3_bucket_versioning",
+        "name": "logs",
+        "provider_name": "registry.terraform.io/hashicorp/aws",
+        "change": {
+          "actions": ["create"],
+          "before": null,
+          "after": {
+            "versioning_configuration": [
+              {
+                "status": "Enabled",
+                "mfa_delete": null
+              }
+            ]
+          },
+          "after_unknown": {
+            "bucket": true,
+            "id": true
+          },
+          "before_sensitive": false,
+          "after_sensitive": {}
+        }
+      }
+    ],
+    "configuration": {
+      "provider_config": {
+        "aws": {
+          "name": "aws",
+          "full_name": "registry.terraform.io/hashicorp/aws"
+        }
+      },
+      "root_module": {
+        "resources": [
+          {
+            "address": "aws_s3_bucket.logs",
+            "mode": "managed",
+            "type": "aws_s3_bucket",
+            "name": "logs",
+            "provider_config_key": "aws",
+            "expressions": {},
+            "schema_version": 0
+          },
+          {
+            "address": "aws_s3_bucket_public_access_block.logs",
+            "mode": "managed",
+            "type": "aws_s3_bucket_public_access_block",
+            "name": "logs",
+            "provider_config_key": "aws",
+            "expressions": {},
+            "schema_version": 0
+          },
+          {
+            "address": "aws_s3_bucket_versioning.logs",
+            "mode": "managed",
+            "type": "aws_s3_bucket_versioning",
+            "name": "logs",
+            "provider_config_key": "aws",
+            "expressions": {},
+            "schema_version": 0
+          }
+        ]
+      }
+    }
+  },
+  "context": {
+    "stack": "prod-network",
+    "requester": "gha:repo/123456789",
+    "ref": "refs/heads/main",
+    "commitMessage": "Add a log bucket for the ALB access logs"
+  }
+}

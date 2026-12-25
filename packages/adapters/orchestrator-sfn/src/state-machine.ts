@@ -97,6 +97,10 @@ const LAMBDA_TRANSIENT = [
 const TO_FINALIZE =
   "{% $merge([$states.input, {'next': 'finalize', 'failure': {'error': $states.errorOutput.Error, 'cause': $states.errorOutput.Cause}}]) %}";
 
+/** After Review: the state without the review request, on to the gate. */
+const REVIEW_TO_GATE =
+  "{% $merge([$sift($states.input, function($v, $k) { $k != 'review' }), {'next': 'gate'}]) %}";
+
 function stepTask(
   stepsFunctionArn: string,
   step: WorkflowStep,
@@ -219,6 +223,7 @@ function runState(
  *                  -> BeforeRun -> Route -> RunOn -> Run_<key> (Parallel: ecs:runTask.sync or lambda:invoke | Watch loop)
  *                  -> Finalize -> Route -(stopWait)-> StopWait -> Finalize ...
  *                  -> Gate -> Route -(gateWait)-> GateWait (lambda:invoke.waitForTaskToken) -> Gate ...
+ *                               -(review)-> Review (lambda:invoke, Event: not waited for) -> Gate ...
  *                  -> Notify -> Route -> Done
  * ```
  *
@@ -285,6 +290,7 @@ export function stateMachineDefinition(
           route("stopWait", "StopWait"),
           route("gate", "Gate"),
           route("gateWait", "GateWait"),
+          route("review", "Review"),
           route("notify", "Notify"),
           route("done", "Done"),
         ],
@@ -359,6 +365,33 @@ export function stateMachineDefinition(
             Next: "Finalize",
             Output: TO_FINALIZE,
           },
+        ],
+        Next: "Gate",
+      },
+      // S11a: the managed reviews run in an invocation of their own (`Event`, not waited for), so
+      // the gate goes on waiting for humans at once; the Review step resumes the gate's wait when
+      // it has recorded the verdicts. A request that cannot be made leaves the review to the
+      // gate's deadline (`no-verdict`).
+      Review: {
+        Type: "Task",
+        Resource: "arn:aws:states:::lambda:invoke",
+        Arguments: {
+          FunctionName: arn,
+          InvocationType: "Event",
+          Payload: { step: "review", state: "{% $states.input %}" },
+        },
+        Output: REVIEW_TO_GATE,
+        Retry: [
+          {
+            ErrorEquals: LAMBDA_TRANSIENT,
+            IntervalSeconds: 2,
+            MaxAttempts: 6,
+            BackoffRate: 2,
+            JitterStrategy: "FULL",
+          },
+        ],
+        Catch: [
+          { ErrorEquals: ["States.ALL"], Next: "Gate", Output: REVIEW_TO_GATE },
         ],
         Next: "Gate",
       },

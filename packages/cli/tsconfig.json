@@ -22,6 +22,9 @@
     },
     {
       "path": "../platforms/aws"
+    },
+    {
+      "path": "../platforms/standalone"
     }
   ]
 }

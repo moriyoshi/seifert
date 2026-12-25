@@ -1,4 +1,5 @@
 import {
+  type BlobStore,
   base64ToBytes,
   bytesToBase64,
   canonicalContext,
@@ -13,6 +14,7 @@ import {
   type GateResumption,
   JobWorkflow,
   type JsonValue,
+  type ManagedReviewer,
   type Notifier,
   parseStackRegistry,
   type RunnerJournal,
@@ -63,8 +65,10 @@ export function stackEntry(
 
 export function registryOf(
   entries: Record<string, StackEntryInput>,
+  /** The deployment's managed reviewers (S11a), taken as evaluated. */
+  reviewers?: Record<string, { issue?: string }>,
 ): ReadonlyMap<string, StackEntryView> {
-  const parsed = parseStackRegistry(entries);
+  const parsed = parseStackRegistry(entries, reviewers ? { reviewers } : {});
   if (!parsed.ok) throw new Error(JSON.stringify(parsed.issues));
   return parsed.registry;
 }
@@ -276,13 +280,22 @@ export function workflowWorld(
     /** The virtual clock's start (epoch ms). */
     start?: number;
     notifier?: Notifier;
+    /** Managed reviewers by name (S11a). */
+    reviewers?: Record<string, ManagedReviewer>;
+    /** The plan JSON for review bundles. */
+    blob?: Pick<BlobStore, "get">;
   } = {},
 ) {
   const clock = new VirtualClock(options.start);
   const store = new MemoryStore({ clock, pause: async () => {} });
   const ids = new SequentialIds("id");
   const source = mintingSource();
-  const registry = registryOf(options.stacks ?? { net: stackEntry() });
+  const registry = registryOf(
+    options.stacks ?? { net: stackEntry() },
+    Object.fromEntries(
+      Object.keys(options.reviewers ?? {}).map((n) => [n, {}]),
+    ),
+  );
   const scheduler = new Scheduler({
     store,
     clock,
@@ -316,6 +329,8 @@ export function workflowWorld(
       },
     },
     ...(options.notifier ? { notifier: options.notifier } : {}),
+    ...(options.reviewers ? { reviewers: options.reviewers } : {}),
+    ...(options.blob ? { blob: options.blob } : {}),
     ...(options.maxStopChecks === undefined
       ? {}
       : { maxStopChecks: options.maxStopChecks }),

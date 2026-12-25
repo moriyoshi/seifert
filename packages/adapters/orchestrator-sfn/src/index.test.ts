@@ -214,9 +214,20 @@ describe("orchestrator-sfn", () => {
           ? "FinalizeFailed"
           : name === "Notify"
             ? "Route"
-            : "Finalize";
+            : // A review request that cannot be made leaves the review to the gate's deadline.
+              name === "Review"
+              ? "Gate"
+              : "Finalize";
       expect(catchers.at(-1)?.Next, name).toBe(expected);
     }
+    // Review (S11a) starts the review step without waiting for it and goes on to the gate.
+    const review = states.get("Review") as State;
+    expect(review.Resource).toBe("arn:aws:states:::lambda:invoke");
+    expect(review.Arguments).toMatchObject({
+      InvocationType: "Event",
+      Payload: { step: "review", state: "{% $states.input %}" },
+    });
+    expect(review.Next).toBe("Gate");
     // GateWait hands the step its task token and waits until resumed or its timeout (the gate
     // then runs again); Notify gives up after its retries and goes on (`after`).
     const wait = states.get("GateWait") as State;

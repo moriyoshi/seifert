@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { type ApiError, get, post } from "../api.ts";
 import type {
+  Approval,
   JobDetail,
   LogPage,
   Progress,
@@ -85,6 +86,15 @@ export default function Job(props: { id: string; navigate: Navigate }) {
   );
   const progress = useProgress(props.id);
   const [actionError, setActionError] = useState<ApiError>();
+  // A gated plan's decisions, for the managed reviewers' verdicts in the timeline (S11a).
+  const gated = data?.job.gate && data.job.planId ? data.job.planId : undefined;
+  const approval = useResource<Approval>(
+    gated ? `/plans/${encodeURIComponent(gated)}/approval` : undefined,
+    {
+      pollMs: 10_000,
+      poll: (a) => a.job.status === "AWAITING_APPROVAL",
+    },
+  );
   if (!data) return error ? <Failure error={error} /> : <Loading />;
   const { job, runner } = data;
   const cancel = async () => {
@@ -131,7 +141,7 @@ export default function Job(props: { id: string; navigate: Navigate }) {
         <h2>Timeline</h2>
         <table>
           <tbody>
-            {timeline(job, progress).map((entry) => (
+            {timeline(job, progress, approval.data?.decisions).map((entry) => (
               <tr key={`${entry.at}-${entry.label}-${entry.detail ?? ""}`}>
                 <td>
                   <Time at={entry.at} />

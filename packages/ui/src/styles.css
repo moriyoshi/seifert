@@ -100,3 +100,14 @@ code.drop {
 .choice {
   margin-right: 1rem;
 }
+/* A managed AI reviewer's verdict (S11a): set apart from human decisions. */
+.verdict {
+  border-left: 3px solid var(--warn);
+  padding: 0.25rem 0.5rem;
+  margin: 0.25rem 0 0.5rem;
+  background: #8881;
+}
+.verdict p {
+  margin: 0.25rem 0;
+  white-space: pre-wrap;
+}

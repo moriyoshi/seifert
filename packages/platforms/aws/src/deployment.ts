@@ -37,6 +37,7 @@ import { z } from "zod";
  * bindings, `SEIFERT_ROLES`, `SEIFERT_SOURCES` (each `sources` key's adapter and config, with the
  * GitHub App key's secret ARN), `SEIFERT_EXECUTORS` (steps: each executor's run-task settings),
  * `SEIFERT_NOTIFIER` (steps: the notifier's adapter and config, when there is one),
+ * `SEIFERT_REVIEWERS` (steps: each managed reviewer's adapter and config, S11a),
  * `SEIFERT_ISSUERS` (api) and `SEIFERT_PROXY_AUTH` (dashboard) as JSON, `SEIFERT_BACKSTOP_MARGIN_MS`
  * when the deployment sets `backstopMargin`, and `SEIFERT_REGISTRY` / `SEIFERT_REGISTRY_SHA256`,
  * the compiled stack registry's content-addressed object.
@@ -50,6 +51,7 @@ export const ENV = {
   sources: "SEIFERT_SOURCES",
   executors: "SEIFERT_EXECUTORS",
   notifier: "SEIFERT_NOTIFIER",
+  reviewers: "SEIFERT_REVIEWERS",
   issuers: "SEIFERT_ISSUERS",
   proxyAuth: "SEIFERT_PROXY_AUTH",
   backstopMargin: "SEIFERT_BACKSTOP_MARGIN_MS",
@@ -74,9 +76,10 @@ const SUPPORTED: Record<string, readonly string[]> = {
   signer: ["signer-aws-kms"],
   notifier: ["notifier-eventbridge", "notifier-github-pr"],
   audit: ["audit-s3"],
+  reviewers: ["reviewer-lambda", "reviewer-http"],
 };
-/** Optional ports whose slices are not built yet. */
-const LATER: Record<string, string> = { reviewer: "S11" };
+/** The steps function must outlive a review by this much (the Review step records its verdict). */
+export const REVIEW_MARGIN_SEC = 30;
 
 const role = z.enum(FUNCTION_ROLES);
 const LOG_RETENTION_DAYS = [
@@ -225,6 +228,24 @@ function sourcesValue(view: DeploymentView): InfraValue {
   );
 }
 
+/** `SEIFERT_REVIEWERS`: each managed reviewer's adapter and config, without its evaluation record. */
+function reviewersValue(view: DeploymentView): Record<string, InfraValue> {
+  return Object.fromEntries(
+    (view.selections ?? [])
+      .filter((selection) => selection.kind === "reviewer")
+      .map((selection) => {
+        const { evaluation: _e, ...config } = selection.config as Record<
+          string,
+          InfraValue
+        >;
+        return [
+          selection.path.slice("reviewer-".length),
+          { adapter: selection.id, config },
+        ];
+      }),
+  );
+}
+
 /** `SEIFERT_EXECUTORS`: each executor's adapter and the settings its module renders. */
 function executorsValue(view: DeploymentView): InfraValue {
   return Object.fromEntries(
@@ -276,6 +297,10 @@ function jsonEnvironmentOf(
         adapter: notifier.id,
         config: notifier.config as Record<string, InfraValue>,
       };
+    // The Review step calls the managed reviewers (S11a); their evaluation records stay behind:
+    // the registry compile checked them.
+    const reviewers = reviewersValue(view);
+    if (Object.keys(reviewers).length) environment[ENV.reviewers] = reviewers;
   }
   if (fn.roles.includes("api") && view.settings?.issuers !== undefined)
     environment[ENV.issuers] = view.settings.issuers as unknown as InfraValue;
@@ -352,12 +377,8 @@ function slotIssues(deployment: DeploymentConfig): DeploymentValidationIssue[] {
     )[slot];
     if (selection) check(slot, selection.manifest.id, slot);
   }
-  for (const [slot, port] of Object.entries(LATER))
-    if ((deployment as unknown as Record<string, unknown>)[slot] !== undefined)
-      issues.push({
-        path: slot,
-        message: `The ${slot} port is not built until ${port}`,
-      });
+  for (const [key, selection] of Object.entries(deployment.reviewers ?? {}))
+    check(`reviewers.${key}`, selection.manifest.id, "reviewers");
   for (const [key, selection] of Object.entries(deployment.executors))
     check(`executors.${key}`, selection.manifest.id, "executors");
   for (const [key, selection] of Object.entries(deployment.sources))
@@ -397,10 +418,12 @@ function roleIssues(config: z.output<typeof configSchema>) {
         path: "platform.config.roles",
         message: `The aws platform deploys the ${required} role: the control plane needs api, steps and runner`,
       });
+  // TODO(S11b): deploy the reference reviewer as the reviewer role's function.
   if (config.roles.includes("reviewer"))
     issues.push({
       path: "platform.config.roles",
-      message: "The reviewer role is not built until S11",
+      message:
+        "The reviewer role (a reviewer function the deployment hosts) is not built until S11b; name an existing function in reviewers with reviewer-lambda",
     });
   if (config.roles.includes("api") && !(config.http ?? []).includes("api"))
     issues.push({
@@ -551,6 +574,42 @@ function marginIssues(
   return issues;
 }
 
+/**
+ * Managed reviewers (S11a): `reviewer-http` signs with a key from Secrets Manager here (a runtime
+ * `key` is the standalone platform's), and the steps function, which runs the Review step, must
+ * outlive each review's `timeoutSec` by {@link REVIEW_MARGIN_SEC}.
+ */
+function reviewerIssues(
+  config: z.output<typeof configSchema>,
+  deployment: DeploymentConfig,
+): DeploymentValidationIssue[] {
+  const issues: DeploymentValidationIssue[] = [];
+  const stepsTimeout = Math.max(
+    config.settings?.steps?.timeoutSec ?? 0,
+    DEFAULTS.steps?.timeoutSec ?? 0,
+  );
+  for (const [key, selection] of Object.entries(deployment.reviewers ?? {})) {
+    const own = (selection.config ?? {}) as {
+      key?: unknown;
+      keySecretArn?: unknown;
+      timeoutSec?: number;
+    };
+    if (selection.manifest.id === "reviewer-http" && own.key !== undefined)
+      issues.push({
+        path: `reviewers.${key}.config.key`,
+        message:
+          "The aws platform reads the HMAC key from Secrets Manager: set keySecretArn instead of a runtime key",
+      });
+    const timeout = own.timeoutSec ?? 60;
+    if (timeout + REVIEW_MARGIN_SEC > stepsTimeout)
+      issues.push({
+        path: `reviewers.${key}.config.timeoutSec`,
+        message: `${timeout}s does not leave the steps function (timeout ${stepsTimeout}s, platform.config.settings.steps.timeoutSec) ${REVIEW_MARGIN_SEC}s to record the verdict`,
+      });
+  }
+  return issues;
+}
+
 /** Every check of the aws platform on a structurally valid deployment, by setting path. */
 export function deploymentIssues(
   deployment: DeploymentConfig,
@@ -565,6 +624,7 @@ export function deploymentIssues(
     ...roleIssues(parsed.data),
     ...dashboardIssues(parsed.data, deployment),
     ...slotIssues(deployment),
+    ...reviewerIssues(parsed.data, deployment),
     ...authIssues(deployment),
     ...marginIssues(deployment),
   ];

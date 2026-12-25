@@ -276,11 +276,11 @@ describe("Seifert ports and roles", () => {
     const without = deriveAccess(v).grants;
     expect(
       without.some((grant) =>
-        ["notifier", "reviewer", "signer"].includes(grant.selection),
+        ["notifier", "reviewer-main", "signer"].includes(grant.selection),
       ),
     ).toBe(false);
     v.notifier = selection("notifier");
-    v.reviewer = selection("reviewer");
+    v.reviewers = { main: selection("reviewer") };
     v.signer = selection("signer");
     const grants = deriveAccess(v).grants;
     expect(
@@ -291,7 +291,7 @@ describe("Seifert ports and roles", () => {
     ).toEqual(["api", "dashboard", "steps"]);
     expect(
       grants
-        .filter((grant) => grant.selection === "reviewer")
+        .filter((grant) => grant.selection === "reviewer-main")
         .map((grant) => grant.functionId),
     ).toEqual(["steps"]);
     expect(grants.some((grant) => grant.selection === "signer")).toBe(false);
