@@ -13,13 +13,18 @@ import {
   actorOf,
   type CanonicalIdRule,
   canonicalIdOf,
+  claimAt,
+  type DirectoryResolver,
   type GrantSetting,
   type IssuerSettings,
   type Logger,
+  mergeResolvedClaims,
   type Principal,
   type ProxySettings,
+  type RecentAuthSettings,
   type StackAccess,
   seifertTokenClaimsSchema,
+  staticDirectory,
 } from "@moriyoshi/seifert-core";
 import {
   PRESET_ASSERTION_HEADERS,
@@ -80,6 +85,11 @@ export interface AuthenticatorOptions {
   now: () => number;
   fetch?: FetchLike;
   logger?: Pick<Logger, "error">;
+  /**
+   * Adds claims (groups) before grants and actors are matched. Default: the proxy's configured
+   * `directory` for proxy principals, none otherwise.
+   */
+  directory?: DirectoryResolver;
 }
 /** Per-request facts the platform knows and a client cannot set. */
 export interface AuthenticateContext {
@@ -111,16 +121,29 @@ function deepFreeze<T>(value: T): T {
 }
 
 /** The principal of verified claims, or an `AuthError` when a required claim is missing. */
-function authenticationOf(source: VerifiedSource): Authentication {
-  const { claims, emailTrusted } = source;
+async function authenticationOf(
+  source: VerifiedSource,
+  directory: DirectoryResolver | undefined,
+): Promise<Authentication> {
+  const { emailTrusted } = source;
+  let claims: Claims = source.claims;
   const canonicalId = canonicalIdOf(source.canonicalId, claims, emailTrusted);
   if (canonicalId === undefined)
     throw new AuthError("canonical ID claims missing");
   const sub = claims.sub;
   if (source.kind !== "proxy" && (typeof sub !== "string" || !sub))
     throw new AuthError("missing sub");
-  // TODO(S10): an optional directory resolver adds groups to proxy claims here, marked as
-  // resolved rather than asserted, before grants and actors are matched.
+  // The directory resolver adds claims (groups) before grants and actors are matched, and the
+  // principal names what it added, so the audit trail tells resolved claims from asserted ones.
+  let resolvedClaims: string[] = [];
+  if (directory) {
+    const merged = mergeResolvedClaims(
+      claims,
+      await directory.resolve({ canonicalId, claims }),
+    );
+    claims = merged.claims as Claims;
+    resolvedClaims = merged.resolved;
+  }
   return {
     principal: {
       kind: source.kind,
@@ -129,6 +152,9 @@ function authenticationOf(source: VerifiedSource): Authentication {
       canonicalId,
       actor: actorOf(source.actors, claims, emailTrusted),
       claims: deepFreeze(structuredClone(claims)),
+      ...(resolvedClaims.length
+        ? { resolvedClaims: Object.freeze(resolvedClaims) }
+        : {}),
     },
     access: accessFor(source.grants, claims, emailTrusted),
   };
@@ -145,12 +171,21 @@ export function createAuthenticator(options: AuthenticatorOptions) {
     onFetchFailure,
   };
 
+  const proxyDirectory =
+    options.directory ??
+    (settings.proxyAuth?.directory
+      ? staticDirectory(settings.proxyAuth.directory)
+      : undefined);
   async function guarded(
     verify: () => Promise<VerifiedSource>,
   ): Promise<AuthResult> {
     let authentication: Authentication;
     try {
-      authentication = authenticationOf(await verify());
+      const source = await verify();
+      authentication = await authenticationOf(
+        source,
+        source.kind === "proxy" ? proxyDirectory : options.directory,
+      );
     } catch (error) {
       // Class only; never the token, the claims or the reason text a client could probe.
       if (error instanceof AuthError && error.kind === "unavailable")
@@ -327,9 +362,8 @@ export function csrfRequired(principal: Pick<Principal, "kind">): boolean {
   return principal.kind === "proxy";
 }
 /**
- * Writes by a proxy-authenticated principal need the CSRF header and a JSON body type.
- * TODO(S10): approve, reject, unlock and cancel also need recent authentication (`auth_time` or
- * `iat` within N minutes).
+ * Writes by a proxy-authenticated principal need the CSRF header and a JSON body type. Approve,
+ * reject, unlock and cancel also need recent authentication (`recentAuthIssue`).
  */
 export function csrfAllowed(request: Request): boolean {
   if (!WRITE_METHODS.includes(request.method)) return true;
@@ -342,4 +376,35 @@ export function csrfAllowed(request: Request): boolean {
   return /^application\/(?:[a-z0-9.+-]+\+)?json\s*(?:;|$)/i.test(
     request.headers.get("content-type") ?? "",
   );
+}
+
+/** The actions that need a recent sign-in (ARCHITECTURE.md, "Dashboard", "Security"). */
+export type SensitiveAction = "approve" | "reject" | "unlock" | "cancel";
+const DEFAULT_RECENT_AUTH_CLAIMS = ["auth_time", "iat"] as const;
+
+/**
+ * Why a principal's sign-in is not recent enough for a sensitive action, or undefined when it is.
+ * With `source: claims` the first configured claim that is a number (seconds since the epoch;
+ * `auth_time`, else `iat` by default) must be at most `maxAgeSec` old (and not in the future
+ * beyond 60 s of skew); none is a refusal (fail closed). With `proxy-session` the proxy's session
+ * lifetime is the bound (the platform configures it), so nothing is read from the assertion.
+ * TODO(Later): WebAuthn confirmation for destructive tiers (optional in ARCHITECTURE.md).
+ */
+export function recentAuthIssue(
+  principal: Pick<Principal, "claims">,
+  rule: RecentAuthSettings,
+  nowSec: number,
+): string | undefined {
+  if (rule.source === "proxy-session") return undefined;
+  for (const path of rule.claims ?? DEFAULT_RECENT_AUTH_CLAIMS) {
+    const value = claimAt(principal.claims, path);
+    if (typeof value !== "number" || !Number.isFinite(value)) continue;
+    if (value > nowSec + 60)
+      return `the sign-in time (${Array.isArray(path) ? path.join(".") : path}) is in the future`;
+    const age = nowSec - value;
+    if (age > rule.maxAgeSec)
+      return `signed in ${Math.floor(age / 60)} minutes ago; this action needs a sign-in within the last ${Math.floor(rule.maxAgeSec / 60)} minutes`;
+    return undefined;
+  }
+  return "the identity assertion carries no sign-in time (auth_time or iat); this action needs a recent sign-in";
 }

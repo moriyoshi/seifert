@@ -682,16 +682,10 @@ describe("dashboard entry point: proxy assertions", () => {
         200,
       );
     });
-    it("checks an audience when one is configured", async () => {
-      const { auth } = await setup({ audience: "dashboard" });
-      const without = await mint(ec384, ava, { header: { signer } });
-      const withAud = await mint(
-        ec384,
-        { ...ava, aud: "dashboard" },
-        { header: { signer } },
+    it("refuses an audience: Verified Access puts aud inside additional_user_context (S10, AWS docs)", async () => {
+      await expect(setup({ audience: "dashboard" })).rejects.toThrow(
+        /proxyAuth.audience/,
       );
-      expect(status(await auth(request({ [header]: without })))).toBe(401);
-      expect(status(await auth(request({ [header]: withAud })))).toBe(200);
     });
   });
   it("Pomerium: service-domain audience and issuer, JWKS under /.well-known/pomerium", async () => {
@@ -890,5 +884,41 @@ describe("CSRF", () => {
     expect(csrfRequired({ kind: "proxy" })).toBe(true);
     expect(csrfRequired({ kind: "oidc" })).toBe(false);
     expect(csrfRequired({ kind: "seifert" })).toBe(false);
+  });
+});
+
+describe("recentAuthIssue (S10)", () => {
+  const rule = { maxAgeSec: 600, source: "claims" as const };
+  it("takes auth_time, else iat, and fails closed without either", async () => {
+    const { recentAuthIssue } = await import("./auth.js");
+    expect(
+      recentAuthIssue({ claims: { auth_time: 1000 } }, rule, 1500),
+    ).toBeUndefined();
+    expect(
+      recentAuthIssue({ claims: { auth_time: 100, iat: 1499 } }, rule, 1500),
+    ).toMatch(/within the last 10 minutes/);
+    expect(
+      recentAuthIssue({ claims: { iat: 1400 } }, rule, 1500),
+    ).toBeUndefined();
+    expect(recentAuthIssue({ claims: {} }, rule, 1500)).toMatch(
+      /no sign-in time/,
+    );
+    expect(
+      recentAuthIssue({ claims: { auth_time: 9999 } }, rule, 1500),
+    ).toMatch(/future/);
+    expect(
+      recentAuthIssue(
+        { claims: {} },
+        { maxAgeSec: 600, source: "proxy-session" },
+        1500,
+      ),
+    ).toBeUndefined();
+    expect(
+      recentAuthIssue(
+        { claims: { auth_time: 1000, x: { t: 1490 } } },
+        { ...rule, claims: [["x", "t"]] },
+        1500,
+      ),
+    ).toBeUndefined();
   });
 });

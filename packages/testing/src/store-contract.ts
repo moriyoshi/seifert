@@ -3,6 +3,7 @@ import {
   type Clock,
   type CredentialRecord,
   type DecisionRecord,
+  type DropCodeRecord,
   type IdGenerator,
   type JobRecord,
   newJob,
@@ -524,6 +525,39 @@ export function storeContract(
           await ok(store, [{ op: "deleteCredential", planId, slot: "prod" }]);
           await ok(store, [{ op: "deleteCredential", planId, slot: "prod" }]);
           expect(await store.getCredential(planId, "prod", 0)).toBeNull();
+        }));
+
+      it("keeps drop codes once and takes each at most once before it expires", () =>
+        using(async (store) => {
+          const base = Date.now() + 3_600_000;
+          const id = (counter++).toString(16).padStart(64, "d");
+          const code: DropCodeRecord = {
+            id,
+            planId: fresh("plan"),
+            slot: "prod",
+            planJobId: "job-1",
+            stack: "network",
+            principal: ALICE,
+            issuedAt: base - 60_000,
+            expiresAt: base,
+          };
+          await ok(store, [{ op: "putDropCode", code }]);
+          expect((await store.transact([{ op: "putDropCode", code }])).ok).toBe(
+            false,
+          );
+          expect(await store.getDropCode(id, base - 1)).toEqual(code);
+          expect(await store.getDropCode(id, base)).toBeNull();
+          // Expired: it cannot be taken.
+          expect(
+            await store.transact([{ op: "takeDropCode", id, now: base }]),
+          ).toEqual({ ok: false, failed: 0 });
+          await ok(store, [{ op: "takeDropCode", id, now: base - 1 }]);
+          expect(await store.getDropCode(id, 0)).toBeNull();
+          // Single use: a second take fails.
+          expect(
+            (await store.transact([{ op: "takeDropCode", id, now: base - 1 }]))
+              .ok,
+          ).toBe(false);
         }));
 
       it("appends audit events and pages them in order", () =>

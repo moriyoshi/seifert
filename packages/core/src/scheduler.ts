@@ -52,6 +52,7 @@ import {
   type AuditEvent,
   type CredentialRecord,
   type DecisionRecord,
+  type DropCodeRecord,
   type GateRecord,
   type JobRecord,
   type JsonValue,
@@ -1761,9 +1762,16 @@ export class Scheduler {
    */
   async supplyCredentials(
     credential: CredentialRecord,
+    options: { dropCodeId?: string } = {},
   ): Promise<
     | { ok: true; job: JobRecord }
-    | Refusal<"missing" | "not-accepting" | "plan-not-current" | "contended">
+    | Refusal<
+        | "missing"
+        | "not-accepting"
+        | "plan-not-current"
+        | "contended"
+        | "drop-code-used"
+      >
   > {
     for (let attempt = 0; attempt < this.attempts; attempt++) {
       const plan = await this.store.getPlan(credential.planId);
@@ -1813,16 +1821,59 @@ export class Scheduler {
             callerArn: credential.callerArn,
             mode: credential.mode,
             expiresAt: credential.expiresAt,
+            ...(options.dropCodeId ? { dropCode: true } : {}),
           },
         }),
+        // A drop code is used up by the supply it carries, in the same transaction (S10).
+        ...(options.dropCodeId
+          ? [{ op: "takeDropCode" as const, id: options.dropCodeId, now }]
+          : []),
       ]);
       if (result.ok) return { ok: true, job: touched };
+      if (options.dropCodeId && result.failed === 4)
+        return {
+          ok: false,
+          reason: "drop-code-used",
+          message: "the drop code was used already or has expired",
+        };
     }
     return {
       ok: false,
       reason: "contended",
       message: `plan ${credential.planId} is contended; retry`,
     };
+  }
+
+  /**
+   * Issue a drop code (S10): the record (the code's SHA-256, never the code) and an audit event,
+   * while the plan job takes credentials.
+   */
+  async issueDropCode(
+    code: DropCodeRecord,
+  ): Promise<{ ok: true } | Refusal<"not-accepting" | "contended">> {
+    const job = await this.store.getJob(code.planJobId);
+    if (
+      !job ||
+      (job.status !== "AWAITING_APPROVAL" &&
+        job.status !== "AWAITING_CREDENTIALS")
+    )
+      return {
+        ok: false,
+        reason: "not-accepting",
+        message: `plan ${code.planId} takes no credentials now`,
+      };
+    const result = await this.store.transact([
+      { op: "putDropCode", code },
+      this.audit(code.stack, "credentials.dropCodeIssued", {
+        jobId: job.id,
+        planId: code.planId,
+        principal: code.principal,
+        data: { slot: code.slot, expiresAt: code.expiresAt },
+      }),
+    ]);
+    return result.ok
+      ? { ok: true }
+      : { ok: false, reason: "contended", message: "retry" };
   }
 
   async planCurrent(planId: string): Promise<boolean> {

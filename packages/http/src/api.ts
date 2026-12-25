@@ -29,16 +29,33 @@
  *   to one of the plan's slots, while its job awaits approval or credentials. They are validated
  *   (`CredentialVerifier`: the caller identity in the slot's account, the principal binding, a
  *   trial `AssumeRole` in assume mode, the expiry), encrypted (`credentialsContext`: the API can
- *   encrypt, never decrypt) and stored; the gate's wait is resumed. TODO(S10): dashboard drop
- *   codes that the CLI redeems (and opt-in pasting), so secrets never pass through the browser.
+ *   encrypt, never decrypt) and stored; the gate's wait is resumed.
+ *
+ * S10 adds the views the dashboard reads (both entry points; `stack:read`): `GET /v1/me`,
+ * `GET /v1/me/queue`, `GET /v1/stacks`, `GET /v1/stacks/{stack}`, `GET /v1/stacks/{stack}/audit`,
+ * `GET /v1/plans/{planId}` (the plan and the effective policy), `GET /v1/plans/{planId}/changes`
+ * (sensitive values masked), `GET /v1/jobs/{jobId}/progress` and `GET /v1/jobs/{jobId}/log`
+ * (cursor polling); and drop codes: `POST /v1/plans/{planId}/drop-codes` (dashboard only,
+ * `credentials:supply`) issues a short-lived single-use code for one slot, and
+ * `POST /v1/drop-codes/redeem` (API only) takes it with the supplier's credentials, which must
+ * bind to the principal the code was issued to. The redemption carries no Bearer token: the
+ * code (128 random bits, 10 minutes, one use) and the credentials' principal binding are its
+ * authentication. TODO(Later): opt-in pasting of credentials into the dashboard per stack.
+ *
+ * The dashboard entry point (`entry: "dashboard"`, mounted under `/api` by `dashboard.ts`) is the
+ * same app with two more rules: writes need `X-Seifert-Csrf: 1` and a JSON body type, and
+ * approve, reject, unlock and cancel need a recent sign-in (`recentAuth`).
  *
  * Errors name the reason (`errorResponseSchema`); `403` when no grant allows the request.
  */
 import {
   type AdvanceEvent,
   type ApprovalEvaluation,
+  AUDIT_CURSOR,
   authorize,
+  type BlobStore,
   boundPrincipal,
+  type ChangeView,
   type Clock,
   type CredentialRecord,
   type CredentialSlot,
@@ -51,13 +68,18 @@ import {
   expiryIssue,
   type JobRecord,
   type JsonValue,
+  jobBlobKey,
   LEASED_STATUSES,
   type Logger,
   type Orchestrator,
   type PlanRecord,
   type PrincipalSnapshot,
   parseDuration,
+  parsePlan,
+  planBlobKey,
+  planChangeViews,
   planIsCurrent,
+  type RecentAuthSettings,
   type Scheduler,
   type Scope,
   type StackEntryView,
@@ -77,14 +99,23 @@ import {
   type CredentialSlotView,
   type DecisionView,
   decisionRequestSchema,
+  dropCodeRequestSchema,
   IDEMPOTENCY_HEADER,
   idempotencyKeySchema,
   type JobView,
   reasonRequestSchema,
+  redeemDropCodeRequestSchema,
   submitJobRequestSchema,
   supplyCredentialsRequestSchema,
 } from "./api-schema.js";
-import type { Authentication, AuthResult } from "./auth.js";
+import {
+  type Authentication,
+  type AuthResult,
+  csrfAllowed,
+  csrfRequired,
+  recentAuthIssue,
+  type SensitiveAction,
+} from "./auth.js";
 
 export interface ApiOptions {
   /** The `api` entry point's authenticator (`createAuthenticator({ entry: "api", ... })`). */
@@ -102,6 +133,20 @@ export interface ApiOptions {
   /** Validates lent credentials through STS (S8). Without it (and a vault) supplies are refused. */
   verifier?: CredentialVerifier;
   logger?: Pick<Logger, "warn" | "error">;
+  /** Which entry point this app serves (default `api`). */
+  entry?: "api" | "dashboard";
+  /**
+   * Recent authentication for approve, reject, unlock and cancel (the dashboard's, from
+   * `proxyAuth.recentAuth`). Without it the actions need no recent sign-in (the API, whose Bearer
+   * tokens are bounded by each issuer's `maxLifetimeSec`).
+   */
+  recentAuth?: RecentAuthSettings;
+  /** Every stack of the registry, for the listings (S10). */
+  stackNames?: () => readonly string[];
+  /** Reads plan JSON and job logs for the views (S10); without it those views answer 503. */
+  blob?: BlobStore;
+  /** How long a drop code lasts (S10); 10 minutes by default. */
+  dropCodeTtlMs?: number;
 }
 
 const MAX_BODY_BYTES = 64 * 1024;
@@ -116,6 +161,8 @@ const STATUS: Record<ApiErrorCode, number> = {
   "needs-attention": 409,
   "idempotency-key-reused": 422,
   unavailable: 503,
+  "reauthentication-required": 403,
+  "csrf-required": 403,
 };
 
 interface Issue {
@@ -246,6 +293,9 @@ function snapshotOf(auth: Authentication): PrincipalSnapshot {
     canonicalId: principal.canonicalId,
     actor: principal.actor,
     claims: structuredClone(principal.claims) as Record<string, JsonValue>,
+    ...(principal.resolvedClaims?.length
+      ? { resolvedClaims: [...principal.resolvedClaims] }
+      : {}),
   };
 }
 
@@ -329,6 +379,7 @@ export function createApiApp(options: ApiOptions): Hono {
   const app = new Hono();
   const { scheduler, store, orchestrator } = options;
 
+  const entry = options.entry ?? "api";
   async function authenticated(c: Context): Promise<Authentication> {
     const result = await options.authenticate(c.req.raw);
     if (!result.ok)
@@ -336,7 +387,31 @@ export function createApiApp(options: ApiOptions): Hono {
         result.status === 403 ? "forbidden" : "unauthenticated",
         result.detail,
       );
+    // A proxy-authenticated (cookie-borne) write needs the CSRF header and a JSON body type,
+    // which a cross-site form cannot send.
+    if (
+      (entry === "dashboard" || csrfRequired(result.principal)) &&
+      !csrfAllowed(c.req.raw)
+    )
+      throw new ApiFailure(
+        "csrf-required",
+        "writes need the X-Seifert-Csrf: 1 header and a JSON body",
+      );
     return result;
+  }
+  /** Approve, reject, unlock and cancel need a recent sign-in where `recentAuth` is set. */
+  function recent(auth: Authentication, action: SensitiveAction): void {
+    if (!options.recentAuth) return;
+    const issue = recentAuthIssue(
+      auth.principal,
+      options.recentAuth,
+      Math.floor(options.clock.now() / 1000),
+    );
+    if (issue)
+      throw new ApiFailure(
+        "reauthentication-required",
+        `${action} needs a recent sign-in: ${issue}`,
+      );
   }
   function allow(auth: Authentication, stack: string, scope: Scope): void {
     if (!authorize(auth.access, stack, scope))
@@ -552,6 +627,7 @@ export function createApiApp(options: ApiOptions): Hono {
     const auth = await authenticated(c);
     const job = await jobOf(auth, c.req.param("jobId"), "job:cancel");
     const { reason } = await readJson(c, reasonRequestSchema, true);
+    recent(auth, "cancel");
     if (TERMINAL_STATUSES.has(job.status))
       throw new ApiFailure(
         "conflict",
@@ -604,6 +680,7 @@ export function createApiApp(options: ApiOptions): Hono {
     allow(auth, name, "stack:unlock");
     const stack = stackOf(name);
     await readJson(c, reasonRequestSchema, true);
+    recent(auth, "unlock");
     const unlocked = await scheduler.requestUnlock(
       stack,
       snapshotOf(auth),
@@ -722,20 +799,21 @@ export function createApiApp(options: ApiOptions): Hono {
     return current;
   }
 
-  app.post("/v1/plans/:planId/credentials", async (c) => {
-    const auth = await authenticated(c);
-    const { plan, job } = await planOf(
-      auth,
-      c.req.param("planId"),
-      "credentials:supply",
-    );
-    const request = await readJson(c, supplyCredentialsRequestSchema);
-    const stack = stackOf(plan.stack);
-    const slot = stack.credentials.slots.find((s) => s.id === request.slot);
-    if (!slot)
-      throw new ApiFailure("invalid", `stack ${plan.stack} has no such slot`, [
-        { path: "slot", message: `not a slot of stack ${plan.stack}` },
-      ]);
+  /**
+   * Validate, encrypt and store lent credentials for one slot (S8): the route's and a drop code
+   * redemption's common path. A drop code is used up in the same transaction.
+   */
+  async function lend(input: {
+    plan: PlanRecord;
+    job: JobRecord;
+    stack: StackEntryView;
+    slot: CredentialSlot;
+    principal: PrincipalSnapshot;
+    credentials: z.output<typeof supplyCredentialsRequestSchema>["credentials"];
+    dropCodeId?: string;
+  }): Promise<CredentialSlotView> {
+    const { plan, job, stack, slot, principal, credentials, dropCodeId } =
+      input;
     if (!options.verifier || !options.vault)
       throw new ApiFailure(
         "unsupported",
@@ -752,7 +830,6 @@ export function createApiApp(options: ApiOptions): Hono {
       );
     if (!planIsCurrent(plan, await store.getStackState(plan.stack)))
       throw new ApiFailure("conflict", `plan ${plan.id} is stale`);
-    const principal = snapshotOf(auth);
     const ineligible = supplierIssues({
       slot,
       policy: stack.approval,
@@ -766,7 +843,7 @@ export function createApiApp(options: ApiOptions): Hono {
         ineligible.map((message) => ({ path: "slot", message })),
       );
     const now = options.clock.now();
-    const expiresAt = Date.parse(request.credentials.expiration);
+    const expiresAt = Date.parse(credentials.expiration);
     const expiry = expiryIssue(slot, expiresAt, now);
     if (expiry)
       throw new ApiFailure("invalid", "the credentials do not last", [
@@ -784,10 +861,7 @@ export function createApiApp(options: ApiOptions): Hono {
     };
     let identity: { account: string; arn: string };
     try {
-      identity = await options.verifier.callerIdentity(
-        request.credentials,
-        region,
-      );
+      identity = await options.verifier.callerIdentity(credentials, region);
     } catch (error) {
       return refused("sts:GetCallerIdentity", error);
     }
@@ -818,7 +892,7 @@ export function createApiApp(options: ApiOptions): Hono {
       );
     if (slot.mode === "assume")
       try {
-        await options.verifier.assumeRole(request.credentials, {
+        await options.verifier.assumeRole(credentials, {
           region,
           roleArn: slot.roleArn as string,
           sessionName: stsSessionName(`seifert-check-${plan.id}`),
@@ -844,7 +918,7 @@ export function createApiApp(options: ApiOptions): Hono {
       slot: slot.id,
       planJobId: plan.jobId,
       ciphertext: await options.vault.encrypt(
-        new TextEncoder().encode(JSON.stringify(request.credentials)),
+        new TextEncoder().encode(JSON.stringify(credentials)),
         context,
       ),
       principal,
@@ -854,18 +928,48 @@ export function createApiApp(options: ApiOptions): Hono {
       suppliedAt: now,
       expiresAt,
     };
-    const stored = await scheduler.supplyCredentials(record);
+    const stored = await scheduler.supplyCredentials(
+      record,
+      dropCodeId ? { dropCodeId } : {},
+    );
     if (!stored.ok)
       throw new ApiFailure(
         stored.reason === "contended"
           ? "unavailable"
-          : stored.reason === "missing"
-            ? "not-found"
-            : "conflict",
+          : stored.reason === "drop-code-used"
+            ? "forbidden"
+            : stored.reason === "missing"
+              ? "not-found"
+              : "conflict",
         stored.message,
       );
     await resumeGate(job.id, { credentials: slot.id });
-    return c.json({ credential: credentialSlotView(slot, record) }, 201);
+    return credentialSlotView(slot, record);
+  }
+
+  app.post("/v1/plans/:planId/credentials", async (c) => {
+    const auth = await authenticated(c);
+    const { plan, job } = await planOf(
+      auth,
+      c.req.param("planId"),
+      "credentials:supply",
+    );
+    const request = await readJson(c, supplyCredentialsRequestSchema);
+    const stack = stackOf(plan.stack);
+    const slot = stack.credentials.slots.find((s) => s.id === request.slot);
+    if (!slot)
+      throw new ApiFailure("invalid", `stack ${plan.stack} has no such slot`, [
+        { path: "slot", message: `not a slot of stack ${plan.stack}` },
+      ]);
+    const credential = await lend({
+      plan,
+      job,
+      stack,
+      slot,
+      principal: snapshotOf(auth),
+      credentials: request.credentials,
+    });
+    return c.json({ credential }, 201);
   });
 
   app.post("/v1/plans/:planId/decisions", async (c) => {
@@ -876,6 +980,7 @@ export function createApiApp(options: ApiOptions): Hono {
       "plan:approve",
     );
     const request = await readJson(c, decisionRequestSchema);
+    if (request.decision !== "withdraw") recent(auth, request.decision);
     const stack = stackOf(plan.stack);
     if (stack.approval === "none")
       throw new ApiFailure(
@@ -1001,6 +1106,565 @@ export function createApiApp(options: ApiOptions): Hono {
       status,
     );
   });
+
+  // ---- S10: the views the dashboard reads, and drop codes ----
+
+  /** The registry's stacks the principal may read with `scope`, in name order. */
+  function readable(
+    auth: Authentication,
+    scope: Scope = "stack:read",
+  ): string[] {
+    const names = options.stackNames?.() ?? [];
+    return [...names]
+      .filter((name) => authorize(auth.access, name, scope))
+      .sort();
+  }
+  function cursorOf(c: Context, name: string): number {
+    const raw = c.req.query(name);
+    if (raw === undefined) return 0;
+    if (!/^\d{1,9}$/.test(raw))
+      throw new ApiFailure("invalid", `${name} must be a whole number`, [
+        { path: name, message: "a whole number" },
+      ]);
+    return Number(raw);
+  }
+  function needBlob(): BlobStore {
+    if (!options.blob)
+      throw new ApiFailure(
+        "unavailable",
+        "this entry point cannot read plans and logs (no blob store)",
+      );
+    return options.blob;
+  }
+
+  async function stackSummary(stack: StackEntryView) {
+    const [lease, state, queue, plans] = await Promise.all([
+      store.getLease(stack.name),
+      store.getStackState(stack.name),
+      store.listQueue(stack.name),
+      store.listValidPlans(stack.name),
+    ]);
+    return {
+      name: stack.name,
+      executor: stack.executor,
+      approval:
+        stack.approval === "none" ? ("none" as const) : ("policy" as const),
+      slots: stack.credentials.slots.length,
+      lease: lease?.holder
+        ? { jobId: lease.holder.jobId, expiresAt: lease.holder.expiresAt }
+        : null,
+      ...(state?.attention
+        ? {
+            attention: {
+              reason: state.attention.reason,
+              since: state.attention.since,
+              jobId: state.attention.jobId,
+              ...(state.attention.unlockJobId
+                ? { unlockJobId: state.attention.unlockJobId }
+                : {}),
+            },
+          }
+        : {}),
+      queued: queue.length,
+      validPlans: plans.length,
+      ...(state?.excludedChanges
+        ? { excludedChanges: state.excludedChanges }
+        : {}),
+      ...(state?.lastAppliedSha
+        ? { lastAppliedSha: state.lastAppliedSha }
+        : {}),
+      queueEntries: queue,
+      planIds: plans,
+    };
+  }
+  function summaryView(summary: Awaited<ReturnType<typeof stackSummary>>) {
+    const { queueEntries: _q, planIds: _p, ...view } = summary;
+    return view;
+  }
+
+  app.get("/v1/me", async (c) => {
+    const auth = await authenticated(c);
+    const { principal } = auth;
+    const issue = options.recentAuth
+      ? recentAuthIssue(
+          principal,
+          options.recentAuth,
+          Math.floor(options.clock.now() / 1000),
+        )
+      : undefined;
+    return c.json({
+      principal: {
+        canonicalId: principal.canonicalId,
+        issuer: principal.issuer,
+        kind: principal.kind,
+        actor: principal.actor,
+        ...(principal.resolvedClaims?.length
+          ? { resolvedClaims: [...principal.resolvedClaims] }
+          : {}),
+      },
+      stacks: readable(auth),
+      recentAuth: {
+        required: options.recentAuth !== undefined,
+        ok: issue === undefined,
+        ...(issue ? { message: issue } : {}),
+        ...(options.recentAuth
+          ? { maxAgeSec: options.recentAuth.maxAgeSec }
+          : {}),
+      },
+    });
+  });
+
+  app.get("/v1/stacks", async (c) => {
+    const auth = await authenticated(c);
+    const stacks = await Promise.all(
+      readable(auth).flatMap((name) => {
+        const stack = options.stacks(name);
+        return stack ? [stackSummary(stack).then(summaryView)] : [];
+      }),
+    );
+    return c.json({ stacks });
+  });
+
+  app.get("/v1/stacks/:stack", async (c) => {
+    const auth = await authenticated(c);
+    const name = c.req.param("stack");
+    allow(auth, name, "stack:read");
+    const stack = stackOf(name);
+    const summary = await stackSummary(stack);
+    const queue = await Promise.all(
+      summary.queueEntries.map(async (entry) => {
+        const job = await store.getJob(entry.jobId);
+        return {
+          jobId: entry.jobId,
+          kind: entry.kind,
+          phase: entry.phase,
+          enqueuedAt: entry.enqueuedAt,
+          ...(job
+            ? { status: job.status, requester: job.requester.canonicalId }
+            : {}),
+        };
+      }),
+    );
+    const plans = (
+      await Promise.all(
+        summary.planIds.slice(0, 100).map(async (id) => {
+          const plan = await store.getPlan(id);
+          const job = plan ? await store.getJob(plan.jobId) : null;
+          return plan && job
+            ? [
+                {
+                  id: plan.id,
+                  jobId: plan.jobId,
+                  status: job.status,
+                  createdAt: plan.createdAt,
+                  ...(plan.sha === undefined ? {} : { sha: plan.sha }),
+                  ...(plan.summary === undefined
+                    ? {}
+                    : { summary: plan.summary }),
+                },
+              ]
+            : [];
+        }),
+      )
+    )
+      .flat()
+      .sort((a, b) => b.createdAt - a.createdAt);
+    return c.json({
+      stack: summaryView(summary),
+      queue,
+      plans,
+      config: JSON.parse(JSON.stringify(stack)) as JsonValue,
+    });
+  });
+
+  app.get("/v1/stacks/:stack/audit", async (c) => {
+    const auth = await authenticated(c);
+    const name = c.req.param("stack");
+    allow(auth, name, "stack:read");
+    stackOf(name);
+    const after = c.req.query("after");
+    if (after !== undefined && !AUDIT_CURSOR.test(after))
+      throw new ApiFailure("invalid", "after is not an audit cursor", [
+        { path: "after", message: "a cursor from a previous page" },
+      ]);
+    const page = await store.listAudit(name, {
+      ...(after === undefined ? {} : { after }),
+      limit: 100,
+    });
+    return c.json({
+      events: page.events.map((event) => ({
+        id: event.id,
+        at: event.at,
+        type: event.type,
+        principal: {
+          canonicalId: event.principal.canonicalId,
+          issuer: event.principal.issuer,
+          actor: event.principal.actor,
+          ...(event.principal.resolvedClaims?.length
+            ? { resolvedClaims: [...event.principal.resolvedClaims] }
+            : {}),
+        },
+        ...(event.jobId ? { jobId: event.jobId } : {}),
+        ...(event.planId ? { planId: event.planId } : {}),
+        ...(event.data === undefined ? {} : { data: event.data }),
+      })),
+      ...(page.next ? { next: page.next } : {}),
+    });
+  });
+
+  app.get("/v1/plans/:planId", async (c) => {
+    const auth = await authenticated(c);
+    const { plan, job } = await planOf(
+      auth,
+      c.req.param("planId"),
+      "stack:read",
+    );
+    const stack = stackOf(plan.stack);
+    const current = planIsCurrent(plan, await store.getStackState(plan.stack));
+    // What the run saw (BeforeRun's snapshot of the registry entry), else the entry now.
+    const seen = (job.run?.stack ?? stack) as Partial<StackEntryView>;
+    const clone = (value: unknown) =>
+      value === undefined
+        ? undefined
+        : (JSON.parse(JSON.stringify(value)) as JsonValue);
+    return c.json({
+      plan: {
+        id: plan.id,
+        stack: plan.stack,
+        jobId: plan.jobId,
+        state: plan.state,
+        current,
+        createdAt: plan.createdAt,
+        sha256: plan.sha256,
+        ...(plan.sha === undefined ? {} : { sha: plan.sha }),
+        ...(plan.source ? { source: clone(plan.source) } : {}),
+        ...(plan.summary === undefined ? {} : { summary: plan.summary }),
+        ...(plan.obligationChanges
+          ? { obligationChanges: structuredClone(plan.obligationChanges) }
+          : {}),
+        ...(plan.requiredObligations
+          ? { requiredObligations: [...plan.requiredObligations] }
+          : {}),
+      },
+      job: jobView(job),
+      policy: {
+        approval: clone(stack.approval) as JsonValue,
+        obligationScopes: (plan.obligationScopes ?? []).map((o) => ({
+          id: o.id,
+          scope: o.scope,
+        })),
+        credentials: clone(stack.credentials) as JsonValue,
+        ...(seen.preconditions
+          ? { preconditions: clone(seen.preconditions) }
+          : {}),
+        ...(seen.providers ? { providers: clone(seen.providers) } : {}),
+        ...(seen.provisioners
+          ? { provisioners: clone(seen.provisioners) }
+          : {}),
+      },
+    });
+  });
+
+  /** The plan JSON is bounded: a larger one is refused, not cut. */
+  const MAX_PLAN_JSON_BYTES = 64 * 1024 * 1024;
+  /** A page's changes stay well under the ALB's 1 MB Lambda response limit. */
+  const MAX_PAGE_BYTES = 400 * 1024;
+  app.get("/v1/plans/:planId/changes", async (c) => {
+    const auth = await authenticated(c);
+    const { plan } = await planOf(auth, c.req.param("planId"), "stack:read");
+    const after = cursorOf(c, "after");
+    const object = await needBlob().get(planBlobKey(plan.id, "plan.json"), {
+      maxBytes: MAX_PLAN_JSON_BYTES,
+    });
+    if (!object)
+      throw new ApiFailure("not-found", `plan ${plan.id} has no plan JSON`);
+    const text = await new Response(object.body).text();
+    const parsed = parsePlan(JSON.parse(text));
+    if (!parsed.ok)
+      throw new ApiFailure(
+        "unavailable",
+        `plan ${plan.id}'s JSON does not parse`,
+      );
+    const all = planChangeViews(parsed.plan, plan.obligationChanges ?? {});
+    const changes: ChangeView[] = [];
+    let bytes = 0;
+    let i = after;
+    for (; i < all.length && changes.length < 200; i++) {
+      const size = JSON.stringify(all[i]).length;
+      if (changes.length && bytes + size > MAX_PAGE_BYTES) break;
+      bytes += size;
+      changes.push(all[i] as ChangeView);
+    }
+    return c.json({
+      changes,
+      total: all.length,
+      ...(i < all.length ? { next: i } : {}),
+    });
+  });
+
+  app.get("/v1/jobs/:jobId/progress", async (c) => {
+    const auth = await authenticated(c);
+    const job = await jobOf(auth, c.req.param("jobId"), "stack:read");
+    const after = cursorOf(c, "after");
+    const records = await store.readRunnerRecords(job.id);
+    const progress = records.progress.slice(after, after + 500);
+    return c.json({
+      status: job.status,
+      progress,
+      next: after + progress.length,
+      done:
+        TERMINAL_STATUSES.has(job.status) &&
+        after + progress.length >= records.progress.length,
+    });
+  });
+
+  const LOG_PAGE_BYTES = 256 * 1024;
+  const MAX_LOG_BYTES = 64 * 1024 * 1024;
+  app.get("/v1/jobs/:jobId/log", async (c) => {
+    const auth = await authenticated(c);
+    const job = await jobOf(auth, c.req.param("jobId"), "stack:read");
+    const phase = c.req.query("phase") ?? job.phase;
+    if (phase !== "plan" && phase !== "apply")
+      throw new ApiFailure("invalid", "phase is plan or apply", [
+        { path: "phase", message: "plan or apply" },
+      ]);
+    const offset = cursorOf(c, "offset");
+    const object = await needBlob().get(
+      jobBlobKey(job.id, `${phase}-terraform.log`),
+      {
+        maxBytes: MAX_LOG_BYTES,
+      },
+    );
+    if (!object)
+      return c.json({ phase, available: false, offset: 0, text: "", size: 0 });
+    const bytes = new Uint8Array(await new Response(object.body).arrayBuffer());
+    let end = Math.min(bytes.length, offset + LOG_PAGE_BYTES);
+    // Never split a UTF-8 sequence: back off to a character boundary.
+    while (
+      end < bytes.length &&
+      end > offset &&
+      ((bytes[end] as number) & 0xc0) === 0x80
+    )
+      end--;
+    const text = new TextDecoder().decode(
+      bytes.subarray(Math.min(offset, bytes.length), end),
+    );
+    return c.json({
+      phase,
+      available: true,
+      offset,
+      text,
+      size: bytes.length,
+      ...(end < bytes.length ? { next: end } : {}),
+    });
+  });
+
+  app.get("/v1/me/queue", async (c) => {
+    const auth = await authenticated(c);
+    const principal = snapshotOf(auth);
+    const now = options.clock.now();
+    const approvals: unknown[] = [];
+    const credentials: unknown[] = [];
+    const jobs: unknown[] = [];
+    for (const name of readable(auth).slice(0, 200)) {
+      const stack = options.stacks(name);
+      if (!stack) continue;
+      const [planIds, queue] = await Promise.all([
+        store.listValidPlans(name),
+        store.listQueue(name),
+      ]);
+      for (const entry of queue) {
+        const job = await store.getJob(entry.jobId);
+        if (job?.requester.canonicalId === principal.canonicalId)
+          jobs.push({
+            stack: name,
+            jobId: job.id,
+            kind: job.kind,
+            status: job.status,
+            enqueuedAt: entry.enqueuedAt,
+          });
+      }
+      for (const id of planIds.slice(0, 100)) {
+        const plan = await store.getPlan(id);
+        const job = plan ? await store.getJob(plan.jobId) : null;
+        if (!plan || !job) continue;
+        if (
+          job.status === "AWAITING_APPROVAL" &&
+          stack.approval !== "none" &&
+          authorize(auth.access, name, "plan:approve")
+        ) {
+          const decisions = await store.listDecisions(plan.id);
+          const input = {
+            policy: stack.approval,
+            plan,
+            decisions,
+            requester: job.requester.canonicalId,
+            ...(job.gate ? { gate: job.gate } : {}),
+            now,
+          };
+          const evaluation = evaluateApproval(input);
+          const open = evaluation.stages
+            .flatMap((st) => st.obligations)
+            .filter((o) => o.applies && !o.met)
+            .map((o) => o.id)
+            .filter(
+              (id) =>
+                decisionIssues({
+                  ...input,
+                  principal,
+                  decision: "approve",
+                  obligations: [id],
+                }).length === 0,
+            );
+          if (open.length)
+            approvals.push({
+              stack: name,
+              planId: plan.id,
+              jobId: job.id,
+              obligations: open,
+              tier: evaluation.tier,
+              since: job.gate?.openedAt ?? job.updatedAt,
+            });
+        }
+        if (
+          (job.status === "AWAITING_APPROVAL" ||
+            job.status === "AWAITING_CREDENTIALS") &&
+          authorize(auth.access, name, "credentials:supply")
+        )
+          for (const slot of stack.credentials.slots) {
+            if (await store.getCredential(plan.id, slot.id, now)) continue;
+            if (
+              supplierIssues({
+                slot,
+                policy: stack.approval,
+                principal,
+                requester: job.requester.canonicalId,
+              }).length === 0
+            )
+              credentials.push({
+                stack: name,
+                planId: plan.id,
+                jobId: job.id,
+                slot: slot.id,
+              });
+          }
+      }
+    }
+    return c.json({ approvals, credentials, jobs });
+  });
+
+  const DROP_CODE_TTL_MS = 10 * 60_000;
+  if (entry === "dashboard")
+    app.post("/v1/plans/:planId/drop-codes", async (c) => {
+      const auth = await authenticated(c);
+      const { plan, job } = await planOf(
+        auth,
+        c.req.param("planId"),
+        "credentials:supply",
+      );
+      const request = await readJson(c, dropCodeRequestSchema);
+      const stack = stackOf(plan.stack);
+      const slot = stack.credentials.slots.find((s) => s.id === request.slot);
+      if (!slot)
+        throw new ApiFailure(
+          "invalid",
+          `stack ${plan.stack} has no such slot`,
+          [{ path: "slot", message: `not a slot of stack ${plan.stack}` }],
+        );
+      if (
+        job.status !== "AWAITING_APPROVAL" &&
+        job.status !== "AWAITING_CREDENTIALS"
+      )
+        throw new ApiFailure(
+          "conflict",
+          `plan ${plan.id} takes no credentials: its job is ${job.status}`,
+        );
+      const principal = snapshotOf(auth);
+      const ineligible = supplierIssues({
+        slot,
+        policy: stack.approval,
+        principal,
+        requester: job.requester.canonicalId,
+      });
+      if (ineligible.length)
+        throw new ApiFailure(
+          "forbidden",
+          "the principal may not supply this slot",
+          ineligible.map((message) => ({ path: "slot", message })),
+        );
+      const raw = crypto.getRandomValues(new Uint8Array(24));
+      const code = `sdc_${btoa(String.fromCharCode(...raw))
+        .replaceAll("+", "-")
+        .replaceAll("/", "_")}`;
+      const now = options.clock.now();
+      const expiresAt = now + (options.dropCodeTtlMs ?? DROP_CODE_TTL_MS);
+      const issued = await scheduler.issueDropCode({
+        id: await sha256Hex(code),
+        planId: plan.id,
+        slot: slot.id,
+        planJobId: plan.jobId,
+        stack: plan.stack,
+        principal,
+        issuedAt: now,
+        expiresAt,
+      });
+      if (!issued.ok)
+        throw new ApiFailure(
+          issued.reason === "contended" ? "unavailable" : "conflict",
+          issued.message,
+        );
+      c.header("cache-control", "no-store");
+      return c.json(
+        {
+          code,
+          planId: plan.id,
+          slot: slot.id,
+          expiresAt,
+          command: `seifert lend --drop-code ${code}`,
+        },
+        201,
+      );
+    });
+
+  if (entry === "api")
+    app.post("/v1/drop-codes/redeem", async (c) => {
+      // No Bearer token: the code is the credential, and the lent credentials must bind to the
+      // principal it was issued to. A Bearer token or a proxy assertion here is refused rather
+      // than ignored, so nobody mistakes what authenticated the request.
+      const authorization = c.req.header("authorization");
+      if (authorization !== undefined)
+        throw new ApiFailure(
+          "invalid",
+          "a drop code redemption carries no Authorization header: the code authenticates it",
+        );
+      const request = await readJson(c, redeemDropCodeRequestSchema);
+      const now = options.clock.now();
+      const id = await sha256Hex(request.code);
+      const code = await store.getDropCode(id, now);
+      // One answer for unknown, expired and used codes.
+      const refused = () =>
+        new ApiFailure(
+          "forbidden",
+          "the drop code is unknown, used or expired",
+        );
+      if (!code) throw refused();
+      const plan = await store.getPlan(code.planId);
+      const job = plan ? await store.getJob(plan.jobId) : null;
+      if (!plan || !job || job.id !== code.planJobId) throw refused();
+      const stack = stackOf(plan.stack);
+      const slot = stack.credentials.slots.find((s) => s.id === code.slot);
+      if (!slot) throw refused();
+      const credential = await lend({
+        plan,
+        job,
+        stack,
+        slot,
+        principal: code.principal,
+        credentials: request.credentials,
+        dropCodeId: id,
+      });
+      return c.json({ credential }, 201);
+    });
 
   return app;
 }

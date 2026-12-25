@@ -12,6 +12,7 @@ import {
   checkRunnerStop,
   checkTransaction,
   type DecisionRecord,
+  type DropCodeRecord,
   type JobRecord,
   type JsonValue,
   type LeaseRecord,
@@ -65,6 +66,8 @@ CREATE TRIGGER IF NOT EXISTS decisions_no_delete BEFORE DELETE ON decisions
 CREATE TABLE IF NOT EXISTS credentials (
   plan_id TEXT NOT NULL, slot TEXT NOT NULL, expires_at INTEGER NOT NULL, data TEXT NOT NULL,
   PRIMARY KEY (plan_id, slot));
+CREATE TABLE IF NOT EXISTS drop_codes (
+  id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL, data TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS audit (
   stack TEXT NOT NULL, key TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (stack, key)
 ) WITHOUT ROWID;
@@ -234,6 +237,14 @@ export class SqliteStore implements Store {
       case "putCredential":
       case "deleteCredential":
         return true;
+      case "putDropCode":
+        return !this.get("SELECT 1 FROM drop_codes WHERE id = ?", op.code.id);
+      case "takeDropCode":
+        return !!this.get(
+          "SELECT 1 FROM drop_codes WHERE id = ? AND expires_at > ?",
+          op.id,
+          op.now,
+        );
       case "putAudit":
         return !this.get(
           "SELECT 1 FROM audit WHERE stack = ? AND key = ?",
@@ -345,6 +356,17 @@ export class SqliteStore implements Store {
           json(op.credential),
         );
         return;
+      case "putDropCode":
+        this.run(
+          "INSERT INTO drop_codes (id, expires_at, data) VALUES (?, ?, ?)",
+          op.code.id,
+          op.code.expiresAt,
+          json(op.code),
+        );
+        return;
+      case "takeDropCode":
+        this.run("DELETE FROM drop_codes WHERE id = ?", op.id);
+        return;
       case "deleteCredential":
         this.run(
           "DELETE FROM credentials WHERE plan_id = ? AND slot = ?",
@@ -392,6 +414,11 @@ export class SqliteStore implements Store {
       if (failed !== -1) return { ok: false as const, failed };
       for (const op of ops) this.perform(op);
       // The TTL's counterpart: expired credential records are never read, and are dropped here.
+      if (ops.some((op) => op.op === "putDropCode"))
+        this.run(
+          "DELETE FROM drop_codes WHERE expires_at <= ?",
+          this.clock.now(),
+        );
       if (ops.some((op) => op.op === "putCredential"))
         this.run(
           "DELETE FROM credentials WHERE expires_at <= ?",
@@ -458,6 +485,15 @@ export class SqliteStore implements Store {
       "SELECT data FROM decisions WHERE plan_id = ? ORDER BY at, id",
       planId,
     ).map((row) => parse<DecisionRecord>(row) as DecisionRecord);
+  }
+  async getDropCode(id: string, now: number) {
+    return parse<DropCodeRecord>(
+      this.get(
+        "SELECT data FROM drop_codes WHERE id = ? AND expires_at > ?",
+        id,
+        now,
+      ),
+    );
   }
   async getCredential(planId: string, slot: string, now: number) {
     return parse<CredentialRecord>(

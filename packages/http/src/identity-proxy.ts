@@ -16,9 +16,12 @@ import type { JwtAlgorithm, VerifyRules } from "./jwt.js";
  * - Cloudflare Access: https://developers.cloudflare.com/cloudflare-one/identity/authorization-cookie/validating-json/
  * - AWS ALB: https://docs.aws.amazon.com/elasticloadbalancing/latest/application/listener-authenticate-users.html
  * - Pomerium: https://www.pomerium.com/docs/capabilities/getting-users-identity
- * AWS Verified Access was designed without checking the documentation again (see
- * `.agents-docs/JOURNAL.md`, S2): every detail that matters for security is bound by explicit
- * settings and fails closed when the real assertion differs.
+ * AWS Verified Access was designed in S2 without the documentation and checked against it in S10
+ * (https://docs.aws.amazon.com/verified-access/latest/ug/user-claims-passing.html): the header,
+ * ES384, the key URL, `signer` the instance ARN and `exp` in the JWT header (120 s) match; `iss`
+ * is a header field too and `aud` sits inside `additional_user_context`, so neither is checked.
+ * Every detail that matters for security is bound by explicit settings and fails closed when
+ * the real assertion differs (not yet observed against a real instance).
  */
 export interface ResolvedSignedProxy {
   preset: ProxyPreset;
@@ -39,7 +42,11 @@ export const PRESET_ASSERTION_HEADERS: Readonly<
   "aws-alb": "x-amzn-oidc-data",
   "aws-verified-access": "x-amzn-ava-user-context",
   pomerium: "x-pomerium-jwt-assertion",
+  dev: "x-seifert-dev-assertion",
 };
+/** The issuer and audience of the standalone platform's development proxy (`dev` preset). */
+export const DEV_PROXY_ISSUER = "seifert-dev-proxy";
+export const DEV_PROXY_AUDIENCE = "seifert-dev-dashboard";
 
 /** Merge a preset's defaults under the explicit settings; every field stays overridable. */
 export function resolveSignedProxy(s: ProxySettings): ResolvedSignedProxy {
@@ -121,6 +128,20 @@ export function resolveSignedProxy(s: ProxySettings): ResolvedSignedProxy {
         jwksUri ??= `https://${s.audience}/.well-known/pomerium/jwks.json`;
       assume ??= true;
       break;
+    case "dev":
+      // Signed by the standalone platform's development proxy with a key it makes at start; the
+      // platform passes the public key as `jwks` (never configured: the aws platform refuses
+      // the preset).
+      header ??= PRESET_ASSERTION_HEADERS[preset];
+      issuer = DEV_PROXY_ISSUER;
+      algorithms ??= ["ES256"];
+      maxLifetimeSec ??= 300;
+      assume ??= true;
+      if (!s.jwks)
+        throw new Error(
+          "proxyAuth: the dev preset needs the development proxy's jwks",
+        );
+      break;
     case "generic":
       break;
   }
@@ -132,9 +153,11 @@ export function resolveSignedProxy(s: ProxySettings): ResolvedSignedProxy {
     algorithms: algorithms ?? ["RS256", "ES256"],
     // AWS assertions carry the IdP's `iss` and no `aud`: only explicit values are checked.
     ...(issuer && (!aws || s.issuer) ? { issuer } : {}),
-    ...(s.audience && (!aws || preset === "aws-verified-access")
-      ? { audience: s.audience }
-      : {}),
+    ...(preset === "dev"
+      ? { audience: DEV_PROXY_AUDIENCE }
+      : s.audience && !aws
+        ? { audience: s.audience }
+        : {}),
     ...(s.signer ? { signer: s.signer } : {}),
     ...(s.tokenUse ? { tokenUse: s.tokenUse } : {}),
     ...(s.typ ? { typ: s.typ } : {}),

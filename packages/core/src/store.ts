@@ -40,6 +40,8 @@ export interface PrincipalSnapshot {
   claims?: Record<string, JsonValue>;
   /** The source asserts only verified email addresses (proxies with `assumeEmailVerified`). */
   emailTrusted?: boolean;
+  /** Claims a directory resolver added to rather than the source asserting them (S10). */
+  resolvedClaims?: string[];
 }
 
 /** The scheduler's own identity, for events no principal caused (staleness, lease expiry). */
@@ -314,6 +316,26 @@ export interface CredentialRecord {
   expiresAt: number;
 }
 
+/**
+ * A dashboard drop code (S10, ARCHITECTURE.md "Approver-supplied credentials"): a short-lived,
+ * single-use code the dashboard issues to a signed-in supplier for one slot of one plan, which
+ * the CLI redeems with that supplier's credentials, so secrets never pass through the browser.
+ * The store keeps only the code's SHA-256 (`id`); redeeming deletes the record in the same
+ * transaction that stores the credentials.
+ */
+export interface DropCodeRecord {
+  /** SHA-256 of the code, hex. */
+  id: string;
+  planId: string;
+  slot: string;
+  planJobId: string;
+  stack: string;
+  /** The signed-in supplier the code was issued to; the credentials must bind to them. */
+  principal: PrincipalSnapshot;
+  issuedAt: number;
+  expiresAt: number;
+}
+
 export interface AuditEvent {
   stack: string;
   at: number;
@@ -467,7 +489,11 @@ export type StoreOp =
   /** Unconditional and idempotent. */
   | { op: "deleteCredential"; planId: string; slot: string }
   /** Condition: the event does not exist (append-only). */
-  | { op: "putAudit"; event: AuditEvent };
+  | { op: "putAudit"; event: AuditEvent }
+  /** Condition: no drop code with this ID exists. */
+  | { op: "putDropCode"; code: DropCodeRecord }
+  /** Condition: the drop code exists and has not expired at `now`. Deletes it (single use). */
+  | { op: "takeDropCode"; id: string; now: number };
 
 export type TransactResult =
   | { ok: true }
@@ -494,6 +520,8 @@ export interface Store {
     slot: string,
     now: number,
   ): Promise<CredentialRecord | null>;
+  /** A drop code by its ID (the code's SHA-256), or null when there is none or it expired. */
+  getDropCode(id: string, now: number): Promise<DropCodeRecord | null>;
   /** The stack's audit events in `(at, id)` order, from after the `after` cursor. */
   listAudit(
     stack: string,
@@ -551,6 +579,12 @@ function stack(value: string): string {
 function slot(value: string): string {
   if (!SLOT_ID.test(value))
     throw new StoreUsageError(`invalid slot ${JSON.stringify(value)}`);
+  return value;
+}
+export const DROP_CODE_ID = /^[0-9a-f]{64}$/;
+function dropCodeId(value: string): string {
+  if (!DROP_CODE_ID.test(value))
+    throw new StoreUsageError("a drop code's id is 64 hex digits");
   return value;
 }
 function time(value: number, what: string): void {
@@ -622,6 +656,16 @@ export function opItems(op: StoreOp): string[] {
       ];
     case "deleteCredential":
       return [`cred/${id(op.planId, "plan id")}/${slot(op.slot)}`];
+    case "putDropCode":
+      dropCodeId(op.code.id);
+      id(op.code.planId, "plan id");
+      slot(op.code.slot);
+      stack(op.code.stack);
+      time(op.code.expiresAt, "expiresAt");
+      return [`drop/${op.code.id}`];
+    case "takeDropCode":
+      time(op.now, "now");
+      return [`drop/${dropCodeId(op.id)}`];
     case "putAudit":
       id(op.event.id, "audit event id");
       return [

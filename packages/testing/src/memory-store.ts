@@ -11,6 +11,7 @@ import {
   checkRunnerStop,
   checkTransaction,
   type DecisionRecord,
+  type DropCodeRecord,
   type JobPhase,
   type JobRecord,
   type JsonValue,
@@ -76,6 +77,7 @@ export class MemoryStore implements Store {
   readonly plans = new Map<string, PlanRecord>();
   readonly decisions = new Map<string, DecisionRecord>();
   readonly credentials = new Map<string, CredentialRecord>();
+  readonly dropCodes = new Map<string, DropCodeRecord>();
   readonly audit = new Map<string, Map<string, AuditEvent>>();
   readonly runner = new Map<string, RunnerState>();
 
@@ -154,6 +156,12 @@ export class MemoryStore implements Store {
       case "putCredential":
       case "deleteCredential":
         return true;
+      case "putDropCode":
+        return !this.dropCodes.has(op.code.id);
+      case "takeDropCode": {
+        const code = this.dropCodes.get(op.id);
+        return code !== undefined && code.expiresAt > op.now;
+      }
       case "putAudit":
         return !this.audit
           .get(op.event.stack)
@@ -211,6 +219,12 @@ export class MemoryStore implements Store {
         return;
       case "deleteCredential":
         this.credentials.delete(`${op.planId}/${op.slot}`);
+        return;
+      case "putDropCode":
+        this.dropCodes.set(op.code.id, copy(op.code));
+        return;
+      case "takeDropCode":
+        this.dropCodes.delete(op.id);
         return;
       case "putAudit": {
         let events = this.audit.get(op.event.stack);
@@ -280,6 +294,11 @@ export class MemoryStore implements Store {
           a.at !== b.at ? a.at - b.at : a.id < b.id ? -1 : a.id > b.id ? 1 : 0,
         ),
     );
+  }
+  async getDropCode(id: string, now: number) {
+    await this.pause();
+    const record = this.dropCodes.get(id);
+    return record && record.expiresAt > now ? copy(record) : null;
   }
   async getCredential(planId: string, slot: string, now: number) {
     await this.pause();

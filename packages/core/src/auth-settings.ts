@@ -32,6 +32,7 @@ import {
   ACTORS,
   type Actor,
   type ActorRule,
+  CANONICAL_ID,
   CANONICAL_ID_PREFIX,
   type CanonicalIdRule,
   EMAIL_NAMESPACE,
@@ -142,6 +143,7 @@ export const PROXY_PRESETS = [
   "cloudflare-access",
   "pomerium",
   "generic",
+  "dev",
 ] as const;
 export type ProxyPreset = (typeof PROXY_PRESETS)[number];
 /** Identity asserted by an identity-aware proxy as a signed JWT in a named header (dashboard only). */
@@ -172,6 +174,40 @@ export interface ProxySettings {
   grants: GrantSetting[];
   actors: ActorRule[];
   canonicalId: CanonicalIdRule;
+  /**
+   * Recent authentication for approve, reject, unlock and cancel (S10, ARCHITECTURE.md
+   * "Dashboard"); always set after parsing (15 minutes from the `claims` by default).
+   */
+  recentAuth?: RecentAuthSettings;
+  /** A directory resolver that adds claims (groups) before grants and actors are matched (S10). */
+  directory?: DirectorySettings;
+}
+/** Recent authentication: how old the sign-in behind a sensitive action may be. */
+export interface RecentAuthSettings {
+  /** Seconds (60 to 86400); 900 by default. */
+  maxAgeSec: number;
+  /**
+   * `claims`: the first of `claims` (default `auth_time`, then `iat`) that is a number of seconds
+   * since the epoch must be within `maxAgeSec`; an assertion with none fails the action.
+   * `proxy-session`: the proxy's own session lifetime is at most `maxAgeSec` (the aws platform
+   * sets the ALB's session timeout to it); only for `aws-alb`, whose assertions carry the IdP's
+   * user info claims and are re-signed on every request, so neither claim says when the user
+   * signed in.
+   */
+  source: "claims" | "proxy-session";
+  claims?: ClaimPath[];
+}
+export const DEFAULT_RECENT_AUTH_SEC = 900;
+/**
+ * A directory resolver (ARCHITECTURE.md, "Principals": groups may be missing from proxy
+ * assertions). `static`: a fixed map from canonical ID to the values added to `claim` (one
+ * top-level claim, `groups` by default). TODO(Later): Google Directory, Okta and Entra Graph
+ * resolvers with a short cache, once the identity provider is chosen (an open question).
+ */
+export interface DirectorySettings {
+  type: "static";
+  claim: string;
+  members: Record<string, string[]>;
 }
 /** The runtime authentication settings of a deployment. */
 export interface AuthSettings {
@@ -722,6 +758,8 @@ export function parseProxySettings(
       "grants",
       "actors",
       "canonicalId",
+      "recentAuth",
+      "directory",
     ],
     at,
   );
@@ -832,10 +870,31 @@ export function parseProxySettings(
           "Required (or keyUrl) when the signer is not a Verified Access instance ARN",
         );
     }
+  } else if (preset === "dev") {
+    // The standalone platform's development proxy: it signs assertions with a key it makes at
+    // start, so the keys and the audience are its own (the aws platform refuses this preset).
+    for (const key of [
+      "jwks",
+      "jwksUri",
+      "keyUrl",
+      "issuer",
+      "audience",
+      "header",
+    ] as const)
+      if (out[key] !== undefined)
+        fail(
+          `${at}.${key}`,
+          "Not set for the dev preset: the development proxy supplies it",
+        );
   } else if (!out.audience)
     fail(
       `${at}.audience`,
       `Required for ${preset}: it binds the assertion to this deployment`,
+    );
+  if (preset === "aws-verified-access" && out.audience !== undefined)
+    fail(
+      `${at}.audience`,
+      "Not checked for aws-verified-access: its assertions carry aud only inside additional_user_context (https://docs.aws.amazon.com/verified-access/latest/ug/user-claims-passing.html); the signer binds them",
     );
   if (preset === "cloudflare-access" && !out.team && !out.issuer)
     fail(`${at}.team`, "Required (or issuer) for cloudflare-access");
@@ -848,7 +907,8 @@ export function parseProxySettings(
   const emailDefault =
     preset === "google-iap" ||
     preset === "cloudflare-access" ||
-    preset === "pomerium";
+    preset === "pomerium" ||
+    preset === "dev";
   const canonicalId =
     raw.canonicalId === undefined
       ? emailDefault
@@ -860,12 +920,106 @@ export function parseProxySettings(
       `${at}.canonicalId`,
       `Required for ${preset}: { type: "email" } (to match the CLI's email rule) or { type: "claim", claim, prefix }`,
     );
+  const directory =
+    raw.directory === undefined
+      ? undefined
+      : directorySettings(raw.directory, `${at}.directory`);
   return {
     ...out,
     actors:
       raw.actors === undefined ? [] : actorRules(raw.actors, `${at}.actors`),
     canonicalId,
+    recentAuth: recentAuthSettings(raw.recentAuth, `${at}.recentAuth`, preset),
+    ...(directory ? { directory } : {}),
   };
+}
+
+function recentAuthSettings(
+  raw: unknown,
+  at: string,
+  preset: ProxyPreset,
+): RecentAuthSettings {
+  if (raw === undefined)
+    return { maxAgeSec: DEFAULT_RECENT_AUTH_SEC, source: "claims" };
+  if (!isRecord(raw)) return fail(at, "Must be an object");
+  exactKeys(raw, ["maxAgeSec", "source", "claims"], at);
+  let maxAgeSec = DEFAULT_RECENT_AUTH_SEC;
+  if (raw.maxAgeSec !== undefined) {
+    if (
+      typeof raw.maxAgeSec !== "number" ||
+      !Number.isInteger(raw.maxAgeSec) ||
+      raw.maxAgeSec < 60 ||
+      raw.maxAgeSec > 86_400
+    )
+      fail(
+        `${at}.maxAgeSec`,
+        "Must be an integer number of seconds from 60 to 86400",
+      );
+    maxAgeSec = raw.maxAgeSec;
+  }
+  const source = raw.source ?? "claims";
+  if (source !== "claims" && source !== "proxy-session")
+    return fail(`${at}.source`, "Must be claims or proxy-session");
+  if (source === "proxy-session") {
+    if (preset !== "aws-alb")
+      fail(
+        `${at}.source`,
+        "proxy-session is for aws-alb only: the platform bounds the load balancer's session by maxAgeSec",
+      );
+    if (raw.claims !== undefined)
+      fail(`${at}.claims`, "Only with source: claims");
+    return { maxAgeSec, source };
+  }
+  if (raw.claims === undefined) return { maxAgeSec, source };
+  if (
+    !Array.isArray(raw.claims) ||
+    raw.claims.length === 0 ||
+    raw.claims.length > 4
+  )
+    fail(`${at}.claims`, "Must be a list of 1 to 4 claim paths");
+  return {
+    maxAgeSec,
+    source,
+    claims: (raw.claims as unknown[]).map((claim, i) =>
+      claimPath(claim, `${at}.claims.${i}`),
+    ),
+  };
+}
+
+const MAX_DIRECTORY_MEMBERS = 200;
+function directorySettings(raw: unknown, at: string): DirectorySettings {
+  if (!isRecord(raw)) return fail(at, "Must be an object");
+  exactKeys(raw, ["type", "claim", "members"], at);
+  if (raw.type !== "static")
+    fail(
+      `${at}.type`,
+      "Must be static: directory adapters (Google Directory, Okta, Entra Graph) are not built yet",
+    );
+  const claim =
+    raw.claim === undefined ? "groups" : claimSegment(raw.claim, `${at}.claim`);
+  if (!isRecord(raw.members)) return fail(`${at}.members`, "Must be an object");
+  const entries = Object.entries(raw.members);
+  if (entries.length > MAX_DIRECTORY_MEMBERS)
+    fail(
+      `${at}.members`,
+      `Must list at most ${MAX_DIRECTORY_MEMBERS} principals`,
+    );
+  const members: Record<string, string[]> = Object.create(null);
+  for (const [id, values] of entries) {
+    const path = `${at}.members.${id}`;
+    if (!CANONICAL_ID.test(id) || RESERVED_CLAIM_SEGMENTS.includes(id))
+      fail(path, "Must be a canonical ID (email:<address>, <namespace>:<id>)");
+    if (
+      !Array.isArray(values) ||
+      values.length > 50 ||
+      !values.every(
+        (v) => typeof v === "string" && v.length > 0 && v.length <= 256,
+      )
+    )
+      fail(path, "Must be a list of at most 50 non-empty strings");
+    members[id] = [...new Set(values as string[])];
+  }
+  return { type: "static", claim, members: { ...members } };
 }
 
 /**

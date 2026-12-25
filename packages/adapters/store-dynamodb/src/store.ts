@@ -11,6 +11,7 @@ import {
   checkRunnerStop,
   checkTransaction,
   type DecisionRecord,
+  type DropCodeRecord,
   type JobRecord,
   type JsonValue,
   type LeaseRecord,
@@ -60,9 +61,11 @@ import { DynamoStoreError, DynamoTransactionCanceledError } from "./errors.js";
  * | Decision | `APPROVAL#<decisionId>` | `APPROVAL` |
  * | Credential | `CRED#<planId>#<slot>` | `CRED` (TTL attribute `ttlEpoch`, epoch seconds) |
  * | Audit event | `AUDIT#<stack>` | `<at>#<id>` |
+ * | Drop code | `DROP#<sha256 of the code>` | `DROP` (TTL attribute `ttlEpoch`) |
  *
- * No secondary index: every access pattern of S4 is a key read or a consistent query of one
- * partition. TODO(S10): the dashboard's cross-stack listings may need one.
+ * No secondary index: every access pattern is a key read or a consistent query of one partition.
+ * The dashboard's views (S10) read per stack: the registry lists the stacks, and each stack's
+ * queue, valid plans and audit are partitions of their own, so none needed an index.
  */
 export const KEY = {
   job: (id: string) => ({ PK: s(`JOB#${id}`), SK: s("JOB") }),
@@ -88,6 +91,7 @@ export const KEY = {
     PK: s(`CRED#${planId}#${slot}`),
     SK: s("CRED"),
   }),
+  dropCode: (id: string) => ({ PK: s(`DROP#${id}`), SK: s("DROP") }),
   audit: (stack: string, at: number, id: string) => ({
     PK: s(`AUDIT#${stack}`),
     SK: s(auditKey(at, id)),
@@ -347,6 +351,29 @@ export class DynamoStore implements Store {
         return [
           { Delete: { TableName: t, Key: KEY.credential(op.planId, op.slot) } },
         ];
+      case "putDropCode": {
+        const code = op.code;
+        return [
+          this.put(
+            data(code, KEY.dropCode(code.id), {
+              expiresAt: n(code.expiresAt),
+              [TTL_ATTRIBUTE]: n(Math.ceil(code.expiresAt / 1000)),
+            }),
+            NOT_EXISTS,
+          ),
+        ];
+      }
+      case "takeDropCode":
+        return [
+          {
+            Delete: {
+              TableName: t,
+              Key: KEY.dropCode(op.id),
+              ConditionExpression: "attribute_exists(PK) AND expiresAt > :now",
+              ExpressionAttributeValues: { ":now": n(op.now) },
+            },
+          },
+        ];
       case "putAudit":
         return [
           this.put(
@@ -487,6 +514,10 @@ export class DynamoStore implements Store {
   async listDecisions(planId: string) {
     const { items } = await this.query(`PLAN#${planId}`, { prefix: "D#" });
     return items.map((item) => this.parseData<DecisionRecord>(item));
+  }
+  async getDropCode(id: string, now: number) {
+    const record = await this.record<DropCodeRecord>(KEY.dropCode(id));
+    return record && record.expiresAt > now ? record : null;
   }
   async getCredential(planId: string, slot: string, now: number) {
     // The TTL deletes expired records eventually (within days); reads never return them.

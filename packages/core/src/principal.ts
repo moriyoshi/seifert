@@ -27,8 +27,10 @@ export interface Principal {
   canonicalId: string;
   /** From the `actors` rules only; never from the principal's own claims. */
   actor: Actor;
-  /** The verified claims, frozen. TODO(S10): claims added by a directory resolver are marked. */
+  /** The verified claims, frozen, with any claims a directory resolver added. */
   claims: Readonly<Record<string, unknown>>;
+  /** The claims a directory resolver added to (S10), so audit records tell them from asserted ones. */
+  resolvedClaims?: readonly string[];
 }
 
 /** `<namespace>:<id>`: a lowercase namespace and a printable identifier without spaces. */
