@@ -1,9 +1,20 @@
 # TODO
 
-- S11b: the reference LLM reviewer: a `reviewer` function the deployment hosts (the role is refused on both
-  platforms until then, `TODO(S11b)`), its model provider egress kept apart from the control plane, run through
-  `seifert reviewer eval` before any obligation names it. S11a built the port, the bundle, the Review step, the two
-  adapters, the evaluation set and its gate (ARCHITECTURE.md "Managed reviewers (S11a)").
+- S11b (built, ARCHITECTURE.md "The reference reviewer (S11b)"): run the evaluation against the real model before
+  any obligation names the reference reviewer; the user decides (it costs money and needs their API key). Commands
+  and the cost estimate are in JOURNAL.md 2026-12-26 "S11b". The example deployment stays refused until a real record
+  exists.
+- Not verified (S11b, needs AWS or the real model): a real Claude API call (structured output with
+  `output_config.format`, `output_config.effort`, the system prompt cache breakpoint actually caching, `stop_details`
+  on a refusal, the `server-side-fallback-2026-07-01` beta with `fallbacks: "default"`); Bedrock entirely: SigV4
+  with service `bedrock-mantle` from `aws-signing` against `https://bedrock-mantle.<region>.api.aws/anthropic`, and
+  the IAM grant (`bedrock-mantle:CreateInference` is documented, its resource ARN format is not, so it is on `*`:
+  narrow it once known); KMS `Sign` with `MessageType: DIGEST` by the function role (winterbaume's `Sign` returns no
+  ECDSA signature) and the module's `verdict_jwks` from a real key; the hosted function with its IAM role, VPC
+  attachment and `aws_lambda_function_event_invoke_config` (retries 0, event age 3600); the steps role invoking it by
+  name; a review near the 900 s function timeout.
+- Later (S11b): a reviewer that serves several names from one function; the client-side refusal fallback middleware for Bedrock (fallbacks are
+  refused there); the reference reviewer's own token usage and cost in the evaluation record.
 - Later (S11a): the source diff since the last applied SHA in the review bundle; commit messages from the sources
   (the bundle has the field, only the evaluation set fills it); an age limit or a schedule for re-running a
   reviewer's evaluation; findings tied to addresses in the plan page's change list (they are listed under the verdict

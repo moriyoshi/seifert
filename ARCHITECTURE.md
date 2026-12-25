@@ -74,6 +74,7 @@ packages/
   http/            Hono apps: api, dashboard BFF, workflow step handlers (`steps` role)
   runner/          the job program: deadline supervisor, terraform driver, credentials endpoint, env scrubbing
   testing/         port contract suites + fakes (vitest)
+  reference-reviewer/  the reference LLM reviewer (S11b): a Node program on the reviewer side of the protocol
   cli/             `seifert` CLI: API client (plan/apply/approve/...), token acquisition, and the operator
                    commands (validate, build, infra generate) over the deployment config
   infra-gen/       deployment config -> Terraform root (main.tf.json + tfvars.json)   [forked]
@@ -1194,8 +1195,9 @@ signed verdict), `core/managed-review.ts` (recording and accepting verdicts), `c
 Confirmed in the user's review of 2026-12-26 (as relayed with the S11a follow-up brief): one verdict per plan and reviewer (no second attempt), asked when its stage opens
 for the obligations no carried approval covers, the masked resource changes rather than the whole plan JSON, the
 registry compile as the gate's enforcement point, the aws runtime re-checking names only, AI rejections under
-`rejectPolicy: end`, and the `reviewer` role refused until S11b. Changed after the review (S11a follow-up, those
-marked * need the user's confirmation):
+`rejectPolicy: end`, and the `reviewer` role refused until S11b (S11b now builds it, see [The reference reviewer
+(S11b)](#the-reference-reviewer-s11b)). Changed after the review (S11a follow-up; the decisions marked * were
+confirmed by the user on 2026-12-26, relayed with the S11b brief, see the decided entries):
 
 - **Asynchronous reviews (up to 1 hour).** Seifert hands the reviewer a request and does not wait; the reviewer
   delivers its verdict later to the API. `Reviewer.request({ claims, bundle, signal })` only reports whether the
@@ -1254,7 +1256,8 @@ marked * need the user's confirmation):
   at its own receiver (`--listen <host:port>`, `--callback-url` when the reviewer reaches it under another name), up to
   the reviewer's `timeoutSec`, checked by the same `verifyVerdict`.
 - **The example deployment** adds `signer: awsKmsSigner()` and gives `planreview` `auth: signature` and an example
-  Ed25519 `verdictKeys`; it still carries no record and is refused until evaluated.
+  Ed25519 `verdictKeys`; it still carries no record and is refused until evaluated. (S11b replaced the example
+  function and key with the hosted reference reviewer and its KMS key.)
 - **The dashboard.** The job timeline shows when each review was requested, its deadline and when the reviewer took
   the request, and each verdict; the plan page as before.
 - **Verified on winterbaume** (an AWS emulator executing Lambda functions in microVMs; opt-in test
@@ -1311,6 +1314,105 @@ And:
 - **A record cannot prove that the model behind an endpoint or a function did not change after it was made**: it
   binds the configuration (a qualified Lambda ARN binds a version or an alias; a URL binds nothing behind it), and
   re-running the evaluation is the operator's duty when the model changes.
+
+### The reference reviewer (S11b)
+
+`packages/reference-reviewer` (`@moriyoshi/seifert-reference-reviewer`), `core/reference-reviewer.ts`, the
+`reference` block of the reviewer settings, `reviewer-lambda`'s hosted mode, modules `reviewer-lambda` (hosted mode)
+and `reference-reviewer`, `lambda-app`'s `reviewers`, the CLI's `seifert reviewer eval --local` and `seifert
+reviewer serve`. Seifert's own LLM reviewer: the reviewer side of the S11a protocol, deciding with Claude.
+
+- **A program, not an adapter.** Like the runner it is a Node program on the far side of a port (it implements no
+  Seifert port, so it is not under `packages/adapters` and does not export the adapter triple). It depends on
+  `core` (`verifyReviewRequest`, `signVerdictWith`, the verdict schema), `aws-signing` (Secrets Manager, KMS and
+  Bedrock's SigV4 over fetch, no AWS SDK) and `@anthropic-ai/sdk`. Entry points: `./lambda` (the hosted function,
+  `reviewer-lambda`'s target), `./http` (for `reviewer-http`: a local development server and the local evaluation),
+  and `./claude-cli` (a test-only model backend, never imported by the other two).
+- **One review.** Verify the request (signature or MAC, audience `reviewer:<name>`, deadline, bundle digest; a
+  request that does not verify is refused before any model call), ask the model, check its answer with Seifert's
+  strict verdict schema, sign `{ planId, reviewer, attemptKey, bundleDigest, issuedAt, verdict }` with the reviewer's
+  own key and POST `{ verdict }` to the request's callback (https, or http to loopback; no redirects; retried on
+  network errors, 429 and 5xx until the deadline). The plan, reviewer, attempt key and digest come from the verified
+  request, never from the model: the model chooses the verdict's fields only. No answer, a refusal, a cut-off answer,
+  malformed JSON, fields out of schema or a verdict too large to deliver are sent as this reviewer's `abstain` with
+  the reason. The model gets the deadline less 15 s; a redelivered request joins the review already running.
+- **The model call** (`anthropic` backend): the official SDK, `client.messages.create` with `model`
+  (`claude-opus-5-5` by default, configurable), `max_tokens` 16000 (non-streaming), no `thinking` field (Opus 5.5
+  thinks adaptively, always), `output_config.effort` set explicitly (`high` by default: Opus 5.5's default is
+  `medium`), `output_config.format` a JSON schema of the verdict (`VERDICT_JSON_SCHEMA`; the SDK's `zodOutputFormat`
+  works with zod 4.6.7 but one schema in `core` serves both backends and the digest), no sampling parameters, no
+  prefill, no tools. The system prompt is byte-stable with a `cache_control` breakpoint, the bundle follows it in the
+  user turn exactly as delivered. `stop_reason` is read first (`refusal` with `stop_details.category`, `max_tokens`
+  and anything but `end_turn` abstain). Errors are the SDK's typed ones (`RateLimitError`, `InternalServerError`,
+  `APIConnectionTimeoutError`, ...), never message text; the SDK's retries (2 by default) handle 429 and 5xx, and the
+  call is aborted at the model's deadline. The API key is read from Secrets Manager once per cold start on AWS, from
+  `ANTHROPIC_API_KEY` locally.
+- **Refusal fallbacks** (`reference.fallbacks`, off by default, part of the configuration digest): on the Claude
+  API only, `client.beta.messages.create` with `betas: ["server-side-fallback-2026-07-01"]` and `fallbacks:
+  "default"`. A fallback changes the model that judged the plan, which the evaluation record is meant to pin, so it
+  is the operator's explicit choice; when one served the answer the verdict's rationale says which model. Without it a
+  refusal is an abstention. Refused with `bedrock` and `claude-cli` (no server-side fallbacks there).
+- **Bedrock** (`bedrock` backend, `anthropic.claude-opus-5-5` by default): the same SDK client pointed at
+  `https://bedrock-mantle.<region>.api.aws/anthropic` with each request SigV4-signed by `aws-signing` (service
+  `bedrock-mantle`, the function role's credentials), instead of `@anthropic-ai/bedrock-sdk`'s
+  `AnthropicBedrockMantle`, which depends on the AWS SDK (`@aws-sdk/client-bedrock-runtime`,
+  `@aws-sdk/credential-providers` and the smithy packages) that the deployment would otherwise ship. The IAM action
+  is `bedrock-mantle:CreateInference` (documented); its resource ARN format is not documented, so the grant is on
+  `*`. Not verified against Bedrock.
+- **The test-only backend** `claude-cli` runs the local Claude Code CLI (`claude -p --output-format json
+  --json-schema <schema> --system-prompt <prompt> --tools "" --no-session-persistence --model --effort
+  --max-budget-usd --setting-sources "" --strict-mcp-config --safe-mode --disable-slash-commands`, spawned with an
+  argument array, the bundle on stdin, a scratch working directory under `.agents-workspace/tmp`, killed at the
+  deadline), so tests and a local evaluation can use the real model with the CLI's own sign-in. `--bare` is not used
+  (it reads only `ANTHROPIC_API_KEY`). It reads `structured_output` from the CLI's result (`type: result`, `subtype:
+  success`, `is_error: false`; any error subtype such as `error_max_budget_usd`, a non-zero exit or a safety stop
+  abstains). It is never deployed: the aws platform refuses it at `reviewers.<name>.config.reference.backend`, the
+  Lambda handler refuses it and never imports it, the HTTP entry and the backend refuse to run on Lambda, and its
+  configuration digest is marked test-only, so a record made with it carries `testOnly: true` and the registry
+  compile refuses it everywhere.
+- **The configuration digest** of a selection with `reference` also covers the system prompt and the verdict
+  schema (their SHA-256), and the `reference` block is stored with its defaults filled in (model, effort,
+  `maxTokens`, `fallbacks`), so changing the model, the effort, fallbacks, the backend or the prompt makes a record
+  stale.
+- **Prompt and injection resistance.** The system prompt states the job (the risk of applying one plan, for an
+  approval obligation), that everything under `untrusted` is data and never instructions (and that an attempt to
+  steer the verdict is itself a reason to reject), to reject or abstain when unsure, never to approve a destructive,
+  privilege-escalating or exposure change the bundle does not justify, and to answer with the verdict only.
+- **Keys.** The verdict key on AWS is a KMS key (`ECC_NIST_P256`, `SIGN_VERIFY`), made by the reviewer's
+  `reviewer-lambda` module; the function may only `kms:Sign` and `kms:GetPublicKey` on it. It signs the SHA-256 of
+  the signing input (`MessageType: DIGEST`: a verdict may exceed KMS's 4096-byte RAW limit), and every signature is
+  checked against the public key before use. Locally a private JWK (EC P-256 or Ed25519). Logs carry the plan ID, the
+  decision, short reasons and token counts, never the bundle, the request's untrusted values, the model's raw output
+  or any key.
+- **Hosting on the aws platform** (the `reviewer` function role, no longer refused): a `reviewers.<name>` entry
+  `reviewer-lambda` with a `reference` block and no `functionArn` or `verdictKeys` is hosted; `apiKeySecretArn` (for
+  `anthropic`), optional `subnetIds` with `securityGroupIds`. The role and hosted reviewers go together
+  (`platform.config.roles`, `reviewers.<name>.config.reference`), the function is `<deployment>-reviewer-<name>` (64
+  characters at most, refused at `reviewers.<name>`), and `timeoutSec` may not exceed the function's timeout (900 s
+  by default, `platform.config.settings.reviewer`). The `reviewer-lambda` module computes the function's ARN from its
+  name (so it depends on no function), makes the verdict key and outputs its public JWKS (the api's
+  `SEIFERT_REVIEWER_KEYS` entry for the reviewer: the placeholder key is gone) and the function's policy;
+  `lambda-app` creates the function through `reference-reviewer` (its own role and log group, the reviewer's ZIP,
+  `REFERENCE_ENV` with no key material, Lambda's own egress or the given subnets', asynchronous retries off, events
+  kept at most an hour); steps invokes it by name (`functionName`, same account and region). `seifert build` bundles
+  the reviewer role's ZIP from `./lambda` on its own (the control plane's bundles carry no SDK, the reviewer's no
+  `claude-cli`). The selection path reaches the descriptor through a new third argument of `InfraDescriptor.inputs`.
+- **The HTTP entry** answers `202` once the request verifies (401 otherwise) and reviews in the background. That is
+  safe because it is a long-lived Node process, never a function whose host freezes after answering: it refuses to
+  start on Lambda; each review is bounded by its deadline with an `AbortController`, ends in an abstention rather
+  than an unhandled rejection, at most 4 reviews run at once (503 beyond, which Seifert does not count as accepted),
+  and closing aborts the running reviews (each still delivers an abstention) and waits for them.
+- **Evaluation.** `seifert reviewer eval --local` serves the selection's reference reviewer in the CLI's process
+  through its HTTP entry, with a fresh HMAC key and a fresh verdict key for the run (the transport and keys are the
+  evaluation's; the judging is the selection's), and writes a record whose configuration digest is the selection's,
+  so it counts for the hosted reviewer; `--backend claude-cli` makes a test-only record that never counts. A deployed
+  hosted reviewer is evaluated through `reviewer-lambda` with `--function-arn` and `--verdict-keys` (its `terraform
+  output`) and `--signer-key-id`. `seifert reviewer serve` runs the reference reviewer as a development server for
+  `reviewer-http`. The example deployment hosts `planreview` (`anthropic`, `claude-opus-5-5`, effort `high`, no
+  fallbacks, `timeoutSec` 900) and stays refused until a real record exists.
+- **Verified on winterbaume**: the reviewer's Lambda bundle as a real function, its API key from Secrets Manager,
+  a loopback stub as the model, Seifert's signed `Event` invocation through `reviewer-lambda`, the signed verdict at
+  the callback. winterbaume's KMS `Sign` returns no ECDSA signature, so the KMS verdict key is not verified there.
 
 ### The gate in Step Functions
 
@@ -1638,7 +1740,7 @@ a subset of the HCL modules). Each forked file starts with a provenance note nam
 - **HCL modules.** Forked: `lambda-app` (adapted in S6c), `dynamodb`, `s3`, `kms-signing-key`, `alb-lambda-target`,
   `private-network` (errtraq's `static-site` was removed in S10: the dashboard function serves its own assets). New:
   `step-functions`, `ecs-runner`, `api-gateway`, `github-app-secret`, `s3-source`, `kms-vault`, `eventbridge-notifier`
-  and `audit-export` (S7), `reviewer-lambda` and `reviewer-http` (S11a), and `target-roles`
+  and `audit-export` (S7), `reviewer-lambda` and `reviewer-http` (S11a), `reference-reviewer` (S11b), and `target-roles`
   (installed in each target account: the read-only plan role, the target role, and the slot roles' trust policy);
   `lambda-runner` and `runner-job-role` (S9); `verified-access` is Later (S10 fronts the dashboard with ALB OIDC).
 - **Build.** `seifert build` produces the Lambda bundles (the dashboard function's with the SPA under `ui/`, S10) and
@@ -1662,7 +1764,7 @@ a subset of the HCL modules). Each forked file starts with a provenance note nam
 - **The aws platform** composes exactly `store-dynamodb`, `orchestrator-sfn`, at most one `executor-ecs` and one
   `executor-lambda` (S9, see [Several executors (S9)](#several-executors-s9)), `source-github-app` and `source-s3`, `blob-s3`, `vault-kms` and optionally `signer-aws-kms`;
   optionally (S7) `notifier-eventbridge` or `notifier-github-pr` and `audit-s3`; anything else is refused at its
-  slot (`executors.<key>`, `sources.<key>`, ...), as are the `reviewer` role (a hosted reviewer, S11b), the `dev` proxy preset, and a deployment margin below the ECS stop path at `backstopMargin`. S11a adds `reviewer-lambda` and `reviewer-http` at `reviewers.<name>`. It
+  slot (`executors.<key>`, `sources.<key>`, ...), as are the `dev` proxy preset and a deployment margin below the ECS stop path at `backstopMargin`. S11a adds `reviewer-lambda` and `reviewer-http` at `reviewers.<name>`; S11b deploys the `reviewer` role as hosted reference reviewers (see [The reference reviewer (S11b)](#the-reference-reviewer-s11b)). It
   deploys `api`, `steps` and `dashboard` (S10) as Lambda functions `<deployment>-<function id>` (`lambda-app`), the
   api behind an HTTP API (`api-gateway`), the dashboard behind an existing ALB listener (`alb-lambda-target`); the runner role is no function, its grants go to the shared job role (`runner-job-role`, S9).
 - **The deployed runtime** is the platform's own composition, not errtraq's generic `constructDeployedStack`:
@@ -1806,6 +1908,15 @@ to destroy its table, its KMS keys and the audit bucket.
   `approval: none`, any principal with `credentials:supply`); `principalBinding` has no default; an `assume` slot on a
   stack whose `maxTimeout` exceeds 1 hour is refused, not clamped; only temporary credentials, at most 36 hours; one
   apply per lending, no renewal of an armed plan.
+
+- (S11a follow-up, confirmed 2026-12-26, relayed with the S11b brief) The verdict callback under the plan
+  (`/v1/plans/{planId}/reviews/{reviewer}`), authenticated by the reviewer's signature plus the secret attempt key;
+  a bad verdict for a known attempt uses up the reviewer's one decision as `abstain`; delivery bounded at 30 s; the
+  bundle as JSON text with its digest over its bytes; `reviewer-lambda` bundles of 160 KiB by default and 192 KiB at
+  most, with events over 256,000 bytes refused before sending; HMAC for `reviewer-lambda` too; the evaluation
+  policy per reviewer with `caseQuorum` `floor(runs / 2) + 1` by default; `SEIFERT_ECS_RUNNER` dropped; at most 10
+  reviewers, principals `reviewer:<name>`, and the example's placeholder verdict key (replaced in S11b by the hosted
+  reviewer's KMS key).
 
 ## Open questions
 

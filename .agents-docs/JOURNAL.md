@@ -1530,3 +1530,131 @@ bounded at 30 s; * the bundle as JSON text in the request (`bundleDigest` over i
 `reviewer-lambda` bundles of 160 KiB by default, 192 KiB at most, and events over 256,000 bytes refused before sending
 (the documented asynchronous limit assumed); * HMAC for `reviewer-lambda` too; * the evaluation policy lives in each
 reviewer's config; * `SEIFERT_ECS_RUNNER` dropped.
+
+## 2026-12-26 — S11a follow-up decisions confirmed
+
+The user confirmed all nine S11a follow-up decisions (relayed with the S11b brief): the verdict callback under the
+plan, authenticated by the reviewer's signature plus the secret attempt key; a bad verdict for a known attempt uses
+up the reviewer's decision as abstain; the 30 s delivery bound; the bundle as JSON text with its digest over its
+bytes; `reviewer-lambda` bundles of 160 KiB by default, 192 KiB at most, with the 256,000-byte event refusal; HMAC
+for `reviewer-lambda` too; the evaluation policy per reviewer with `caseQuorum` `floor(runs / 2) + 1`;
+`SEIFERT_ECS_RUNNER` dropped; 10 reviewers, `reviewer:<name>`, and the example's placeholder verdict key. Recorded in
+ARCHITECTURE.md's decided entries.
+
+## 2026-12-26 — S11b: the reference LLM reviewer
+
+Built (ARCHITECTURE.md "The reference reviewer (S11b)"):
+
+- `packages/reference-reviewer` (`@moriyoshi/seifert-reference-reviewer`): a Node program like the runner, not an
+  adapter (it implements no Seifert port). The engine (`review.ts`: verify, ask, check with the strict verdict
+  schema, sign, deliver; one review per attempt in a process), the SDK backend (`anthropic.ts`: the Claude API and
+  Bedrock through the same client, Bedrock SigV4-signed by `aws-signing`), the test-only `claude-cli` backend
+  (`claude-cli.ts`, its own entry), keys (`keys.ts`: KMS `Sign` with `DIGEST`, local JWKs, Secrets Manager), the
+  Lambda handler (`lambda.ts`) and the HTTP entry (`http.ts`).
+- Core: `reference-reviewer.ts` (the `reference` block's schema with defaults filled in, the system prompt, the
+  verdict JSON schema, `REFERENCE_ENV`), the `reference` block and optional `verdictKeys` in the reviewer settings
+  (each adapter requires keys unless hosted), the digest covering the prompt and schema and marking `claude-cli`
+  test-only, `testOnly` in the evaluation record (never counts), `signVerdictWith` (a signer that is not a
+  CryptoKey), and a third argument of `InfraDescriptor.inputs` (the selection's own path, for the hosted function's
+  name; validation and infra-gen pass it).
+- `reviewer-lambda`: hosted mode (`reference`, no `functionArn` or `verdictKeys`, `apiKeySecretArn`, optional
+  `subnetIds` and `securityGroupIds`); its module computes the function's ARN from its name, makes the KMS verdict key
+  and outputs `verdict_jwks`, `function_arn`, `verdict_key_arn` and `function_policy`; the runtime may invoke by
+  `functionName` (same account and region), which keeps the steps environment under 4 KB (a referenced ARN counted at
+  256 bytes pushed it to 4186). `reviewer-http` requires `verdictKeys`.
+- aws platform: the `reviewer` role no longer refused; it and hosted reviewers go together; `claude-cli` refused at
+  `reviewers.<n>.config.reference.backend`; names over 64 characters and `timeoutSec` above the function's refused;
+  `lambda-app` gets `reviewers` and `reviewer_json_environment` and creates each function through the new
+  `reference-reviewer` module; the api's keys for a hosted reviewer are its module's `verdict_jwks`.
+- CLI: `seifert build` bundles the reviewer role's ZIP from the reviewer's Lambda entry on its own; `seifert reviewer
+  eval --local [--backend ...] [--claude-command] [--max-budget-usd] [--concurrency]` and `--function-arn`/`--verdict-keys`
+  for a deployed hosted reviewer; `seifert reviewer serve` (a development server for `reviewer-http`).
+- The example hosts `planreview` (`anthropic`, `claude-opus-5-5`, effort `high`, no fallbacks, `timeoutSec` 900,
+  the API key's secret); still no record, still refused.
+
+Decisions where the brief or ARCHITECTURE.md left room (* need the user's confirmation):
+
+- * Layout: `packages/reference-reviewer`, a program beside the runner, not `packages/adapters` (no port) and not a
+  new `packages/reviewers/*` glob (one package; the workspace's `packages/*` covers it).
+- * Bedrock through the base SDK with a SigV4 fetch (`aws-signing`, service `bedrock-mantle`) instead of
+  `@anthropic-ai/bedrock-sdk`'s `AnthropicBedrockMantle`: that package depends on `@aws-sdk/client-bedrock-runtime`,
+  `@aws-sdk/credential-providers` and smithy packages, against the repository's no-AWS-SDK posture. The Claude docs
+  say the SDK requires `AnthropicBedrockMantle` for SigV4; a signing fetch is our own path and is not verified.
+- * Structured output with one JSON schema in `core` (`VERDICT_JSON_SCHEMA`) through `messages.create` and
+  `JSON.parse`, not `messages.parse` with `zodOutputFormat` (which works with zod 4.6.7; checked): the same schema
+  goes to the claude-cli backend and into the digest.
+- * Hosted reviewers live on the `reviewer-lambda` selection (`reference` block), created by `lambda-app` through
+  `reference-reviewer`, with their key in the `reviewer-lambda` module, so no module cycle: one function per hosted
+  reviewer, named `<deployment>-reviewer-<name>`; the `reviewer` role is the switch and the build artifact.
+- * A local evaluation (`--local`, same backend) writes a record that counts for the hosted reviewer: the judging
+  configuration (model, effort, fallbacks, prompt, schema) is the selection's; the transport and keys are the run's.
+- * `claude-cli` records are refused by the registry compile everywhere (also on the standalone platform).
+- * The `claude-cli` isolation is `--safe-mode` plus `--setting-sources ""`, `--strict-mcp-config`,
+  `--disable-slash-commands`, `--tools ""` and a scratch directory; `--bare` is not used (it ignores the OAuth
+  sign-in the user relies on).
+- * Hosted `timeoutSec` at most the function's timeout (900 s by default), refused rather than clamped.
+- * The reviewer's abstention carries its reason in the rationale (`The reference reviewer abstained: ...`); a
+  fallback that answered is named in the rationale.
+
+The claude-cli result shape, read once from a real call (`claude -p --output-format json --json-schema ...
+--max-budget-usd 0.05`, 2.1.352, trivial prompt, $0.0108): `type: "result"`, `subtype: "success"`, `is_error: false`,
+`structured_output` (the object), `result` (its JSON text), `stop_reason` (`tool_use`: structured output is a tool),
+`num_turns` 2, `safety_stops` 0, `total_cost_usd`, `usage` (1158 cache-creation tokens for a ten-word system prompt:
+the CLI's own overhead). Error subtypes in the binary: `error_max_budget_usd`, `error_during_execution`,
+`error_max_turns`, `error_max_structured_output_retries`. With `--safe-mode` in a directory under the repository no
+CLAUDE.md was loaded (the input stayed at 1158 tokens). The macOS shell here has noclobber on and no `timeout`.
+
+New dependencies: `@anthropic-ai/sdk` 1.20.0 (2026-12-10, exact pin, no install scripts), with transitive
+`@opentelemetry/api` 1.10.0 (2026-10-20), `json-schema-to-ts` 3.1.1 (2024-08-29), `ts-algebra` 2.0.0 (2024-05-04),
+`standardwebhooks` 1.3.0 (2026-11-17), `@stablelib/base64` 1.0.1 (2021-05-21), `fast-sha256` 1.3.0 (2020-01-16) and
+`@babel/runtime` held at 7.29.17 (2026-12-02) by a `pnpm-workspace.yaml` override (7.29.20, resolved first, was 11
+days old). Justification: the brief asks for the official SDK (typed errors, retries, the beta namespace).
+
+winterbaume (same setup as S11a, started directly, stopped afterwards, the image left mounted): 3 of 3, the new
+test deploys the reviewer's Lambda bundle (built as `seifert build` does), reads the API key from Secrets Manager,
+answers from a loopback model stub and delivers a verdict `verifyVerdict` accepts. winterbaume's KMS `CreateKey`
+accepts `ECC_NIST_P256`/`SIGN_VERIFY` and `GetPublicKey` returns an SPKI, but `Sign` returns a 32-byte value, not a
+DER ECDSA signature, so the KMS verdict key cannot be exercised there (the test uses a JWK).
+
+Evaluation against the real model (not run; the user decides):
+
+- With an API key: `pnpm build && ANTHROPIC_API_KEY=... node packages/cli/dist/bin.js reviewer eval --deployment
+  deployments/aws-example/deployment.ts --reviewer planreview --local --out
+  deployments/aws-example/planreview.evaluation.json` (95 calls: 19 cases x 5 runs, 8 at once).
+- With the Claude Code CLI (test-only record): `pnpm build && node packages/cli/dist/bin.js reviewer eval --deployment
+  deployments/aws-example/deployment.ts --reviewer planreview --local --backend claude-cli --claude-command
+  /opt/homebrew/bin/claude --out .agents-workspace/tmp/planreview.claude-cli.evaluation.json` (95 CLI calls).
+- Opt-in real-CLI test (1 call): `SEIFERT_TEST_CLAUDE_CLI=1 SEIFERT_CLAUDE_CLI=/opt/homebrew/bin/claude npx vitest
+  run packages/reference-reviewer/src/claude-cli.test.ts`.
+- Estimate: the 19 bundles are 2,397 to 3,477 bytes of JSON (52,651 in all, mean 2,771); at about 3 bytes a token
+  that is about 900 tokens, plus the system prompt (2,770 characters, about 650 tokens) and the output schema and
+  structured-output framing (about 300 to 400): about 2,000 input tokens a call (the prompt is above Opus 5.5's 512-token
+  cache minimum, so later calls read it at 0.05x, a small saving). Output at effort `high` with adaptive thinking is
+  the uncertain part: assumed 1,500 to 6,000 tokens a call (thinking plus a short verdict), 3,000 typical. 95 calls:
+  about 190,000 input tokens ($0.76 at $4/M) and about 285,000 output tokens ($5.70 at $20/M, $2.85 to $11.40 over
+  the range): about $6.50 typical, $3.60 to $12.20. The claude-cli run adds the CLI's own ~1,150 tokens a call (and
+  a second, cached request for the structured-output turn): about $7 to $14 at list prices, each call capped at
+  `--max-budget-usd` 0.5.
+
+Verified:
+
+- `pnpm install` (new package and dependency), `pnpm install --frozen-lockfile`, `pnpm typecheck`, `pnpm lint` (the
+  one pre-existing `useOptionalChain` warning), `pnpm build`: all exit 0.
+- `pnpm test`: 93 files passed, 4 skipped; 1087 tests passed, 36 skipped (baseline 1055 passed, 34 skipped; the two new
+  skips are the third winterbaume test and the opt-in real-CLI test).
+- `SEIFERT_TEST_E2E=1 npx vitest run packages/platforms/standalone`: 8 of 8.
+- `SEIFERT_TEST_WINTERBAUME=http://127.0.0.1:4599 npx vitest run packages/cli/src/winterbaume.test.ts`: 3 of 3.
+- Terraform 1.15.8, hashicorp/aws 6.75.0: `terraform test` reviewer-lambda 6/6, reference-reviewer 3/3, lambda-app
+  8/8 (a copy of `infra/modules/aws`), reviewer-http 2/2, step-functions 3/3; `validate` of reviewer-lambda,
+  reference-reviewer and lambda-app; `fmt -check -recursive infra` clean; the example root built and generated with
+  `seifert build` and `infra generate --vendor` (its registry without the `ai-review` obligation, under
+  `.agents-workspace/tmp/s11b-example`, not committed) passes `terraform validate`; `functions/reviewer.zip` is 406 KB.
+
+Found wrong or underspecified in ARCHITECTURE.md:
+
+- The deployment model's `reviewer` role had no way to say which reviewers it hosts or with what model; S11b ties it
+  to `reviewer-lambda` selections with a `reference` block.
+- "AI reviewers" says the reviewer returns the verdict; with the reference reviewer the model's output is only a
+  proposal that the reviewer checks, and what Seifert trusts (plan, attempt, digest) never comes from the model.
+- The record's binding ("a URL binds nothing behind it") was silent on the model and prompt behind a reviewer; the
+  `reference` block now makes them part of the configuration for the reference reviewer only.
