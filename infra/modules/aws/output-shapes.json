@@ -118,10 +118,7 @@
   "private-network": {
     "function_security_group_id": "string",
     "internet_egress": "string",
-    "subnet_ids": [
-      "string",
-      "string"
-    ],
+    "subnet_ids": ["string", "string"],
     "vpc_id": "string"
   },
   "runner-job-role": {
