@@ -8,16 +8,17 @@
     "node": "^22.18.0 || >=23.6.0"
   },
   "scripts": {
-    "typecheck": "tsc -p tsconfig.tests.json --noEmit && tsc -p tsconfig.node-tests.json --noEmit",
+    "typecheck": "tsc -p tsconfig.tests.json --noEmit && tsc -p tsconfig.node-tests.json --noEmit && tsc -p packages/ui/tsconfig.json --noEmit",
     "lint": "biome check . && node scripts/check-layering.mjs",
     "test": "vitest run",
-    "build": "tsc -b && pnpm --filter @moriyoshi/seifert-runner bundle"
+    "build": "tsc -b && pnpm --filter @moriyoshi/seifert-runner bundle && pnpm --filter @moriyoshi/seifert-ui build"
   },
   "devDependencies": {
     "@biomejs/biome": "2.5.15",
     "@types/node": "^26.6.6",
     "typescript": "~5.9.3",
     "vitest": "5.0.5",
-    "zod": "4.6.7"
+    "zod": "4.6.7",
+    "vite": "8.4.2"
   }
 }

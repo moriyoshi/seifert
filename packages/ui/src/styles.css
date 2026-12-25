@@ -1,0 +1,102 @@
+:root {
+  color-scheme: light dark;
+  font-family: system-ui, sans-serif;
+  --muted: #777;
+  --line: #8884;
+  --bad: #c62828;
+  --good: #2e7d32;
+  --warn: #ef6c00;
+}
+body {
+  margin: 0;
+}
+header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 0.5rem 1rem;
+  border-bottom: 1px solid var(--line);
+}
+nav {
+  display: flex;
+  gap: 1rem;
+  align-items: baseline;
+}
+main {
+  padding: 1rem;
+  max-width: 80rem;
+}
+table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 0.5rem 0 1rem;
+}
+th,
+td {
+  text-align: left;
+  border-bottom: 1px solid var(--line);
+  padding: 0.25rem 0.5rem;
+  vertical-align: top;
+}
+pre.json,
+pre.log {
+  background: #8881;
+  padding: 0.5rem;
+  overflow: auto;
+  max-height: 30rem;
+  font-size: 0.85em;
+}
+.muted,
+.who {
+  color: var(--muted);
+}
+.warn {
+  color: var(--warn);
+}
+.failure {
+  border: 1px solid var(--bad);
+  color: var(--bad);
+  padding: 0.5rem;
+  margin: 0.5rem 0;
+}
+.status {
+  font-family: monospace;
+  padding: 0 0.25rem;
+  border: 1px solid var(--line);
+}
+.status-succeeded,
+.status-armed {
+  color: var(--good);
+}
+.status-failed,
+.status-rejected,
+.status-timed_out,
+.status-precondition_failed {
+  color: var(--bad);
+}
+.met {
+  color: var(--good);
+}
+.unmet {
+  color: var(--warn);
+}
+.kind-delete,
+.kind-replace {
+  color: var(--bad);
+}
+.kind-create {
+  color: var(--good);
+}
+section {
+  margin-bottom: 1.5rem;
+}
+button {
+  margin-right: 0.5rem;
+}
+code.drop {
+  font-size: 1.1em;
+  user-select: all;
+}
+.choice {
+  margin-right: 1rem;
+}
