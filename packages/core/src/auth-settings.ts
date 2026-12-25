@@ -896,6 +896,11 @@ export function parseProxySettings(
       `${at}.audience`,
       `Required for ${preset}: it binds the assertion to this deployment`,
     );
+  if (preset === "aws-verified-access" && out.issuer !== undefined)
+    fail(
+      `${at}.issuer`,
+      "Not checked for aws-verified-access: its iss is a JWT header field, not a claim (https://docs.aws.amazon.com/verified-access/latest/ug/user-claims-passing.html); the signer binds the assertion",
+    );
   if (preset === "aws-verified-access" && out.audience !== undefined)
     fail(
       `${at}.audience`,

@@ -106,6 +106,16 @@ describe("proxy settings (S10)", () => {
       }),
     ).toThrow(/proxyAuth.audience/);
     expect(() =>
+      parseProxySettings({
+        ...base,
+        preset: "aws-verified-access",
+        signer:
+          "arn:aws:ec2:us-east-1:111111111111:verified-access-instance/vai-0123456789abcdef0",
+        issuer: "https://idp.example.com",
+        canonicalId: { type: "email" },
+      }),
+    ).toThrow(/proxyAuth.issuer/);
+    expect(() =>
       parseProxySettings({ ...base, preset: "dev", jwks: { keys: [{}] } }),
     ).toThrow(/proxyAuth.jwks/);
     expect(parseProxySettings({ ...base, preset: "dev" }).canonicalId).toEqual({
