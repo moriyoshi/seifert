@@ -25,6 +25,7 @@
     "@moriyoshi/seifert-http": "workspace:*",
     "@moriyoshi/seifert-orchestrator-inprocess": "workspace:*",
     "@moriyoshi/seifert-reviewer-http": "workspace:*",
+    "@moriyoshi/seifert-signer-secret": "workspace:*",
     "@moriyoshi/seifert-source-s3": "workspace:*",
     "@moriyoshi/seifert-store-sqlite": "workspace:*",
     "@moriyoshi/seifert-vault-local": "workspace:*",

@@ -294,7 +294,12 @@ describe("Seifert ports and roles", () => {
         .filter((grant) => grant.selection === "reviewer-main")
         .map((grant) => grant.functionId),
     ).toEqual(["steps"]);
-    expect(grants.some((grant) => grant.selection === "signer")).toBe(false);
+    // The Review step signs its requests to reviewers (S11a).
+    expect(
+      grants
+        .filter((grant) => grant.selection === "signer")
+        .map((grant) => grant.functionId),
+    ).toEqual(["steps"]);
   });
   it("validates issuers and proxyAuth, naming each problem's path, and resolves them", () => {
     const v = deployment();

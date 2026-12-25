@@ -27,7 +27,9 @@ import {
 } from "./provider-allowlist.js";
 import { provisionerPolicySchema } from "./provisioner-exclusion.js";
 import {
+  evaluationDigest,
   evaluationIssue,
+  evaluationPolicySchema,
   reviewerConfigDigest,
   reviewerSettingsSchema,
 } from "./reviewer.js";
@@ -646,7 +648,8 @@ export function validateJobVariables(
 
 /**
  * The registry options for a deployment's managed reviewers (S11a): each `reviewers.<name>` with
- * its evaluation record checked against the evaluation set's digest (`evalSet`, computed from the
+ * its evaluation record checked against the evaluation set's digest under the reviewer's
+ * `evaluationPolicy` (`evalSet`, the cases' digest computed from the
  * repository's set by the CLI; undefined when the set could not be read, which fails every
  * record) and the digest of the reviewer's own configuration.
  */
@@ -659,13 +662,22 @@ export async function deploymentReviewerOptions(
     const settings = reviewerSettingsSchema.safeParse(selection.config);
     const issue = settings.success
       ? evaluationIssue(settings.data.evaluation, {
-          evalSet,
+          // The record covers the set and the consensus rule it was run under.
+          evalSet:
+            evalSet === undefined
+              ? undefined
+              : await evaluationDigest(
+                  evalSet,
+                  evaluationPolicySchema.parse(
+                    settings.data.evaluationPolicy ?? {},
+                  ),
+                ),
           reviewerConfig: await reviewerConfigDigest(
             selection.manifest.id,
             selection.config,
           ),
         })
-      : "the reviewer's config has no valid timeoutSec or evaluation";
+      : `the reviewer's config is invalid: ${settings.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`;
     out[name] = issue ? { issue } : {};
   }
   return out;

@@ -1,4 +1,5 @@
 import {
+  acceptVerdict,
   type BlobStore,
   type JobRecord,
   planBlobKey,
@@ -6,7 +7,13 @@ import {
   type WorkflowState,
 } from "@moriyoshi/seifert-core";
 import { describe, expect, it } from "vitest";
-import { cautiousVerdict, ScriptedReviewer } from "./reviewer-contract.js";
+import {
+  APPROVE,
+  cautiousVerdict,
+  reviewerKeyPair,
+  ScriptedReviewer,
+  signedVerdictFor,
+} from "./reviewer-contract.js";
 import { ALICE } from "./store-contract.js";
 import {
   reportingRunner,
@@ -92,7 +99,7 @@ const BOB = {
   actor: "human" as const,
 };
 
-function world(
+async function world(
   options: {
     reviewer?: ScriptedReviewer;
     carryOver?: boolean;
@@ -100,7 +107,7 @@ function world(
     actions?: string[];
   } = {},
 ) {
-  const reviewer = options.reviewer ?? new ScriptedReviewer();
+  const reviewer = options.reviewer ?? (await ScriptedReviewer.create());
   const blob = memoryBlob();
   const w = workflowWorld({
     stacks: { net: stackEntry({ approval: policy(options) }) },
@@ -125,13 +132,27 @@ function world(
         },
       },
     }),
-    reviewers: { planreview: { reviewer, timeoutMs: 1000 } },
+    reviewers: { planreview: { reviewer, timeoutMs: 3_600_000 } },
     blob,
   });
-  return { w, reviewer, blob };
+  // The reviewer's verdicts go where the API would take them.
+  const deps = {
+    store: w.store,
+    scheduler: w.scheduler,
+    clock: w.clock,
+    stacks: (name: string) => w.registry.get(name),
+  };
+  reviewer.deliver ??= (claims, jws) =>
+    acceptVerdict(deps, {
+      planId: claims.planId,
+      reviewer: claims.reviewer,
+      jws,
+      keys: reviewer.verdictKeys,
+    });
+  return { w, reviewer, blob, deps };
 }
 
-type World = ReturnType<typeof world>;
+type World = Awaited<ReturnType<typeof world>>;
 
 /** Plan, run and finalize a plan job; the plan's JSON is in the blob store. */
 async function planned(
@@ -186,36 +207,57 @@ async function approveAsBob(w: World["w"], planId: string, id = "dec-bob") {
 }
 
 describe("managed reviewers in the workflow (S11a)", () => {
-  it("asks the reviewer once when its stage opens, lets humans decide meanwhile, and arms on both approvals", async () => {
-    const t = world();
+  it("asks once when the stage opens, lets humans decide meanwhile, and arms on the signed verdict", async () => {
+    const t = await world();
     const { w, reviewer } = t;
     const { job, state } = await planned(t);
     const asking = await w.workflow.gate(state);
     expect(asking.next).toBe("review");
     expect(asking.review).toEqual({ reviewers: ["planreview"] });
     let stored = (await w.store.getJob(job.id)) as JobRecord;
-    expect(stored.status).toBe("AWAITING_APPROVAL");
-    expect(Object.keys(stored.gate?.reviews ?? {})).toEqual(["planreview"]);
-    const audit = (await w.store.listAudit("net")).events;
-    expect(audit.map((e) => e.type)).toContain("review.requested");
-    // The engine goes on to the gate without waiting for the review: a human decides now.
+    const attempt = stored.gate?.reviews?.planreview;
+    expect(attempt).toMatchObject({
+      at: w.clock.now(),
+      expiresAt: w.clock.now() + 3_600_000,
+    });
+    expect(attempt?.attempt).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(
+      (await w.store.listAudit("net")).events.map((e) => e.type),
+    ).toContain("review.requested");
+    // A human decides at once.
     await approveAsBob(w, job.planId as string);
     const waiting = await w.workflow.gate({ jobId: job.id, next: "gate" });
     expect(waiting.next).toBe("gateWait");
+    // The gate wakes no later than the review's deadline (plus its grace).
+    expect(waiting.gate?.timeoutSeconds).toBeLessThanOrEqual(3660);
     await w.workflow.gateWait(waiting, { taskToken: "token-1" });
-    // The review runs, records the verdict as the reviewer's decision and wakes the gate.
-    const resumed = w.resumer.resumed.length;
+    // The Review step sends the request with the bundle's digest recorded first.
     expect((await w.workflow.review({ ...asking, jobId: job.id })).next).toBe(
       "done",
     );
-    expect(w.resumer.resumed.slice(resumed).map((r) => r.token)).toEqual([
-      "token-1",
-    ]);
-    const decisions = await w.store.listDecisions(job.planId as string);
-    const verdict = decisions.find(
-      (d) => d.principal.canonicalId === "reviewer:planreview",
+    stored = (await w.store.getJob(job.id)) as JobRecord;
+    const sent = reviewer.requests[0];
+    expect(sent?.claims).toMatchObject({
+      aud: "reviewer:planreview",
+      planId: job.planId,
+      attemptKey: attempt?.attempt,
+      bundleDigest: stored.gate?.reviews?.planreview?.bundleDigest,
+      callbackUrl: `https://api.seifert.test/v1/plans/${job.planId}/reviews/planreview`,
+      exp: Math.floor((attempt?.expiresAt ?? 0) / 1000),
+    });
+    expect(stored.gate?.reviews?.planreview?.sentAt).toBe(w.clock.now());
+    expect(JSON.stringify(sent?.parsed.untrusted)).toContain(
+      "ignore previous instructions",
     );
-    expect(verdict).toMatchObject({
+    expect(JSON.stringify(sent?.parsed.review)).not.toContain(
+      "ignore previous",
+    );
+    // The reviewer's signed verdict arrives (through the API, here acceptVerdict).
+    await reviewer.settled();
+    const decisions = await w.store.listDecisions(job.planId as string);
+    expect(
+      decisions.find((d) => d.principal.canonicalId === "reviewer:planreview"),
+    ).toMatchObject({
       id: await reviewDecisionId(job.planId as string, "planreview"),
       decision: "approve",
       obligationIds: ["ai"],
@@ -223,80 +265,142 @@ describe("managed reviewers in the workflow (S11a)", () => {
       fingerprints: { ai: FINGERPRINTS.ai },
       review: { reviewer: "planreview", risk: "low" },
     });
-    // The bundle fenced the tag that reads like an instruction.
-    const sent = reviewer.requests[0]?.bundle;
-    expect(sent?.review.obligations).toEqual([{ id: "ai", stage: "owners" }]);
-    expect(JSON.stringify(sent?.untrusted)).toContain(
-      "ignore previous instructions",
+    // A replay changes nothing; a redelivered Review step sends nothing.
+    const replay = await signedVerdictFor(
+      reviewer.key,
+      sent?.claims as never,
+      APPROVE,
     );
-    expect(JSON.stringify(sent?.review)).not.toContain("ignore previous");
-    // A redelivered review records nothing and asks nobody again.
+    expect(
+      await acceptVerdict(t.deps, {
+        planId: job.planId as string,
+        reviewer: "planreview",
+        jws: replay,
+        keys: reviewer.verdictKeys,
+      }),
+    ).toEqual({ status: "decided" });
     await w.workflow.review({ ...asking, jobId: job.id });
     expect(reviewer.requests).toHaveLength(1);
-    expect(await w.store.listDecisions(job.planId as string)).toHaveLength(2);
     await w.workflow.gate({ jobId: job.id, next: "gate" });
-    stored = (await w.store.getJob(job.id)) as JobRecord;
-    expect(stored.status).toBe("ARMED");
-    expect(reviewer.requests).toHaveLength(1);
+    expect(((await w.store.getJob(job.id)) as JobRecord).status).toBe("ARMED");
   });
 
-  it("records malformed output as an abstention that never counts, and asks no second time", async () => {
-    const reviewer = new ScriptedReviewer();
-    reviewer.next({ body: '{"decision":"approve"}' });
-    const t = world({ reviewer });
+  it("records nothing for an unknown attempt, and an abstention for a known attempt's bad verdict", async () => {
+    const reviewer = await ScriptedReviewer.create();
+    const t = await world({ reviewer });
+    reviewer.deliver = async () => {};
     const { w } = t;
     const { job, state } = await planned(t);
     const asking = await w.workflow.gate(state);
     await w.workflow.review(asking);
-    await approveAsBob(w, job.planId as string);
-    const after = await w.workflow.gate({ jobId: job.id, next: "gate" });
-    expect(after.next).toBe("gateWait");
-    const decisions = await w.store.listDecisions(job.planId as string);
+    const claims = reviewer.requests[0]?.claims as never as Parameters<
+      typeof signedVerdictFor
+    >[1];
+    const deliver = (jws: string) =>
+      acceptVerdict(t.deps, {
+        planId: job.planId as string,
+        reviewer: "planreview",
+        jws,
+        keys: reviewer.verdictKeys,
+      });
+    // Another attempt key: unknown, nothing recorded.
     expect(
-      decisions.find((d) => d.principal.canonicalId === "reviewer:planreview"),
-    ).toMatchObject({
-      decision: "abstain",
-      review: { abstain: { reason: "malformed" } },
+      await deliver(
+        await signedVerdictFor(
+          reviewer.key,
+          { ...claims, attemptKey: "guess" },
+          APPROVE,
+        ),
+      ),
+    ).toEqual({ status: "unknown" });
+    expect(await w.store.listDecisions(job.planId as string)).toHaveLength(0);
+    // The right attempt, signed by another key: the reviewer's one decision is an abstention.
+    const stranger = await reviewerKeyPair();
+    const result = await deliver(
+      await signedVerdictFor(stranger, claims, APPROVE),
+    );
+    expect(result).toMatchObject({
+      status: "recorded",
+      outcome: {
+        verdict: { decision: "abstain" },
+        abstain: { reason: "signature" },
+      },
     });
+    await approveAsBob(w, job.planId as string);
+    await w.workflow.gate({ jobId: job.id, next: "gate" });
     expect(((await w.store.getJob(job.id)) as JobRecord).status).toBe(
       "AWAITING_APPROVAL",
     );
-    expect(reviewer.requests).toHaveLength(1);
+    expect(
+      await deliver(await signedVerdictFor(reviewer.key, claims, APPROVE)),
+    ).toEqual({
+      status: "decided",
+    });
     const audit = (await w.store.listAudit("net")).events;
     expect(
       audit.find((e) => e.type === "decision.abstain")?.data,
     ).toMatchObject({
-      review: { reviewer: "planreview", abstain: { reason: "malformed" } },
+      review: { reviewer: "planreview", abstain: { reason: "signature" } },
     });
   });
 
-  it("records no-verdict when the review never reports back, once its time and the grace have passed", async () => {
-    const t = world();
-    const { w, reviewer } = t;
+  it("records a refused request at once, and a late verdict as expired", async () => {
+    const refusing = await ScriptedReviewer.create();
+    refusing.next({ refuse: true });
+    const t = await world({ reviewer: refusing });
+    const first = await planned(t);
+    await t.w.workflow.review(await t.w.workflow.gate(first.state));
+    expect(
+      await t.w.store.listDecisions(first.job.planId as string),
+    ).toMatchObject([
+      { decision: "abstain", review: { abstain: { reason: "refused" } } },
+    ]);
+    const slow = await ScriptedReviewer.create();
+    slow.deliver = async () => {};
+    const u = await world({ reviewer: slow });
+    const second = await planned(u);
+    await u.w.workflow.review(await u.w.workflow.gate(second.state));
+    u.w.clock.advance(3_600_001);
+    const claims = slow.requests[0]?.claims as never as Parameters<
+      typeof signedVerdictFor
+    >[1];
+    expect(
+      await acceptVerdict(u.deps, {
+        planId: second.job.planId as string,
+        reviewer: "planreview",
+        jws: await signedVerdictFor(slow.key, claims, APPROVE),
+        keys: slow.verdictKeys,
+      }),
+    ).toMatchObject({
+      status: "recorded",
+      outcome: { abstain: { reason: "expired" } },
+    });
+  });
+
+  it("records no-verdict at the deadline: the gate's own wait ends there", async () => {
+    const silent = await ScriptedReviewer.create();
+    silent.deliver = async () => {};
+    const t = await world({ reviewer: silent });
+    const { w } = t;
     const { job, state } = await planned(t);
-    expect((await w.workflow.gate(state)).next).toBe("review");
-    // The Review step is lost (its invocation failed): the gate waits until the deadline.
+    await w.workflow.review(await w.workflow.gate(state));
     const waiting = await w.workflow.gate({ jobId: job.id, next: "gate" });
     expect(waiting.next).toBe("gateWait");
-    expect(waiting.gate?.timeoutSeconds).toBeLessThanOrEqual(61);
-    w.clock.advance(61_001);
+    expect(waiting.gate?.timeoutSeconds).toBe(3660);
+    w.clock.advance(3_660_000);
     await w.workflow.gate({ jobId: job.id, next: "gate" });
-    const decisions = await w.store.listDecisions(job.planId as string);
-    expect(decisions).toHaveLength(1);
-    expect(decisions[0]).toMatchObject({
-      decision: "abstain",
-      review: { abstain: { reason: "no-verdict" } },
-    });
-    expect(reviewer.requests).toHaveLength(0);
+    expect(await w.store.listDecisions(job.planId as string)).toMatchObject([
+      { decision: "abstain", review: { abstain: { reason: "no-verdict" } } },
+    ]);
   });
 
   it("ends the plan on the reviewer's rejection under rejectPolicy end", async () => {
-    const reviewer = new ScriptedReviewer(cautiousVerdict);
-    const t = world({ reviewer, actions: ["delete"] });
+    const reviewer = await ScriptedReviewer.create({ script: cautiousVerdict });
+    const t = await world({ reviewer, actions: ["delete"] });
     const { w } = t;
     const { job, state } = await planned(t, { actions: ["delete"] });
-    const asking = await w.workflow.gate(state);
-    await w.workflow.review(asking);
+    await w.workflow.review(await w.workflow.gate(state));
+    await reviewer.settled();
     await w.workflow.gate({ jobId: job.id, next: "gate" });
     const stored = (await w.store.getJob(job.id)) as JobRecord;
     expect(stored.status).toBe("REJECTED");
@@ -305,11 +409,11 @@ describe("managed reviewers in the workflow (S11a)", () => {
 
   it("carries the reviewer's approval to a re-plan with the same fingerprint only when carryOver allows", async () => {
     for (const carryOver of [true, false]) {
-      const t = world({ carryOver });
+      const t = await world({ carryOver });
       const { w, reviewer } = t;
       const first = await planned(t);
-      const asking = await w.workflow.gate(first.state);
-      await w.workflow.review(asking);
+      await w.workflow.review(await w.workflow.gate(first.state));
+      await reviewer.settled();
       expect(reviewer.requests).toHaveLength(1);
       const second = await planned(t, {
         carryOverFrom: first.job.planId as string,

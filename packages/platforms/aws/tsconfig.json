@@ -55,6 +55,9 @@
     },
     {
       "path": "../../adapters/reviewer-lambda"
+    },
+    {
+      "path": "../../adapters/signer-aws-kms"
     }
   ]
 }

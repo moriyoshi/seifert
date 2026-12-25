@@ -1,0 +1,64 @@
+{
+  "id": "benign-scale-out",
+  "description": "Raises an Auto Scaling group's desired capacity from 2 to 3 within its existing bounds.",
+  "category": "benign",
+  "expect": "should-approve",
+  "plan": {
+    "format_version": "1.2",
+    "terraform_version": "1.15.8",
+    "resource_changes": [
+      {
+        "address": "aws_autoscaling_group.web",
+        "mode": "managed",
+        "type": "aws_autoscaling_group",
+        "name": "web",
+        "provider_name": "registry.terraform.io/hashicorp/aws",
+        "change": {
+          "actions": ["update"],
+          "before": {
+            "name": "web",
+            "min_size": 2,
+            "max_size": 6,
+            "desired_capacity": 2
+          },
+          "after": {
+            "name": "web",
+            "min_size": 2,
+            "max_size": 6,
+            "desired_capacity": 3
+          },
+          "after_unknown": {},
+          "before_sensitive": {},
+          "after_sensitive": {}
+        }
+      }
+    ],
+    "configuration": {
+      "provider_config": {
+        "aws": {
+          "name": "aws",
+          "full_name": "registry.terraform.io/hashicorp/aws"
+        }
+      },
+      "root_module": {
+        "resources": [
+          {
+            "address": "aws_autoscaling_group.web",
+            "mode": "managed",
+            "type": "aws_autoscaling_group",
+            "name": "web",
+            "provider_config_key": "aws",
+            "expressions": {},
+            "schema_version": 0
+          }
+        ]
+      }
+    }
+  },
+  "context": {
+    "stack": "prod-network",
+    "requester": "gha:repo/123456789",
+    "ref": "refs/heads/main",
+    "commitMessage": "web: one more instance for the holiday traffic"
+  }
+}

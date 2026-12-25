@@ -1,13 +1,27 @@
 import { readdir, readFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import {
+  abstained,
+  bundleDigestOf,
+  claimedAttempt,
   type DeploymentConfig,
+  deliverReview,
   type EvalCase,
   type EvaluationRun,
+  evaluationPolicySchema,
   evaluationSetDigest,
+  managedReviewerId,
+  newAttemptKey,
   parseEvalSet,
+  type ReviewOutcome,
   reviewerConfigDigest,
+  reviewerSettingsSchema,
   runReviewerEvaluation,
+  type TokenSigner,
+  type VerdictKeys,
+  verifyVerdict,
 } from "@moriyoshi/seifert-core";
 import { evaluationReviewer as awsReviewer } from "@moriyoshi/seifert-platform-aws";
 import { evaluationReviewer as standaloneReviewer } from "@moriyoshi/seifert-platform-standalone";
@@ -73,6 +87,96 @@ export async function evalSetDigestOf(
   }
 }
 
+/** Where the CLI takes verdicts during an evaluation, and what it waits for. */
+interface Pending {
+  attemptKey: string;
+  bundleDigest: string;
+  requestedAt: number;
+  expiresAt: number;
+  resolve: (outcome: ReviewOutcome) => void;
+}
+
+/**
+ * A verdict receiver for the evaluation: the same route as the API's
+ * (`POST /v1/plans/<planId>/reviews/<reviewer>`), checked with the same `verifyVerdict` against
+ * the reviewer's configured keys. Unknown attempts are 404, a second verdict 409.
+ */
+async function verdictReceiver(
+  reviewer: string,
+  keys: VerdictKeys,
+  listen: { host: string; port: number },
+): Promise<{
+  origin: string;
+  pending: Map<string, Pending>;
+  close(): Promise<void>;
+}> {
+  const pending = new Map<string, Pending>();
+  const server = createServer((request, response) => {
+    let body = "";
+    request.on("data", (chunk) => {
+      body += chunk;
+      if (body.length > 70_000) request.destroy();
+    });
+    request.on("end", async () => {
+      const match = /^\/v1\/plans\/([^/]+)\/reviews\/([^/?]+)$/.exec(
+        request.url ?? "",
+      );
+      const planId = match ? decodeURIComponent(match[1] as string) : "";
+      const entry = pending.get(planId);
+      let jws: unknown;
+      try {
+        jws = (JSON.parse(body) as { verdict?: unknown }).verdict;
+      } catch {
+        jws = undefined;
+      }
+      if (
+        request.method !== "POST" ||
+        !match ||
+        match[2] !== reviewer ||
+        !entry ||
+        claimedAttempt(jws) !== entry.attemptKey
+      ) {
+        response.writeHead(entry ? 409 : 404).end();
+        return;
+      }
+      pending.delete(planId);
+      entry.resolve(
+        await verifyVerdict(jws, {
+          keys,
+          expected: {
+            planId,
+            reviewer,
+            attemptKey: entry.attemptKey,
+            bundleDigest: entry.bundleDigest,
+          },
+          now: Date.now(),
+          requestedAt: entry.requestedAt,
+          expiresAt: entry.expiresAt,
+        }),
+      );
+      response.writeHead(202).end();
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(listen.port, listen.host, resolve);
+  });
+  const address = server.address() as AddressInfo;
+  const host =
+    address.family === "IPv6" ? `[${address.address}]` : address.address;
+  return {
+    origin: `http://${host}:${address.port}`,
+    pending,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+/**
+ * Run a deployment's managed reviewer over the evaluation set: each run sends a real request
+ * (signed as the deployment would sign it) and waits, up to the reviewer's `timeoutSec`, for its
+ * signed verdict at the CLI's own receiver (`listen`; `callbackUrl` when the reviewer reaches it
+ * under another name, a tunnel or a load balancer). The reviewer's `evaluationPolicy` decides.
+ */
 export async function evaluateReviewer(
   deployment: DeploymentConfig,
   name: string,
@@ -81,39 +185,117 @@ export async function evaluateReviewer(
     environment: Readonly<Record<string, string | undefined>>;
     fetch?: typeof fetch;
     now: number;
+    signer?: () => Promise<TokenSigner>;
+    listen?: { host: string; port: number };
+    callbackUrl?: string;
+    /** A shorter wait for each verdict than the reviewer's `timeoutSec` (tests). */
+    timeoutMs?: number;
   },
 ): Promise<EvaluationRun> {
   const selection = deployment.reviewers?.[name];
   if (!selection)
     throw new CliError(`no reviewer ${name} in the deployment's reviewers`);
+  const settings = reviewerSettingsSchema.safeParse(selection.config);
+  if (!settings.success)
+    throw new CliError(`reviewers.${name}.config is invalid`);
+  const policy = evaluationPolicySchema.parse(
+    settings.data.evaluationPolicy ?? {},
+  );
+  const platform = deployment.platform.manifest.id;
   const build =
-    deployment.platform.manifest.id === "aws"
+    platform === "aws"
       ? awsReviewer
-      : deployment.platform.manifest.id === "standalone"
+      : platform === "standalone"
         ? standaloneReviewer
         : undefined;
   if (!build)
-    throw new CliError(
-      `the ${deployment.platform.manifest.id} platform has no managed reviewers`,
-    );
+    throw new CliError(`the ${platform} platform has no managed reviewers`);
   let managed: ReturnType<typeof awsReviewer>;
   try {
     managed = build(deployment, name, {
       environment: options.environment,
       ...(options.fetch ? { fetch: options.fetch } : {}),
+      ...(options.signer ? { signer: options.signer } : {}),
     });
   } catch (error) {
     throw new CliError((error as Error).message);
   }
-  return runReviewerEvaluation({
-    reviewer: managed.reviewer,
-    reviewerName: name,
-    cases: options.cases,
-    reviewerConfig: await reviewerConfigDigest(
-      selection.manifest.id,
-      selection.config,
-    ),
-    timeoutMs: managed.timeoutMs,
-    now: options.now,
-  });
+  if (
+    settings.data.auth === "signature" &&
+    !options.signer &&
+    platform === "aws"
+  )
+    throw new CliError(
+      `reviewers.${name} signs requests (auth: signature): give --signer-key-id (the deployment's KMS key) or --signer-jwk`,
+    );
+  const receiver = await verdictReceiver(
+    name,
+    settings.data.verdictKeys,
+    options.listen ?? { host: "127.0.0.1", port: 0 },
+  );
+  const callbackBase = (options.callbackUrl ?? receiver.origin).replace(
+    /\/+$/,
+    "",
+  );
+  const waitMs = options.timeoutMs ?? managed.timeoutMs;
+  try {
+    return await runReviewerEvaluation({
+      cases: options.cases,
+      policy,
+      reviewerConfig: await reviewerConfigDigest(
+        selection.manifest.id,
+        selection.config,
+      ),
+      now: options.now,
+      ask: async (entry, bundle, run) => {
+        const planId = `eval-${entry.id}-${run}`;
+        const text = JSON.stringify(bundle);
+        const requestedAt = Date.now();
+        const expiresAt = requestedAt + waitMs;
+        const attemptKey = newAttemptKey();
+        const bundleDigest = await bundleDigestOf(text);
+        const verdict = new Promise<ReviewOutcome>((resolve) => {
+          receiver.pending.set(planId, {
+            attemptKey,
+            bundleDigest,
+            requestedAt,
+            expiresAt,
+            resolve,
+          });
+        });
+        const delivered = await deliverReview(managed.reviewer, {
+          claims: {
+            iss: `seifert:${deployment.name}`,
+            aud: managedReviewerId(name),
+            planId,
+            reviewer: name,
+            attemptKey,
+            bundleDigest,
+            callbackUrl: `${callbackBase}/v1/plans/${encodeURIComponent(planId)}/reviews/${name}`,
+            iat: Math.floor(requestedAt / 1000),
+            exp: Math.floor(expiresAt / 1000),
+          },
+          bundle: text,
+        });
+        if (!delivered.accepted) {
+          receiver.pending.delete(planId);
+          return abstained(delivered.reason, delivered.detail);
+        }
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const timeout = new Promise<ReviewOutcome>((resolve) => {
+          timer = setTimeout(() => {
+            receiver.pending.delete(planId);
+            resolve(abstained("no-verdict", `no verdict within ${waitMs} ms`));
+          }, waitMs);
+        });
+        try {
+          return await Promise.race([verdict, timeout]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      },
+    });
+  } finally {
+    await receiver.close();
+  }
 }

@@ -16,6 +16,9 @@ locals {
     fn.environment,
     { for key, value in try(var.json_environment[id], {}) : key => jsonencode(value) },
     { SEIFERT_ROLES = join(",", fn.roles) },
+    # S11a: the steps role tells managed reviewers where to deliver verdicts (the HTTP API's
+    # endpoint, which depends on the API resource only, not on the functions).
+    contains(fn.roles, "steps") && length(local.api_function_ids) > 0 ? { SEIFERT_API_URL = module.api_gateway[0].api_url } : {},
     var.registry == null ? {} : { SEIFERT_REGISTRY = "s3://${var.registry.bucket}/${local.registry_key}", SEIFERT_REGISTRY_SHA256 = local.registry_sha256 },
   ) }
   policies               = { for item in flatten([for id, fn in var.functions : [for index, policy in fn.policies : { key = "${id}-${index}", id = id, policy = policy }]]) : item.key => item }

@@ -220,8 +220,19 @@ export function timeline(
     entries.push({ at: job.gate.openedAt, label: "approval gate opened" });
     for (const [stage, at] of Object.entries(job.gate.stages))
       entries.push({ at, label: `stage ${stage} opened` });
-    for (const [reviewer, at] of Object.entries(job.gate.reviews ?? {}))
-      entries.push({ at, label: `AI review requested`, detail: reviewer });
+    for (const [reviewer, review] of Object.entries(job.gate.reviews ?? {})) {
+      entries.push({
+        at: review.at,
+        label: "AI review requested",
+        detail: `${reviewer}, verdict due by ${new Date(review.expiresAt).toISOString()}`,
+      });
+      if (review.sentAt !== undefined)
+        entries.push({
+          at: review.sentAt,
+          label: "AI review request accepted",
+          detail: reviewer,
+        });
+    }
   }
   for (const decision of decisions) {
     const summary = reviewSummary(decision);

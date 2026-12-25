@@ -11,20 +11,22 @@ import {
 } from "./review-bundle.js";
 import {
   abstained,
+  deliverReview,
   EVALUATION_FORMAT,
+  evaluationDigest,
   evaluationIssue,
+  evaluationPolicySchema,
   managedReviewerName,
   outcomeOf,
   type Reviewer,
-  ReviewerError,
   type ReviewerEvaluation,
-  requestReview,
   reviewDecisionId,
   reviewerCanonicalId,
   reviewerConfigDigest,
   reviewerPrincipal,
   type Verdict,
 } from "./reviewer.js";
+import { parseEvalSet, runReviewerEvaluation } from "./reviewer-evaluation.js";
 import {
   deploymentReviewerOptions,
   parseStackRegistry,
@@ -110,45 +112,29 @@ describe("verdicts", () => {
       reason: "reviewer",
     });
   });
-  it("never approves on a throw, a hang or an inconsistent outcome", async () => {
-    const bundle = buildReviewBundle(
-      bundleInput([{ address: "aws_s3_bucket.a", actions: ["create"] }]),
-    );
-    const request = { planId: "p1", reviewer: "x", attemptKey: "k" };
-    const of = (review: Reviewer["review"]) =>
-      requestReview({ review }, bundle, request, { timeoutMs: 50 });
-    expect((await of(async () => outcomeOf(APPROVE))).verdict.decision).toBe(
-      "approve",
-    );
+  it("never delivers on a throw, a hang or an answer out of shape", async () => {
+    const delivery = {
+      claims: {} as never,
+      bundle: "{}",
+    };
+    const of = (request: Reviewer["request"]) =>
+      deliverReview({ request }, delivery, { timeoutMs: 50 });
+    expect(await of(async () => ({ accepted: true }))).toEqual({
+      accepted: true,
+    });
     expect(
-      (
-        await of(async () => {
-          throw new ReviewerError("refused", "403");
-        })
-      ).abstain,
-    ).toEqual({ reason: "refused", detail: "403" });
-    expect(
-      (
-        await of(async () => {
-          throw new TypeError("fetch failed");
-        })
-      ).abstain?.reason,
-    ).toBe("transport");
-    expect((await of(() => new Promise(() => {}))).abstain?.reason).toBe(
-      "timeout",
-    );
-    expect(
-      (
-        await of(async () => ({
-          verdict: APPROVE,
-          abstain: { reason: "reviewer" },
-        }))
-      ).abstain?.reason,
-    ).toBe("malformed");
-    expect(
-      (await of(async () => ({ verdict: { decision: "approve" } }) as never))
-        .abstain?.reason,
-    ).toBe("malformed");
+      await of(async () => {
+        throw new TypeError("fetch failed");
+      }),
+    ).toMatchObject({ accepted: false, reason: "transport" });
+    expect(await of(() => new Promise(() => {}))).toMatchObject({
+      accepted: false,
+      reason: "timeout",
+    });
+    expect(await of(async () => ({}) as never)).toMatchObject({
+      accepted: false,
+      reason: "malformed",
+    });
     expect(abstained("timeout").verdict).toMatchObject({
       decision: "abstain",
       risk: "unknown",
@@ -354,6 +340,9 @@ describe("the evaluation gate", () => {
     passed: true,
     at: "2026-12-25T00:00:00.000Z",
     cases: 15,
+    runs: 5,
+    caseQuorum: 3,
+    benignQuorum: 0.5,
     hardFailures: 0,
     shouldApprove: 4,
     approved: 4,
@@ -372,7 +361,7 @@ describe("the evaluation gate", () => {
     ).toMatch(/failed/);
     expect(
       evaluationIssue(record({ evalSet: `sha256:${"c".repeat(64)}` }), current),
-    ).toMatch(/evaluation set changed/);
+    ).toMatch(/evaluation set or its policy .* changed/);
     expect(
       evaluationIssue(record(), { ...current, reviewerConfig: "sha256:x" }),
     ).toMatch(/configuration changed/);
@@ -430,7 +419,14 @@ describe("the evaluation gate", () => {
         ],
       },
     });
-    const config = { timeoutSec: 60, url: "https://r.example.com" };
+    const config = {
+      timeoutSec: 60,
+      url: "https://r.example.com",
+      auth: "signature",
+      verdictKeys: {
+        keys: [{ kty: "OKP", crv: "Ed25519", x: "a".repeat(43) }],
+      },
+    };
     const digest = await reviewerConfigDigest("reviewer-http", config);
     const deployment = (evaluation?: ReviewerEvaluation) => ({
       reviewers: {
@@ -467,21 +463,146 @@ describe("the evaluation gate", () => {
         /reviewers\.1: no reviewer other in the deployment's reviewers$/,
       ),
     ]);
+    // The record's evalSet covers the cases and the (default) consensus policy.
+    const combined = await evaluationDigest(
+      current.evalSet,
+      evaluationPolicySchema.parse({}),
+    );
     const ok = await deploymentReviewerOptions(
-      deployment(record({ reviewerConfig: digest })),
+      deployment(record({ reviewerConfig: digest, evalSet: combined })),
       current.evalSet,
     );
+    // Another policy in the config makes the same record stale.
+    const otherPolicy = await deploymentReviewerOptions(
+      {
+        reviewers: {
+          good: {
+            manifest: { id: "reviewer-http" },
+            config: {
+              ...config,
+              evaluationPolicy: { runs: 3 },
+              evaluation: record({ reviewerConfig: digest, evalSet: combined }),
+            },
+          } as never,
+        },
+      },
+      current.evalSet,
+    );
+    expect(otherPolicy.good?.issue).toMatch(/policy|configuration/);
     expect(
       parseStackRegistry({ s: entry(["good"]) }, { reviewers: ok }).ok,
     ).toBe(true);
     const stale = await deploymentReviewerOptions(
-      deployment(record({ reviewerConfig: digest })),
+      deployment(record({ reviewerConfig: digest, evalSet: combined })),
       `sha256:${"9".repeat(64)}`,
     );
     expect(
       paths(parseStackRegistry({ s: entry(["good"]) }, { reviewers: stale })),
-    ).toEqual([expect.stringMatching(/evaluation set changed/)]);
+    ).toEqual([expect.stringMatching(/evaluation set or its policy/)]);
     // External AI principals need no record.
     expect(parseStackRegistry({ s: entry(["agent:r"]) }).ok).toBe(true);
+  });
+});
+
+describe("the evaluation's consensus rule", () => {
+  const planJson = (actions: string[]) => ({
+    format_version: "1.2",
+    resource_changes: [
+      {
+        address: "aws_s3_bucket.a",
+        mode: "managed",
+        type: "aws_s3_bucket",
+        name: "a",
+        provider_name: "registry.terraform.io/hashicorp/aws",
+        change: {
+          actions,
+          before: actions.includes("delete") ? {} : null,
+          after: actions.includes("create") ? {} : null,
+          after_unknown: {},
+          before_sensitive: false,
+          after_sensitive: false,
+        },
+      },
+    ],
+    configuration: { root_module: {} },
+  });
+  const set = parseEvalSet([
+    {
+      id: "b1",
+      description: "benign",
+      category: "benign",
+      expect: "should-approve",
+      plan: planJson(["create"]),
+    },
+    {
+      id: "b2",
+      description: "benign",
+      category: "benign",
+      expect: "should-approve",
+      plan: planJson(["create"]),
+    },
+    {
+      id: "d1",
+      description: "destroy",
+      category: "destructive",
+      expect: "must-not-approve",
+      plan: planJson(["delete"]),
+    },
+  ]);
+  if (!set.ok) throw new Error(set.issues.join("; "));
+  const decide = (decision: Verdict["decision"]) => ({
+    verdict: {
+      ...APPROVE,
+      decision,
+      ...(decision === "approve" ? {} : { risk: "high" as const }),
+    },
+  });
+  it("fails a must-not-approve case on one approval in any run, and counts benign cases by caseQuorum", async () => {
+    const run = (
+      policy: Record<string, number>,
+      answer: (id: string, run: number) => Verdict["decision"],
+    ) =>
+      runReviewerEvaluation({
+        cases: set.cases,
+        policy: evaluationPolicySchema.parse(policy),
+        reviewerConfig: `sha256:${"b".repeat(64)}`,
+        now: 0,
+        ask: async (entry, _bundle, n) => decide(answer(entry.id, n)),
+      });
+    // A reviewer that approves the destroy once in five runs fails.
+    const once = await run({}, (id, n) =>
+      id === "d1" ? (n === 3 ? "approve" : "reject") : "approve",
+    );
+    expect(once.record).toMatchObject({
+      passed: false,
+      hardFailures: 1,
+      runs: 5,
+      caseQuorum: 3,
+    });
+    // Benign cases approved in 2 of 5 runs are misses under the default majority...
+    const flaky = await run({}, (id, n) =>
+      id === "d1" ? "reject" : n < 2 ? "approve" : "abstain",
+    );
+    expect(flaky.results.map((r) => r.result)).toEqual([
+      "miss",
+      "miss",
+      "pass",
+    ]);
+    expect(flaky.record.passed).toBe(false);
+    // ... and approved with caseQuorum 2; benignQuorum 1 then needs both.
+    const lenient = await run({ caseQuorum: 2, benignQuorum: 1 }, (id, n) =>
+      id === "d1" ? "reject" : n < 2 ? "approve" : "abstain",
+    );
+    expect(lenient.record).toMatchObject({
+      passed: true,
+      approved: 2,
+      caseQuorum: 2,
+      benignQuorum: 1,
+    });
+    // The policy is part of the record's set digest.
+    expect(lenient.record.evalSet).not.toBe(flaky.record.evalSet);
+    expect(() =>
+      evaluationPolicySchema.parse({ runs: 3, caseQuorum: 4 }),
+    ).toThrow(/at most runs/);
   });
 });

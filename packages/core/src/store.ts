@@ -131,8 +131,23 @@ export interface GateRecord {
   token?: string;
   /** Carry-over links were recorded (once, when the gate opened). */
   linked?: boolean;
-  /** Managed reviews requested (S11a): each reviewer's name and when it was asked. */
-  reviews?: Record<string, number>;
+  /** Managed reviews requested (S11a), by reviewer. */
+  reviews?: Record<string, ReviewAttempt>;
+}
+
+/**
+ * One managed review's attempt (S11a). `attempt` is the secret that identifies it (never shown in
+ * views); `bundleDigest` is set before the request is sent, so a verdict can be checked against it.
+ */
+export interface ReviewAttempt {
+  /** When the gate asked (epoch ms). */
+  at: number;
+  attempt: string;
+  /** The verdict is due by then (epoch ms). */
+  expiresAt: number;
+  bundleDigest?: string;
+  /** When the reviewer accepted the request. */
+  sentAt?: number;
 }
 
 /** `ExecutorHandle` (`executor.ts`) as the store keeps it. */

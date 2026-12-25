@@ -1,9 +1,15 @@
-import { bytesToBase64, env, type ReviewBundle } from "@moriyoshi/seifert-core";
 import {
-  APPROVE,
+  createJwkTokenSigner,
+  env,
+  generateSeifertKeyPair,
+  type RequestAuth,
+} from "@moriyoshi/seifert-core";
+import {
   type BackendAnswer,
+  reviewerKeyPair,
   runReviewerContract,
   sampleBundle,
+  sampleClaims,
 } from "@moriyoshi/seifert-testing";
 import { describe, expect, it } from "vitest";
 import {
@@ -12,46 +18,23 @@ import {
   infra,
   manifest,
   reviewerUrlIssue,
-  signature,
-  signedPayload,
 } from "./index.js";
 
-const KEY = new Uint8Array(32).fill(7);
 const URL_ = "https://reviewer.example.com/review";
+const HMAC_KEY = new Uint8Array(32).fill(7);
+const verdictKeys = (await reviewerKeyPair()).verdictKeys;
 
-/** An endpoint that checks the signature and answers as the test scripts it. */
+/** An endpoint that answers as the test scripts it and keeps every body. */
 function fakeEndpoint() {
   const queue: BackendAnswer[] = [];
-  const received: {
-    attemptKey: string;
-    planId: string;
-    reviewer: string;
-    format: string;
-  }[] = [];
+  const received: string[] = [];
   const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     expect(String(input)).toBe(URL_);
     expect(init?.redirect).toBe("error");
-    const headers = new Headers(init?.headers);
     const body = String(init?.body);
-    const timestamp = Number(headers.get("x-seifert-timestamp"));
-    const key = headers.get("idempotency-key") as string;
-    expect(headers.get("x-seifert-signature")).toBe(
-      await signature(KEY, signedPayload(timestamp, key, body)),
-    );
-    const parsed = JSON.parse(body) as {
-      planId: string;
-      reviewer: string;
-      attemptKey: string;
-      bundle: ReviewBundle;
-    };
-    expect(parsed.attemptKey).toBe(key);
-    received.push({
-      attemptKey: parsed.attemptKey,
-      planId: parsed.planId,
-      reviewer: parsed.reviewer,
-      format: parsed.bundle.format,
-    });
-    const answer = queue.shift() ?? { verdict: APPROVE };
+    const headers = new Headers(init?.headers);
+    expect(headers.get("idempotency-key")).toBeTruthy();
+    const answer = queue.shift() ?? { accept: true };
     if ("hang" in answer)
       return new Promise<Response>((_resolve, reject) =>
         init?.signal?.addEventListener("abort", () =>
@@ -59,93 +42,126 @@ function fakeEndpoint() {
         ),
       );
     if ("unreachable" in answer) throw new TypeError("fetch failed");
+    received.push(body);
     if ("refuse" in answer) return new Response("no", { status: 403 });
-    return new Response(
-      "body" in answer ? answer.body : JSON.stringify(answer.verdict),
-      { status: 200, headers: { "content-type": "application/json" } },
-    );
+    if ("unexpected" in answer)
+      return new Response("{}", {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    return new Response(null, { status: 202 });
   }) as typeof globalThis.fetch;
   return { fetch, queue, received };
 }
 
-runReviewerContract("reviewer-http", () => {
+async function signatureAuth(): Promise<{
+  auth: RequestAuth;
+  jwks: { keys: never[] };
+}> {
+  const pair = await generateSeifertKeyPair();
+  return {
+    auth: {
+      kind: "signature",
+      signer: await createJwkTokenSigner(pair.privateJwk),
+    },
+    jwks: pair.publicJwks as never,
+  };
+}
+
+runReviewerContract("reviewer-http (auth: signature)", async () => {
+  const endpoint = fakeEndpoint();
+  const { auth, jwks } = await signatureAuth();
+  return {
+    reviewer: create({ url: URL_ }, { auth, fetch: endpoint.fetch }),
+    next: (answer) => endpoint.queue.push(answer),
+    received: async () => endpoint.received,
+    trust: { jwks },
+  };
+});
+
+runReviewerContract("reviewer-http (auth: hmac)", () => {
   const endpoint = fakeEndpoint();
   return {
     reviewer: create(
-      { url: URL_, key: bytesToBase64(KEY) },
-      { fetch: endpoint.fetch, now: () => 1_766_000_000_000 },
+      { url: URL_ },
+      { auth: { kind: "hmac", key: HMAC_KEY }, fetch: endpoint.fetch },
     ),
     next: (answer) => endpoint.queue.push(answer),
     received: async () => endpoint.received,
+    trust: { hmacKey: HMAC_KEY },
   };
 });
 
 describe("reviewer-http", () => {
-  it("accepts https and loopback http only, and one key source", () => {
+  const base = { url: URL_, verdictKeys };
+  it("accepts https and loopback http only, needs auth, and one key source exactly for hmac", () => {
     expect(reviewerUrlIssue(URL_)).toBeUndefined();
     expect(reviewerUrlIssue("http://127.0.0.1:9/r")).toBeUndefined();
     expect(reviewerUrlIssue("http://reviewer.example.com/")).toMatch(/https/);
     expect(reviewerUrlIssue("https://u:p@reviewer.example.com/")).toMatch(
       /credentials/,
     );
-    expect(() => httpReviewer({ url: URL_ })).toThrow(/exactly one HMAC key/);
+    expect(() => httpReviewer({ ...base } as never)).toThrow(/auth/);
+    expect(() => httpReviewer({ ...base, auth: "hmac" })).toThrow(
+      /exactly one key source/,
+    );
     expect(() =>
       httpReviewer({
-        url: URL_,
+        ...base,
+        auth: "hmac",
         keySecretArn:
           "arn:aws:secretsmanager:ap-northeast-1:111111111111:secret:r-AbCdEf",
         key: env("K"),
       }),
     ).toThrow(/exactly one/);
     expect(() =>
-      create({ url: URL_, key: bytesToBase64(KEY.slice(0, 16)) }),
+      httpReviewer({ ...base, auth: "signature", key: env("K") }),
+    ).toThrow(/signer: no HMAC key/);
+    expect(() =>
+      httpReviewer({ url: URL_, auth: "signature" } as never),
+    ).toThrow(/verdictKeys/);
+    expect(httpReviewer({ ...base, auth: "signature" }).config).toMatchObject({
+      timeoutSec: 3600,
+    });
+    expect(() =>
+      httpReviewer({ ...base, auth: "signature", timeoutSec: 3601 }),
+    ).toThrow();
+    expect(() =>
+      create(
+        { url: URL_ },
+        { auth: { kind: "hmac", key: HMAC_KEY.slice(0, 16) } },
+      ),
     ).toThrow(/32 bytes/);
   });
-  it("refuses an answer that is not JSON, too large, or redirected", async () => {
-    const answers: Response[] = [
-      new Response(JSON.stringify(APPROVE), {
-        headers: { "content-type": "text/plain" },
-      }),
-      new Response("x".repeat(70_000), {
-        headers: { "content-type": "application/json" },
-      }),
-      new Response(null, { status: 302, headers: { location: "https://x" } }),
-      new Response("oops", { status: 503 }),
-    ];
+  it("is refused when a redirect is answered", async () => {
     const reviewer = create(
-      { url: URL_, key: bytesToBase64(KEY) },
-      { fetch: (async () => answers.shift() as Response) as typeof fetch },
+      { url: URL_ },
+      {
+        auth: { kind: "hmac", key: HMAC_KEY },
+        fetch: (async () =>
+          new Response(null, { status: 302 })) as typeof fetch,
+      },
     );
-    const reasons: (string | undefined)[] = [];
-    for (let i = 0; i < 4; i++)
-      reasons.push(
-        (
-          await reviewer.review(sampleBundle(), {
-            planId: "p",
-            reviewer: "r",
-            attemptKey: "k",
-            signal: new AbortController().signal,
-          })
-        ).abstain?.reason,
-      );
-    expect(reasons).toEqual([
-      "malformed",
-      "malformed",
-      "malformed",
-      "transport",
-    ]);
+    const bundle = JSON.stringify(sampleBundle());
+    expect(
+      await reviewer.request({
+        claims: await sampleClaims(bundle),
+        bundle,
+        signal: new AbortController().signal,
+      }),
+    ).toMatchObject({ accepted: false, reason: "malformed" });
   });
-  it("grants the steps role reading the key's secret only, and nothing on the standalone form", () => {
+  it("grants the steps role the key's secret with auth: hmac on aws, and nothing otherwise", () => {
     expect(manifest.kind).toBe("reviewer");
     expect(infra.module.component).toBe("reviewer-http");
     const arn =
       "arn:aws:secretsmanager:ap-northeast-1:111111111111:secret:r-AbCdEf";
-    expect(
-      infra.inputs({ url: URL_, keySecretArn: arn } as never, {} as never),
-    ).toEqual({ key_secret_arn: arn });
-    expect(
-      httpReviewer({ url: "http://127.0.0.1:9/", key: env("K") }).infra
-        .capabilities,
-    ).toEqual({ invoke: { primary: null } });
+    const hmac = httpReviewer({ ...base, auth: "hmac", keySecretArn: arn });
+    expect(hmac.infra.inputs(hmac.config as never, {} as never)).toEqual({
+      key_secret_arn: arn,
+    });
+    const signed = httpReviewer({ ...base, auth: "signature" });
+    expect(signed.infra.capabilities).toEqual({ invoke: { primary: null } });
+    expect(signed.manifest.accessFreeCapabilities).toEqual(["invoke"]);
   });
 });

@@ -71,6 +71,9 @@ describe("the aws platform", () => {
     });
     expect(Object.keys(platform.json_environment.api ?? {}).sort()).toEqual([
       "SEIFERT_ISSUERS",
+      // S11a: the reviewers' verdict keys and the signer's public keys.
+      "SEIFERT_REVIEWER_KEYS",
+      "SEIFERT_SIGNER_JWKS",
       "SEIFERT_SOURCES",
     ]);
     // The workflow (steps) announces events through the example's EventBridge notifier.
@@ -248,12 +251,13 @@ describe("the aws platform", () => {
   });
 
   it("refuses adapters it does not compose, naming the slot", () => {
-    // Two ECS executors would share the runner's binding names (and its job role's name).
+    // Two ECS executors would share the runner's resource names (and its job role's name).
     const v = clone();
     v.executors = { ...v.executors, more: v.executors.ecs as never };
-    expect(validateDeployment(v)).toContainEqual(
+    expect(deploymentIssues(v)).toContainEqual(
       expect.objectContaining({
-        message: expect.stringMatching(/Duplicate binding/),
+        path: "executors.more",
+        message: expect.stringMatching(/runs one executor-ecs executor/),
       }),
     );
     const w = clone();
@@ -292,12 +296,27 @@ describe("the aws platform", () => {
         config: {
           functionArn:
             "arn:aws:lambda:ap-northeast-1:111111111111:function:seifert-example-reviewer:live",
-          timeoutSec: 60,
+          auth: "signature",
+          timeoutSec: 3600,
         },
       },
     });
     expect(platform.json_environment.api).not.toHaveProperty(
       "SEIFERT_REVIEWERS",
+    );
+    // The api checks verdicts against the reviewer's keys and serves the signer's.
+    expect(platform.json_environment.api?.SEIFERT_REVIEWER_KEYS).toEqual({
+      planreview: example.reviewers?.planreview?.config
+        ? (example.reviewers.planreview.config as { verdictKeys: unknown })
+            .verdictKeys
+        : undefined,
+    });
+    expect(platform.json_environment.api?.SEIFERT_SIGNER_JWKS).toBe(
+      "${module.signer.public_jwks}",
+    );
+    // The steps function signs requests: it holds the signer's sign grant.
+    expect(platform.functions.shared?.policies).toContain(
+      `\${module.signer.policies["sign"]["primary"]}`,
     );
     expect(main.module["reviewer-planreview"]).toMatchObject({
       function_arn:
@@ -312,19 +331,21 @@ describe("the aws platform", () => {
       );
   });
 
-  it("refuses a runtime HMAC key, a review the steps function cannot outlive, and other reviewers", async () => {
+  it("refuses a runtime HMAC key, signed requests without a signer, and other reviewers", async () => {
     const { httpReviewer } = await import(
       "@moriyoshi/seifert-reviewer-http/deployment"
     );
     const { env } = await import("@moriyoshi/seifert-core");
+    const planreview = example.reviewers?.planreview;
+    if (!planreview) throw new Error("the example names planreview");
+    const keys = (planreview.config as { verdictKeys: never }).verdictKeys;
     const v = clone();
     v.reviewers = {
-      local: httpReviewer({ url: "https://r.example.com/", key: env("K") }),
-      slow: httpReviewer({
+      local: httpReviewer({
         url: "https://r.example.com/",
-        keySecretArn:
-          "arn:aws:secretsmanager:ap-northeast-1:111111111111:secret:k-AbCdEf",
-        timeoutSec: 100,
+        auth: "hmac",
+        key: env("K"),
+        verdictKeys: keys,
       }),
       odd: {
         ...(example.reviewers?.planreview as never as Record<string, never>),
@@ -339,24 +360,15 @@ describe("the aws platform", () => {
     };
     const paths = deploymentIssues(v).map((i) => i.path);
     expect(paths).toEqual(
-      expect.arrayContaining([
-        "reviewers.local.config.key",
-        "reviewers.slow.config.timeoutSec",
-        "reviewers.odd",
-      ]),
+      expect.arrayContaining(["reviewers.local.config.key", "reviewers.odd"]),
     );
-    const config = v.platform.config as Record<string, unknown>;
-    const longer = {
-      ...v,
-      reviewers: { slow: v.reviewers.slow as never },
-      platform: {
-        ...v.platform,
-        config: { ...config, settings: { steps: { timeoutSec: 300 } } },
-      },
-    };
-    expect(deploymentIssues(longer).map((i) => i.path)).not.toContain(
-      "reviewers.slow.config.timeoutSec",
-    );
+    const { signer: _s, ...unsigned } = clone();
+    expect(deploymentIssues(unsigned as DeploymentConfig)).toContainEqual({
+      path: "reviewers.planreview.config.auth",
+      message: expect.stringMatching(
+        /needs the deployment's signer|deployment's signer/,
+      ),
+    });
   });
 
   it("runs one executor of each adapter", () => {

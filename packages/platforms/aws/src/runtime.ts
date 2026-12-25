@@ -11,6 +11,7 @@ import {
 import { create as s3Blob } from "@moriyoshi/seifert-blob-s3";
 import {
   AuditExporter,
+  base64ToBytes,
   type Clock,
   CredentialVerificationError,
   type CredentialVerifier,
@@ -23,6 +24,7 @@ import {
   parseAuthSettings,
   parseStackRegistry,
   type RegistrySourceOptions,
+  type RequestAuth,
   type Reviewer,
   randomIds,
   Scheduler,
@@ -30,6 +32,8 @@ import {
   type Source,
   type StackRegistry,
   systemClock,
+  type TokenSigner,
+  verdictKeysSchema,
 } from "@moriyoshi/seifert-core";
 import { create as ecsExecutor } from "@moriyoshi/seifert-executor-ecs";
 import { create as lambdaExecutor } from "@moriyoshi/seifert-executor-lambda";
@@ -44,7 +48,11 @@ import { create as eventBridgeNotifier } from "@moriyoshi/seifert-notifier-event
 import { create as githubPrNotifier } from "@moriyoshi/seifert-notifier-github-pr";
 import { create as sfnOrchestrator } from "@moriyoshi/seifert-orchestrator-sfn";
 import { create as httpReviewer } from "@moriyoshi/seifert-reviewer-http";
-import { create as lambdaReviewer } from "@moriyoshi/seifert-reviewer-lambda";
+import {
+  DEFAULT_BUNDLE_BYTES as LAMBDA_DEFAULT_BUNDLE_BYTES,
+  create as lambdaReviewer,
+} from "@moriyoshi/seifert-reviewer-lambda";
+import { create as kmsSigner } from "@moriyoshi/seifert-signer-aws-kms";
 import { create as githubSource } from "@moriyoshi/seifert-source-github-app";
 import { create as s3Source } from "@moriyoshi/seifert-source-s3";
 import { create as dynamoStore } from "@moriyoshi/seifert-store-dynamodb";
@@ -117,7 +125,8 @@ const reviewersSchema = z.record(
   z.strictObject({
     adapter: z.enum(["reviewer-lambda", "reviewer-http"]),
     config: z.looseObject({
-      timeoutSec: z.number().int().min(5).max(600),
+      timeoutSec: z.number().int().min(5).max(3600),
+      auth: z.enum(["signature", "hmac"]),
       maxBundleBytes: z.number().int().positive().optional(),
     }),
   }),
@@ -150,6 +159,12 @@ export const runtimeEnvironmentSchema = z.looseObject({
     }),
   ).optional(),
   [ENV.reviewers]: json(reviewersSchema).optional(),
+  [ENV.reviewerKeys]: json(z.record(z.string(), verdictKeysSchema)).optional(),
+  [ENV.signerJwks]: json(
+    z.strictObject({ keys: z.array(z.record(z.string(), z.unknown())) }),
+  ).optional(),
+  [ENV.apiUrl]: z.url().optional(),
+  SEIFERT_SIGNER_KEY_ID: z.string().optional(),
   SEIFERT_NOTIFIER_EVENT_BUS: z.string().optional(),
   SEIFERT_AUDIT_BUCKET: z.string().optional(),
   SEIFERT_BLOB_BUCKET: z.string().optional(),
@@ -245,13 +260,15 @@ export function secretsManagerSource(
   region: string,
   credentials: () => AwsCredentials,
   fetchImpl?: typeof fetch,
+  /** An endpoint origin override (an emulator). */
+  endpoint?: string,
 ): SecretSource {
   return {
     async read(identifier) {
       const response = await awsRequest({
         service: "secretsmanager",
         region,
-        url: `https://secretsmanager.${region}.amazonaws.com/`,
+        url: `${(endpoint ?? `https://secretsmanager.${region}.amazonaws.com`).replace(/\/+$/, "")}/`,
         method: "POST",
         protocol: "json",
         credentials,
@@ -271,10 +288,11 @@ export function secretsManagerSource(
 }
 
 /**
- * A managed reviewer from its adapter and selection config (S11a): `reviewer-lambda` signs its
- * `Invoke` with the function's credentials; `reviewer-http` reads its HMAC key from Secrets
- * Manager on its first review (and keeps it). The CLI's `seifert reviewer eval` uses the same
- * construction with the operator's credentials.
+ * A managed reviewer from its adapter and selection config (S11a). Its request authentication is
+ * resolved on the first request and kept: `auth: signature` uses the deployment's signer (the KMS
+ * key, `signer`), `auth: hmac` reads the shared key from Secrets Manager (`keySecretArn`).
+ * `reviewer-lambda` signs its `Invoke` with the function's credentials. The CLI's `seifert
+ * reviewer eval` uses the same construction with the operator's credentials.
  */
 export function managedReviewer(
   adapter: "reviewer-lambda" | "reviewer-http",
@@ -283,60 +301,79 @@ export function managedReviewer(
     credentials: () => AwsCredentials;
     environment: Readonly<Record<string, string | undefined>>;
     fetch?: typeof fetch;
+    /** The deployment's signer, for `auth: signature`. */
+    signer?: () => Promise<TokenSigner>;
+    /** Secrets Manager endpoint override (an emulator). */
+    secretsEndpoint?: string;
   },
 ): ManagedReviewer {
-  const timeoutMs = Number(config.timeoutSec ?? 60) * 1000;
+  const timeoutMs = Number(config.timeoutSec ?? 3600) * 1000;
   const fetchImpl = dependencies.fetch;
-  let reviewer: Reviewer;
-  if (adapter === "reviewer-lambda")
-    reviewer = lambdaReviewer(
-      {
-        functionArn: String(config.functionArn),
-        ...(typeof config.endpoint === "string"
-          ? { endpoint: config.endpoint }
-          : {}),
-        requestTimeoutMs: Math.min(300_000, timeoutMs),
-      },
-      {
-        credentials: dependencies.credentials,
-        environment: dependencies.environment,
-        ...(fetchImpl ? { fetch: fetchImpl } : {}),
-      },
-    );
-  else {
+  const auth = async (): Promise<RequestAuth> => {
+    if (config.auth === "signature") {
+      if (!dependencies.signer)
+        throw new Error("auth: signature needs the deployment's signer");
+      return { kind: "signature", signer: await dependencies.signer() };
+    }
     const arn = String(config.keySecretArn);
     const region = /^arn:[^:]+:secretsmanager:([a-z0-9-]+):/.exec(arn)?.[1];
-    if (!region)
-      throw new Error("reviewer-http: keySecretArn is not a secret ARN");
-    const secrets = secretsManagerSource(
-      region,
-      dependencies.credentials,
-      fetchImpl,
+    if (!region) throw new Error("auth: hmac needs keySecretArn");
+    const key = base64ToBytes(
+      (
+        await secretsManagerSource(
+          region,
+          dependencies.credentials,
+          fetchImpl,
+          dependencies.secretsEndpoint,
+        ).read(arn)
+      ).trim(),
     );
-    let built: Promise<Reviewer> | undefined;
-    reviewer = {
-      review(bundle, request) {
-        built ??= secrets
-          .read(arn)
-          .then((key) =>
-            httpReviewer(
-              { url: String(config.url), key },
-              fetchImpl ? { fetch: fetchImpl } : {},
-            ),
-          );
-        built.catch(() => {
-          built = undefined;
-        });
-        return built.then((r) => r.review(bundle, request));
-      },
-    };
-  }
+    return { kind: "hmac", key };
+  };
+  const build = async (): Promise<Reviewer> =>
+    adapter === "reviewer-lambda"
+      ? lambdaReviewer(
+          {
+            functionArn: String(config.functionArn),
+            ...(typeof config.endpoint === "string"
+              ? { endpoint: config.endpoint }
+              : {}),
+          },
+          {
+            auth: await auth(),
+            credentials: dependencies.credentials,
+            environment: dependencies.environment,
+            ...(fetchImpl ? { fetch: fetchImpl } : {}),
+          },
+        )
+      : httpReviewer(
+          { url: String(config.url) },
+          { auth: await auth(), ...(fetchImpl ? { fetch: fetchImpl } : {}) },
+        );
+  let built: Promise<Reviewer> | undefined;
+  const reviewer: Reviewer = {
+    async request(delivery) {
+      built ??= build();
+      try {
+        return await (await built).request(delivery);
+      } catch (error) {
+        built = undefined;
+        return {
+          accepted: false,
+          reason: "transport",
+          detail: `the reviewer's authentication could not be set up (${error instanceof Error ? error.message : "error"})`,
+        };
+      }
+    },
+  };
   return {
     reviewer,
     timeoutMs,
     ...(typeof config.maxBundleBytes === "number"
       ? { maxBundleBytes: config.maxBundleBytes }
-      : {}),
+      : adapter === "reviewer-lambda"
+        ? { maxBundleBytes: LAMBDA_DEFAULT_BUNDLE_BYTES }
+        : {}),
   };
 }
 
@@ -351,6 +388,8 @@ export function evaluationReviewer(
   dependencies: {
     environment: Readonly<Record<string, string | undefined>>;
     fetch?: typeof fetch;
+    /** For `auth: signature`: the key to sign with (the CLI's `--signer-jwk` or `--signer-key-id`). */
+    signer?: () => Promise<TokenSigner>;
   },
 ): ManagedReviewer {
   const selection = deployment.reviewers?.[name];
@@ -377,7 +416,28 @@ export function evaluationReviewer(
     credentials: credentialsOf(dependencies.environment),
     environment: dependencies.environment,
     ...(dependencies.fetch ? { fetch: dependencies.fetch } : {}),
+    ...(dependencies.signer ? { signer: dependencies.signer } : {}),
   });
+}
+
+/** A KMS signer by key ID with the environment's credentials (the CLI's `--signer-key-id`). */
+export function evaluationSigner(
+  keyId: string,
+  environment: Readonly<Record<string, string | undefined>>,
+  fetchImpl?: typeof fetch,
+): () => Promise<TokenSigner> {
+  let signer: Promise<TokenSigner> | undefined;
+  return () => {
+    signer ??= kmsSigner(
+      { keyId },
+      {
+        credentials: credentialsOf(environment),
+        environment,
+        ...(fetchImpl ? { fetch: fetchImpl } : {}),
+      },
+    );
+    return signer;
+  };
 }
 
 const hex = (bytes: ArrayBuffer) =>
@@ -527,6 +587,13 @@ export async function deployedRuntime(
       ),
       verifier: stsCredentialVerifier(fetchImpl ? { fetch: fetchImpl } : {}),
       stackNames: () => [...registry.keys()],
+      // S11a: managed reviewers' verdicts are checked against their keys; the signer's are public.
+      ...(env.SEIFERT_REVIEWER_KEYS
+        ? { reviewerKeys: env.SEIFERT_REVIEWER_KEYS }
+        : {}),
+      ...(env.SEIFERT_SIGNER_JWKS
+        ? { signerJwks: env.SEIFERT_SIGNER_JWKS }
+        : {}),
       // The plan viewer's and the logs' views (S10), when the function has the blob bucket.
       ...(env.SEIFERT_BLOB_BUCKET
         ? {
@@ -555,19 +622,27 @@ export async function deployedRuntime(
             );
     const notifier = env.SEIFERT_NOTIFIER;
     const reviewers: Record<string, ManagedReviewer> = {};
+    // The Review step signs requests with the deployment's KMS key (S11a, `auth: signature`).
+    const signer = env.SEIFERT_SIGNER_KEY_ID
+      ? evaluationSigner(env.SEIFERT_SIGNER_KEY_ID, environment, fetchImpl)
+      : undefined;
     for (const [name, reviewer] of Object.entries(env.SEIFERT_REVIEWERS ?? {}))
       reviewers[name] = managedReviewer(reviewer.adapter, reviewer.config, {
         credentials,
         environment,
         ...(fetchImpl ? { fetch: fetchImpl } : {}),
+        ...(signer ? { signer } : {}),
       });
     runtime.steps = new JobWorkflow({
       store,
       scheduler,
       stacks,
       sources,
-      // Managed reviews (S11a): the reviewers, and the plan JSON their bundles are built from.
+      // Managed reviews (S11a): the reviewers, the plan JSON their bundles are built from, and
+      // where their verdicts go.
       ...(Object.keys(reviewers).length ? { reviewers } : {}),
+      ...(env.SEIFERT_API_URL ? { apiUrl: env.SEIFERT_API_URL } : {}),
+      deploymentName: env.SEIFERT_DEPLOYMENT,
       ...(env.SEIFERT_BLOB_BUCKET
         ? {
             blob: s3Blob(

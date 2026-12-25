@@ -34,21 +34,21 @@ const SECRET_ARN =
 
 export const selectionConfigSchema = z
   .strictObject({
-    /** The endpoint Seifert POSTs each bundle to. */
+    /** The endpoint Seifert POSTs each request to (it answers 202 and delivers the verdict later). */
     url: z.string().superRefine((text, ctx) => {
       const issue = reviewerUrlIssue(text);
       if (issue) ctx.addIssue({ code: "custom", message: issue });
     }),
     ...reviewerSettingsShape,
     /**
-     * The HMAC key's Secrets Manager secret (aws platform): its `SecretString` is base64 of at
-     * least 32 random bytes, shared with the endpoint. The operator creates and fills it.
+     * `auth: hmac` on the aws platform: the Secrets Manager secret holding the HMAC key (base64
+     * of at least 32 random bytes, shared with the endpoint). The operator creates and fills it.
      */
     keySecretArn: z
       .string()
       .regex(SECRET_ARN, "must be a Secrets Manager secret ARN")
       .optional(),
-    /** The HMAC key as a runtime environment value (standalone platform): `env("NAME")`. */
+    /** `auth: hmac` on the standalone platform: the key as a runtime value, `env("NAME")`. */
     key: z
       .custom<EnvRef>(
         (value) => isEnvRef(value) && value.phase === "runtime",
@@ -64,12 +64,22 @@ export const selectionConfigSchema = z
       .optional(),
   })
   .superRefine((value, ctx) => {
-    if ((value.keySecretArn === undefined) === (value.key === undefined))
+    const sources =
+      Number(value.keySecretArn !== undefined) +
+      Number(value.key !== undefined);
+    if (value.auth === "hmac" && sources !== 1)
       ctx.addIssue({
         code: "custom",
         path: ["keySecretArn"],
         message:
-          "needs exactly one HMAC key source: keySecretArn (aws) or key (standalone)",
+          "auth: hmac needs exactly one key source: keySecretArn (aws) or key (standalone)",
+      });
+    if (value.auth === "signature" && sources !== 0)
+      ctx.addIssue({
+        code: "custom",
+        path: [value.key !== undefined ? "key" : "keySecretArn"],
+        message:
+          "auth: signature signs with the deployment's signer: no HMAC key here",
       });
   });
 export type SelectionConfig = z.input<typeof selectionConfigSchema>;
@@ -78,16 +88,16 @@ export const manifest: AdapterManifest<SelectionConfig> = {
   id: REVIEWER_ID,
   kind: "reviewer",
   configSchema: selectionConfigSchema,
-  capabilities: { transport: "https", authentication: "hmac-sha256" },
+  capabilities: { transport: "https", delivery: "asynchronous" },
   runtimes: ["node"],
   requires: [],
 };
 
 /**
- * HCL module contract (`infra/modules/aws/reviewer-http`): the `invoke` policy for the roles that
- * call the reviewer (the requirement row `reviewer steps invoke`): `secretsmanager:GetSecretValue`
- * on the HMAC key's secret only. The secret and the endpoint are the operator's. A selection with
- * a runtime `key` (the standalone platform) has no module.
+ * HCL module contract (`infra/modules/aws/reviewer-http`), for `auth: hmac` with `keySecretArn`:
+ * the `invoke` policy for the roles that call the reviewer (the requirement row `reviewer steps
+ * invoke`): `secretsmanager:GetSecretValue` on the HMAC key's secret only. The secret and the
+ * endpoint are the operator's. Any other form needs no cloud access and has no module.
  */
 export const infra: InfraDescriptor<SelectionConfig> = {
   module: {
@@ -104,8 +114,8 @@ export const infra: InfraDescriptor<SelectionConfig> = {
   bindings: [],
 };
 
-/** The standalone form: the key arrives at run time, so there is nothing to provision. */
-const localInfra: InfraDescriptor<SelectionConfig> = {
+/** Signed requests (or a runtime key): calling an HTTPS endpoint needs no cloud access. */
+const accessFreeInfra: InfraDescriptor<SelectionConfig> = {
   module: { provider: "local", component: "reviewer-http", outputs: {} },
   inputs: () => ({}),
   resources: { primary: "external" },
@@ -114,18 +124,25 @@ const localInfra: InfraDescriptor<SelectionConfig> = {
 };
 
 /**
- * A managed reviewer behind an HTTPS endpoint (S11a). Seifert POSTs `{ planId, reviewer,
- * attemptKey, bundle }` with an HMAC-SHA-256 signature over the timestamp, the attempt key and
- * the body (`x-seifert-signature`), and reads a verdict back.
+ * A managed reviewer behind an HTTPS endpoint (S11a). Seifert POSTs `{ request, hmac?, bundle }`
+ * (`review-protocol.ts`), expects `202 Accepted`, and reads the reviewer's signed verdict at the
+ * request's callback URL later.
  */
 export function httpReviewer(
   config: SelectionConfig,
 ): AdapterSelection<SelectionConfig> {
   const parsed = selectionConfigSchema.parse(config);
-  return {
-    manifest,
-    infra: parsed.key !== undefined ? localInfra : infra,
-    config: parsed,
-    runtimeModule: "@moriyoshi/seifert-reviewer-http",
-  };
+  return parsed.auth === "hmac" && parsed.keySecretArn !== undefined
+    ? {
+        manifest,
+        infra,
+        config: parsed,
+        runtimeModule: "@moriyoshi/seifert-reviewer-http",
+      }
+    : {
+        manifest: { ...manifest, accessFreeCapabilities: ["invoke"] },
+        infra: accessFreeInfra,
+        config: parsed,
+        runtimeModule: "@moriyoshi/seifert-reviewer-http",
+      };
 }

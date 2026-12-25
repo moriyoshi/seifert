@@ -37,7 +37,9 @@ import { z } from "zod";
  * bindings, `SEIFERT_ROLES`, `SEIFERT_SOURCES` (each `sources` key's adapter and config, with the
  * GitHub App key's secret ARN), `SEIFERT_EXECUTORS` (steps: each executor's run-task settings),
  * `SEIFERT_NOTIFIER` (steps: the notifier's adapter and config, when there is one),
- * `SEIFERT_REVIEWERS` (steps: each managed reviewer's adapter and config, S11a),
+ * `SEIFERT_REVIEWERS` (steps: each managed reviewer's adapter and config, S11a), `SEIFERT_API_URL`
+ * (steps, set by `lambda-app`: where reviewers deliver verdicts), `SEIFERT_REVIEWER_KEYS` and
+ * `SEIFERT_SIGNER_JWKS` (api: the reviewers' verdict keys, the signer's public keys),
  * `SEIFERT_ISSUERS` (api) and `SEIFERT_PROXY_AUTH` (dashboard) as JSON, `SEIFERT_BACKSTOP_MARGIN_MS`
  * when the deployment sets `backstopMargin`, and `SEIFERT_REGISTRY` / `SEIFERT_REGISTRY_SHA256`,
  * the compiled stack registry's content-addressed object.
@@ -52,6 +54,9 @@ export const ENV = {
   executors: "SEIFERT_EXECUTORS",
   notifier: "SEIFERT_NOTIFIER",
   reviewers: "SEIFERT_REVIEWERS",
+  reviewerKeys: "SEIFERT_REVIEWER_KEYS",
+  signerJwks: "SEIFERT_SIGNER_JWKS",
+  apiUrl: "SEIFERT_API_URL",
   issuers: "SEIFERT_ISSUERS",
   proxyAuth: "SEIFERT_PROXY_AUTH",
   backstopMargin: "SEIFERT_BACKSTOP_MARGIN_MS",
@@ -78,8 +83,6 @@ const SUPPORTED: Record<string, readonly string[]> = {
   audit: ["audit-s3"],
   reviewers: ["reviewer-lambda", "reviewer-http"],
 };
-/** The steps function must outlive a review by this much (the Review step records its verdict). */
-export const REVIEW_MARGIN_SEC = 30;
 
 const role = z.enum(FUNCTION_ROLES);
 const LOG_RETENTION_DAYS = [
@@ -228,21 +231,36 @@ function sourcesValue(view: DeploymentView): InfraValue {
   );
 }
 
-/** `SEIFERT_REVIEWERS`: each managed reviewer's adapter and config, without its evaluation record. */
+/**
+ * `SEIFERT_REVIEWERS` (steps): each managed reviewer's adapter and how to reach it, without its
+ * keys, evaluation policy or record; `SEIFERT_REVIEWER_KEYS` (api): each one's verdict keys.
+ */
 function reviewersValue(view: DeploymentView): Record<string, InfraValue> {
   return Object.fromEntries(
     (view.selections ?? [])
       .filter((selection) => selection.kind === "reviewer")
       .map((selection) => {
-        const { evaluation: _e, ...config } = selection.config as Record<
-          string,
-          InfraValue
-        >;
+        const {
+          evaluation: _e,
+          evaluationPolicy: _p,
+          verdictKeys: _k,
+          ...config
+        } = selection.config as Record<string, InfraValue>;
         return [
           selection.path.slice("reviewer-".length),
           { adapter: selection.id, config },
         ];
       }),
+  );
+}
+function reviewerKeysValue(view: DeploymentView): Record<string, InfraValue> {
+  return Object.fromEntries(
+    (view.selections ?? [])
+      .filter((selection) => selection.kind === "reviewer")
+      .map((selection) => [
+        selection.path.slice("reviewer-".length),
+        (selection.config as { verdictKeys: InfraValue }).verdictKeys,
+      ]),
   );
 }
 
@@ -304,6 +322,15 @@ function jsonEnvironmentOf(
   }
   if (fn.roles.includes("api") && view.settings?.issuers !== undefined)
     environment[ENV.issuers] = view.settings.issuers as unknown as InfraValue;
+  if (fn.roles.includes("api")) {
+    // Verdicts are checked here against each reviewer's keys; the signer's keys are published.
+    const keys = reviewerKeysValue(view);
+    if (Object.keys(keys).length) environment[ENV.reviewerKeys] = keys;
+    if (
+      (view.selections ?? []).some((selection) => selection.kind === "signer")
+    )
+      environment[ENV.signerJwks] = output("signer", "public_jwks");
+  }
   if (fn.roles.includes("dashboard") && view.settings?.proxyAuth !== undefined)
     environment[ENV.proxyAuth] = view.settings
       .proxyAuth as unknown as InfraValue;
@@ -575,36 +602,28 @@ function marginIssues(
 }
 
 /**
- * Managed reviewers (S11a): `reviewer-http` signs with a key from Secrets Manager here (a runtime
- * `key` is the standalone platform's), and the steps function, which runs the Review step, must
- * outlive each review's `timeoutSec` by {@link REVIEW_MARGIN_SEC}.
+ * Managed reviewers (S11a): an HMAC key comes from Secrets Manager here (a runtime `key` is the
+ * standalone platform's), and `auth: signature` needs the deployment's signer (`signer-aws-kms`),
+ * whose public keys the api serves at `GET /v1/keys` and whose `sign` grant goes to steps.
+ * Verdicts come back to the api, so the api role is required (it always is here).
  */
 function reviewerIssues(
-  config: z.output<typeof configSchema>,
   deployment: DeploymentConfig,
 ): DeploymentValidationIssue[] {
   const issues: DeploymentValidationIssue[] = [];
-  const stepsTimeout = Math.max(
-    config.settings?.steps?.timeoutSec ?? 0,
-    DEFAULTS.steps?.timeoutSec ?? 0,
-  );
   for (const [key, selection] of Object.entries(deployment.reviewers ?? {})) {
-    const own = (selection.config ?? {}) as {
-      key?: unknown;
-      keySecretArn?: unknown;
-      timeoutSec?: number;
-    };
+    const own = (selection.config ?? {}) as { key?: unknown; auth?: unknown };
     if (selection.manifest.id === "reviewer-http" && own.key !== undefined)
       issues.push({
         path: `reviewers.${key}.config.key`,
         message:
           "The aws platform reads the HMAC key from Secrets Manager: set keySecretArn instead of a runtime key",
       });
-    const timeout = own.timeoutSec ?? 60;
-    if (timeout + REVIEW_MARGIN_SEC > stepsTimeout)
+    if (own.auth === "signature" && deployment.signer === undefined)
       issues.push({
-        path: `reviewers.${key}.config.timeoutSec`,
-        message: `${timeout}s does not leave the steps function (timeout ${stepsTimeout}s, platform.config.settings.steps.timeoutSec) ${REVIEW_MARGIN_SEC}s to record the verdict`,
+        path: `reviewers.${key}.config.auth`,
+        message:
+          "auth: signature signs requests with the deployment's signer: add signer (signer-aws-kms), or use auth: hmac",
       });
   }
   return issues;
@@ -624,7 +643,7 @@ export function deploymentIssues(
     ...roleIssues(parsed.data),
     ...dashboardIssues(parsed.data, deployment),
     ...slotIssues(deployment),
-    ...reviewerIssues(parsed.data, deployment),
+    ...reviewerIssues(deployment),
     ...authIssues(deployment),
     ...marginIssues(deployment),
   ];

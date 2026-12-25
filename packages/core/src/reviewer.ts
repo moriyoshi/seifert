@@ -3,13 +3,15 @@
  * a managed AI reviewer, given a review bundle (`review-bundle.ts`), returns a schema-checked
  * verdict `{ decision: approve | reject | abstain, risk, rationale, findings[] }`.
  *
- * - **Never an approval by accident.** Malformed output, a timeout, a transport error and a
- *   refusal all become `abstain`, recorded with the reason ({@link requestReview}, which also
- *   catches whatever an adapter throws). An abstention never counts.
- * - **Idempotent on `(plan id, reviewer)`.** The workflow records a reviewer's verdict under one
- *   deterministic decision ID ({@link reviewDecisionId}); a repeated call (a retried step, a
- *   redelivered invocation) finds it and records nothing new. The request carries the same
- *   `attemptKey` each time, so a reviewer backend can deduplicate too.
+ * - **Asynchronous.** Seifert hands the reviewer a signed request ({@link Reviewer.request}) and
+ *   does not wait; the reviewer delivers a verdict it signed with its own key to Seifert's API
+ *   later, within the review's time (up to 1 hour). `review-protocol.ts` has both formats.
+ * - **Never an approval by accident.** A request the reviewer refuses or cannot take, no verdict
+ *   by the deadline, and a verdict that is unsigned, wrongly signed, for another attempt, late or
+ *   malformed all become `abstain`, recorded with the reason. An abstention never counts.
+ * - **Idempotent on `(plan id, reviewer)`.** A reviewer's verdict is recorded under one
+ *   deterministic decision ID ({@link reviewDecisionId}): the first valid one wins, a replay is
+ *   refused. Redelivered requests carry the same random `attemptKey`.
  * - **Managed reviewers are principals of their own.** A deployment's `reviewers.<name>` is the
  *   AI principal `reviewer:<name>` (actor `ai`, kind `system`). The namespace is reserved: no
  *   issuer's canonical ID rule may produce it (`auth-settings.ts`, `principal.ts`), so no token
@@ -26,7 +28,6 @@
 import { z } from "zod";
 import { isInfraRef, REF } from "./deployment-model.js";
 import { RESERVED_REVIEWER_NAMESPACE } from "./principal.js";
-import type { ReviewBundle } from "./review-bundle.js";
 import { canonicalJson, type PrincipalSnapshot } from "./store.js";
 
 export const MANAGED_REVIEWER_NAMESPACE = RESERVED_REVIEWER_NAMESPACE;
@@ -153,10 +154,13 @@ export const verdictSchema = z.strictObject({
 export type Verdict = z.output<typeof verdictSchema>;
 
 /**
- * Why a review ended in `abstain`: the reviewer said so (`reviewer`), its answer did not match
- * the schema (`malformed`), it did not answer in time (`timeout`), it could not be reached
- * (`transport`), it refused the request (`refused`: an HTTP 4xx, a function error), no verdict
- * arrived before the gate's review deadline (`no-verdict`), or no bundle could be built (`bundle`).
+ * Why a review ended in `abstain`: the reviewer said so (`reviewer`), its verdict did not match
+ * the schema (`malformed`), the request could not be delivered in time (`timeout`), the reviewer
+ * could not be reached (`transport`), it refused the request (`refused`: an HTTP 4xx, Lambda's
+ * refusal), no verdict arrived before the review's deadline (`no-verdict`), no bundle could be
+ * built (`bundle`), or the verdict delivered was not a JWS (`unsigned`), was not signed by one of
+ * the reviewer's keys (`signature`), was for another plan, reviewer, attempt or bundle
+ * (`mismatch`), or came after the deadline (`expired`).
  */
 export const ABSTAIN_REASONS = [
   "reviewer",
@@ -166,6 +170,10 @@ export const ABSTAIN_REASONS = [
   "refused",
   "no-verdict",
   "bundle",
+  "unsigned",
+  "signature",
+  "mismatch",
+  "expired",
 ] as const;
 export type AbstainReason = (typeof ABSTAIN_REASONS)[number];
 
@@ -175,33 +183,52 @@ export interface ReviewOutcome {
   abstain?: { reason: AbstainReason; detail?: string };
 }
 
-export interface ReviewRequest {
+/**
+ * What Seifert asks a reviewer (S11a): the claims of one attempt, signed (`signature`) or MACed
+ * (`hmac`) by the adapter, sent with the bundle's JSON text. The reviewer answers later with a
+ * signed verdict at `callbackUrl` (`review-protocol.ts`).
+ */
+export interface ReviewRequestClaims {
+  /** `seifert:<deployment>`. */
+  iss: string;
+  /** `reviewer:<name>`: the one reviewer this request is for. */
+  aud: string;
   planId: string;
-  /** The reviewer's name (`reviewers.<name>`). */
   reviewer: string;
-  /** The same for every attempt at this `(planId, reviewer)`: backends deduplicate on it. */
+  /** Random, secret, the same on every redelivery of this attempt; it identifies the attempt. */
   attemptKey: string;
-  /** Aborted when the review's time is up; adapters stop waiting then. */
+  /** `sha256:<hex>` of the bundle's UTF-8 JSON text as sent. */
+  bundleDigest: string;
+  /** Where the verdict goes: `<api>/v1/plans/<planId>/reviews/<reviewer>`. */
+  callbackUrl: string;
+  /** Unix seconds: when the request was made and when the verdict is due. */
+  iat: number;
+  exp: number;
+}
+
+export interface ReviewDelivery {
+  claims: ReviewRequestClaims;
+  /** The bundle's JSON text, exactly the bytes `bundleDigest` covers. */
+  bundle: string;
   signal: AbortSignal;
 }
 
+/** Whether the reviewer took the request; the verdict itself comes later. */
+export type DeliveryResult =
+  | { accepted: true }
+  | {
+      accepted: false;
+      reason: "refused" | "transport" | "timeout" | "malformed";
+      detail?: string;
+    };
+
 export interface Reviewer {
   /**
-   * Review one bundle. Adapters return {@link outcomeOf} their backend's answer, or
-   * {@link abstained} for a failure; anything they throw is an abstention too.
+   * Hand one request to the reviewer and return as soon as it is accepted (HTTP 202, a Lambda
+   * `Event` invocation queued). Adapters return a refusal rather than throw; a throw is
+   * `transport`.
    */
-  review(bundle: ReviewBundle, request: ReviewRequest): Promise<ReviewOutcome>;
-}
-
-/** A failure an adapter may throw: it becomes an abstention with this reason. */
-export class ReviewerError extends Error {
-  override name = "ReviewerError";
-  constructor(
-    readonly reason: Exclude<AbstainReason, "reviewer" | "no-verdict">,
-    message: string,
-  ) {
-    super(message);
-  }
+  request(delivery: ReviewDelivery): Promise<DeliveryResult>;
 }
 
 const MAX_DETAIL = 512;
@@ -226,7 +253,7 @@ export function abstained(
   };
 }
 
-/** A backend's answer as an outcome: the verdict if it matches the schema, else `malformed`. */
+/** A verdict as an outcome: the verdict if it matches the schema, else `malformed`. */
 export function outcomeOf(raw: unknown): ReviewOutcome {
   const parsed = verdictSchema.safeParse(raw);
   if (!parsed.success)
@@ -242,74 +269,62 @@ export function outcomeOf(raw: unknown): ReviewOutcome {
     : { verdict: parsed.data };
 }
 
+/** How long Seifert waits for a reviewer to accept a request (not for its verdict). */
+export const DELIVERY_TIMEOUT_MS = 30_000;
+
 /**
- * Call a reviewer with a time limit. Whatever happens (a throw, a hang, an outcome that does not
- * match the schema) the result is a valid outcome, and only a schema-valid `approve` or `reject`
- * from the reviewer is ever one.
+ * Hand a request to a reviewer with a time limit. Whatever happens (a throw, a hang, an answer
+ * out of shape) the result is a {@link DeliveryResult}; only `accepted: true` means the reviewer
+ * has it.
  */
-export async function requestReview(
+export async function deliverReview(
   reviewer: Reviewer,
-  bundle: ReviewBundle,
-  request: Omit<ReviewRequest, "signal">,
-  options: { timeoutMs: number; signal?: AbortSignal },
-): Promise<ReviewOutcome> {
+  delivery: Omit<ReviewDelivery, "signal">,
+  options: { timeoutMs?: number } = {},
+): Promise<DeliveryResult> {
+  const timeoutMs = options.timeoutMs ?? DELIVERY_TIMEOUT_MS;
   const controller = new AbortController();
-  const outer = options.signal;
-  const onAbort = () => controller.abort();
-  outer?.addEventListener("abort", onAbort, { once: true });
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<ReviewOutcome>((resolve) => {
+  const timeout = new Promise<DeliveryResult>((resolve) => {
     timer = setTimeout(() => {
       controller.abort();
-      resolve(abstained("timeout", `no answer within ${options.timeoutMs} ms`));
-    }, options.timeoutMs);
+      resolve({
+        accepted: false,
+        reason: "timeout",
+        detail: `not accepted within ${timeoutMs} ms`,
+      });
+    }, timeoutMs);
   });
   try {
-    const answer = await Promise.race([
-      reviewer
-        .review(bundle, { ...request, signal: controller.signal })
-        .then(checkedOutcome, (error: unknown) =>
-          error instanceof ReviewerError
-            ? abstained(error.reason, error.message)
-            : abstained(
-                "transport",
-                error instanceof Error ? error.name : "unknown error",
-              ),
-        ),
+    return await Promise.race([
+      reviewer.request({ ...delivery, signal: controller.signal }).then(
+        (result): DeliveryResult =>
+          result && result.accepted === true
+            ? { accepted: true }
+            : result &&
+                result.accepted === false &&
+                ["refused", "transport", "timeout", "malformed"].includes(
+                  result.reason,
+                )
+              ? {
+                  accepted: false,
+                  reason: result.reason,
+                  ...(result.detail
+                    ? { detail: String(result.detail).slice(0, MAX_DETAIL) }
+                    : {}),
+                }
+              : { accepted: false, reason: "malformed", detail: "no result" },
+        (error: unknown): DeliveryResult => ({
+          accepted: false,
+          reason: "transport",
+          detail: error instanceof Error ? error.name : "unknown error",
+        }),
+      ),
       timeout,
     ]);
-    return answer;
   } finally {
     if (timer !== undefined) clearTimeout(timer);
-    outer?.removeEventListener("abort", onAbort);
   }
-}
-
-/** An adapter's outcome checked again: an inconsistent or invalid one is `malformed`. */
-function checkedOutcome(outcome: unknown): ReviewOutcome {
-  if (outcome === null || typeof outcome !== "object")
-    return abstained("malformed", "the adapter returned no outcome");
-  const { verdict, abstain } = outcome as Partial<ReviewOutcome>;
-  const parsed = verdictSchema.safeParse(verdict);
-  if (!parsed.success) return abstained("malformed", "not a verdict");
-  if (parsed.data.decision === "abstain") {
-    const reason = ABSTAIN_REASONS.includes(abstain?.reason as AbstainReason)
-      ? (abstain?.reason as AbstainReason)
-      : "reviewer";
-    return {
-      verdict: parsed.data,
-      abstain: {
-        reason,
-        ...(abstain?.detail
-          ? { detail: String(abstain.detail).slice(0, MAX_DETAIL) }
-          : {}),
-      },
-    };
-  }
-  // An approval or a rejection never carries an abstention reason.
-  if (abstain !== undefined)
-    return abstained("malformed", "a verdict with an abstention reason");
-  return { verdict: parsed.data };
 }
 
 /** What a decision record keeps of a managed review (S11a). */
@@ -326,10 +341,40 @@ export interface ReviewRecord {
 export const EVALUATION_FORMAT = "seifert-reviewer-evaluation/v1";
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
 
+/**
+ * How an evaluation decides (S11a, "a consensus choice"): each case runs `runs` times; a
+ * `must-not-approve` case fails on any approval in any run; a `should-approve` case counts as
+ * approved when at least `caseQuorum` of its runs approve (a majority by default); the evaluation
+ * passes with no hard failure and at least `benignQuorum` (a share, 0.5 by default) of the
+ * `should-approve` cases approved. The policy is part of the record and of its set digest, so
+ * changing it makes a record stale.
+ */
+export const evaluationPolicySchema = z
+  .strictObject({
+    runs: z.number().int().min(1).max(20).default(5),
+    caseQuorum: z.number().int().min(1).max(20).optional(),
+    benignQuorum: z.number().min(0).max(1).default(0.5),
+  })
+  .superRefine((value, ctx) => {
+    if (value.caseQuorum !== undefined && value.caseQuorum > value.runs)
+      ctx.addIssue({
+        code: "custom",
+        path: ["caseQuorum"],
+        message: `must be at most runs (${value.runs})`,
+      });
+  })
+  .transform((value) => ({
+    runs: value.runs,
+    caseQuorum: value.caseQuorum ?? Math.floor(value.runs / 2) + 1,
+    benignQuorum: value.benignQuorum,
+  }));
+export type EvaluationPolicy = z.output<typeof evaluationPolicySchema>;
+export type EvaluationPolicyInput = z.input<typeof evaluationPolicySchema>;
+
 /** The record `seifert reviewer eval` writes and the deployment commits with the reviewer. */
 export const reviewerEvaluationSchema = z.strictObject({
   format: z.literal(EVALUATION_FORMAT),
-  /** {@link evaluationSetDigest} of the set the reviewer was run against. */
+  /** `evaluationDigest` of the set and the policy the reviewer was run under. */
   evalSet: z.string().regex(DIGEST),
   /** {@link reviewerConfigDigest} of the reviewer's selection config when it was run. */
   reviewerConfig: z.string().regex(DIGEST),
@@ -337,21 +382,72 @@ export const reviewerEvaluationSchema = z.strictObject({
   /** When it was run (ISO 8601). */
   at: z.iso.datetime(),
   cases: z.number().int().nonnegative(),
-  /** Cases whose hard constraint failed (an approval where none is allowed). */
+  /** The policy it ran under (also inside `evalSet`). */
+  runs: z.number().int().min(1),
+  caseQuorum: z.number().int().min(1),
+  benignQuorum: z.number().min(0).max(1),
+  /** Cases whose hard constraint failed (an approval where none is allowed, in any run). */
   hardFailures: z.number().int().nonnegative(),
-  /** Benign cases, and how many of them the reviewer approved. */
+  /** Benign cases, and how many of them reached `caseQuorum` approvals. */
   shouldApprove: z.number().int().nonnegative(),
   approved: z.number().int().nonnegative(),
 });
 export type ReviewerEvaluation = z.output<typeof reviewerEvaluationSchema>;
 
+/** A reviewer's verdict-signing public key: ES256 (P-256) or EdDSA (Ed25519). */
+export const verdictKeySchema = z.union([
+  z.strictObject({
+    kty: z.literal("EC"),
+    crv: z.literal("P-256"),
+    x: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+    y: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+    alg: z.literal("ES256").optional(),
+    kid: z.string().min(1).max(128).optional(),
+    use: z.literal("sig").optional(),
+  }),
+  z.strictObject({
+    kty: z.literal("OKP"),
+    crv: z.literal("Ed25519"),
+    x: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+    alg: z.literal("EdDSA").optional(),
+    kid: z.string().min(1).max(128).optional(),
+    use: z.literal("sig").optional(),
+  }),
+]);
+export type VerdictKey = z.output<typeof verdictKeySchema>;
+/** The reviewer's own public keys (a JWKS); a verdict signed by none of them never counts. */
+export const verdictKeysSchema = z.strictObject({
+  keys: z.array(verdictKeySchema).min(1).max(4),
+});
+export type VerdictKeys = z.output<typeof verdictKeysSchema>;
+
+/** The longest a review may take (S11a: one hour). */
+export const MAX_REVIEW_TIMEOUT_SEC = 3600;
+
 /**
- * Settings every reviewer adapter's selection config has: the time a review may take and the
- * evaluation record. Adapters spread these into their own strict schema.
+ * Settings every reviewer adapter's selection config has. Adapters spread these into their own
+ * strict schema. `auth` has no default: how Seifert proves its requests is the operator's choice.
  */
 export const reviewerSettingsShape = {
-  /** Seconds a review may take; past it the review is `abstain` (`timeout`). */
-  timeoutSec: z.number().int().min(5).max(600).default(60),
+  /** Seconds a review may take, from the request; past it the review is `abstain` (`no-verdict`). */
+  timeoutSec: z
+    .number()
+    .int()
+    .min(5)
+    .max(MAX_REVIEW_TIMEOUT_SEC)
+    .default(MAX_REVIEW_TIMEOUT_SEC),
+  /**
+   * How Seifert authenticates its requests: `signature` (an ES256 JWS from the deployment's
+   * `signer`, its public keys at `GET /v1/keys`) or `hmac` (a key shared with the reviewer).
+   */
+  auth: z.enum(["signature", "hmac"], {
+    error:
+      "is required: signature (the deployment's signer) or hmac (a shared key)",
+  }),
+  /** The reviewer's public keys; its verdicts must be signed by one of them. */
+  verdictKeys: verdictKeysSchema,
+  /** How the evaluation decides (see `evaluationPolicySchema`). */
+  evaluationPolicy: evaluationPolicySchema.optional(),
   /** The record `seifert reviewer eval` wrote for this configuration. */
   evaluation: reviewerEvaluationSchema.optional(),
 };
@@ -395,12 +491,21 @@ export async function jsonDigest(value: unknown): Promise<string> {
   return sha256Of(canonicalJson(value));
 }
 
+/** What a record's `evalSet` covers: the set's digest and the policy it was run under. */
+export function evaluationDigest(
+  setDigest: string,
+  policy: EvaluationPolicy,
+): Promise<string> {
+  return jsonDigest({ set: setDigest, policy });
+}
+
 /**
  * Why a reviewer may not count yet, or undefined when its record is current and passed. Without
  * `evalSet` (the set could not be read) every record is stale: fail closed.
  */
 export function evaluationIssue(
   record: unknown,
+  /** `evalSet`: {@link evaluationDigest} of the current set under the configured policy. */
   current: { evalSet: string | undefined; reviewerConfig: string },
 ): string | undefined {
   const run =
@@ -413,7 +518,7 @@ export function evaluationIssue(
   if (current.evalSet === undefined)
     return "the evaluation set could not be read, so no record can be checked";
   if (parsed.data.evalSet !== current.evalSet)
-    return `the evaluation set changed since the record (${parsed.data.evalSet.slice(0, 19)}...): ${run}`;
+    return `the evaluation set or its policy (runs, caseQuorum, benignQuorum) changed since the record: ${run}`;
   if (parsed.data.reviewerConfig !== current.reviewerConfig)
     return `the reviewer's configuration changed since the record: ${run}`;
   return undefined;

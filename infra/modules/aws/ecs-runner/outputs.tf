@@ -50,7 +50,7 @@ output "run_task_settings" {
     subnets        = var.subnet_ids
     securityGroups = [aws_security_group.this.id]
   })
-  description = "errtraq-type=string; errtraq-keys=; The executor-ecs adapter's settings (EcsRunnerSettings) as JSON, the SEIFERT_ECS_RUNNER binding"
+  description = "errtraq-type=string; errtraq-keys=; The executor-ecs adapter's settings (EcsRunnerSettings) as JSON, which the platform puts in SEIFERT_EXECUTORS for steps"
 }
 output "policies" {
   value       = local.policies

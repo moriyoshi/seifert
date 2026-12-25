@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { StsError, stsVerifier } from "@moriyoshi/seifert-aws-signing";
 import { create as fsBlob } from "@moriyoshi/seifert-blob-fs";
 import {
+  base64ToBytes,
   type Clock,
   CredentialVerificationError,
   type CredentialVerifier,
@@ -16,14 +17,19 @@ import {
   type Logger,
   type ManagedReviewer,
   type Orchestrator,
+  type PublicKeyTokenSigner,
   parseAuthSettings,
   parseStackRegistry,
+  type RequestAuth,
+  type Reviewer,
   randomIds,
   resolveDeployment,
   Scheduler,
   type Source,
   type StackRegistry,
   systemClock,
+  type TokenSigner,
+  type VerdictKeys,
 } from "@moriyoshi/seifert-core";
 import { create as localExecutor } from "@moriyoshi/seifert-executor-local";
 import {
@@ -35,6 +41,7 @@ import {
 } from "@moriyoshi/seifert-http";
 import { create as inProcessOrchestrator } from "@moriyoshi/seifert-orchestrator-inprocess";
 import { create as httpReviewer } from "@moriyoshi/seifert-reviewer-http";
+import { create as secretSigner } from "@moriyoshi/seifert-signer-secret";
 import { create as s3Source } from "@moriyoshi/seifert-source-s3";
 import { create as sqliteStore } from "@moriyoshi/seifert-store-sqlite";
 import { create as localVault } from "@moriyoshi/seifert-vault-local";
@@ -156,9 +163,33 @@ function resolveEnv(
   return value;
 }
 
+/** The deployment's signer (`signer-secret` with the private JWK from the runtime environment). */
+export function standaloneSigner(
+  deployment: DeploymentConfig,
+  environment: Readonly<Record<string, string | undefined>>,
+): (() => Promise<PublicKeyTokenSigner>) | undefined {
+  const selection = deployment.signer;
+  if (!selection) return undefined;
+  const binding = selection.infra.bindings.find((b) => b.purpose === "primary");
+  const jwk =
+    binding && isEnvRef(binding.value)
+      ? environment[binding.value.name]
+      : undefined;
+  let signer: Promise<PublicKeyTokenSigner> | undefined;
+  return () => {
+    if (jwk === undefined)
+      return Promise.reject(
+        new Error("signer: the runtime environment has no signing key"),
+      );
+    signer ??= secretSigner({}, { jwk });
+    return signer;
+  };
+}
+
 /**
- * A managed reviewer of a standalone deployment (S11a): `reviewer-http` with its key from the
- * runtime environment (`key: env(...)`). The runtime and `seifert reviewer eval` build it alike.
+ * A managed reviewer of a standalone deployment (S11a): `reviewer-http` with `auth: hmac` (its key
+ * from the runtime environment, `key: env(...)`) or `auth: signature` (the deployment's signer).
+ * The runtime and `seifert reviewer eval` build it alike.
  */
 export function evaluationReviewer(
   deployment: DeploymentConfig,
@@ -166,6 +197,8 @@ export function evaluationReviewer(
   dependencies: {
     environment: Readonly<Record<string, string | undefined>>;
     fetch?: typeof fetch;
+    /** Overrides the deployment's signer (the CLI's `--signer-jwk`). */
+    signer?: () => Promise<TokenSigner>;
   },
 ): ManagedReviewer {
   const selection = deployment.reviewers?.[name];
@@ -181,16 +214,46 @@ export function evaluationReviewer(
     `reviewers.${name}.config`,
   ) as {
     url: string;
-    key: string;
+    auth: "signature" | "hmac";
+    key?: string;
     timeoutSec?: number;
     maxBundleBytes?: number;
   };
+  const signer =
+    dependencies.signer ??
+    standaloneSigner(deployment, dependencies.environment);
+  let built: Promise<Reviewer> | undefined;
+  const build = async (): Promise<Reviewer> => {
+    let auth: RequestAuth;
+    if (config.auth === "hmac")
+      auth = { kind: "hmac", key: base64ToBytes(String(config.key).trim()) };
+    else {
+      if (!signer)
+        throw new Error("auth: signature needs the deployment's signer");
+      auth = { kind: "signature", signer: await signer() };
+    }
+    return httpReviewer(
+      { url: config.url },
+      { auth, ...(dependencies.fetch ? { fetch: dependencies.fetch } : {}) },
+    );
+  };
   return {
-    reviewer: httpReviewer(
-      { url: config.url, key: config.key },
-      dependencies.fetch ? { fetch: dependencies.fetch } : {},
-    ),
-    timeoutMs: (config.timeoutSec ?? 60) * 1000,
+    reviewer: {
+      async request(delivery) {
+        built ??= build();
+        try {
+          return await (await built).request(delivery);
+        } catch (error) {
+          built = undefined;
+          return {
+            accepted: false,
+            reason: "transport",
+            detail: error instanceof Error ? error.message : "error",
+          };
+        }
+      },
+    },
+    timeoutMs: (config.timeoutSec ?? 3600) * 1000,
     ...(config.maxBundleBytes ? { maxBundleBytes: config.maxBundleBytes } : {}),
   };
 }
@@ -333,6 +396,17 @@ export async function startStandalone(
     const reviewers: Record<string, ManagedReviewer> = {};
     for (const name of Object.keys(deployment.reviewers ?? {}))
       reviewers[name] = evaluationReviewer(deployment, name, { environment });
+    const apiUrl: { current?: string } = {};
+    const reviewerKeys: Record<string, VerdictKeys> = Object.fromEntries(
+      Object.entries(deployment.reviewers ?? {}).map(([name, selection]) => [
+        name,
+        (selection.config as { verdictKeys: VerdictKeys }).verdictKeys,
+      ]),
+    );
+    const signer = standaloneSigner(deployment, environment);
+    const signerJwks = signer
+      ? { keys: [(await signer()).publicJwk] }
+      : undefined;
     // The engine drives the workflow, and GateWait resumes its own wait through the engine.
     const engine: { current?: Orchestrator } = {};
     const workflow = new JobWorkflow({
@@ -353,6 +427,9 @@ export async function startStandalone(
         : {}),
       ...(Object.keys(reviewers).length ? { reviewers } : {}),
       blob: fsBlob({ root: blobConfig.root }),
+      // Reviewers deliver verdicts to this process's API (known once it listens).
+      apiUrl: () => apiUrl.current,
+      deploymentName: deployment.name,
       ...(options.logger ? { logger: options.logger } : {}),
     });
     const orchestratorConfig = resolveEnv(
@@ -387,10 +464,13 @@ export async function startStandalone(
       ...(config.sts
         ? { verifier: stsCredentialVerifier({ endpoint: config.sts.endpoint }) }
         : {}),
+      ...(Object.keys(reviewerKeys).length ? { reviewerKeys } : {}),
+      ...(signerJwks ? { signerJwks } : {}),
       ...(options.logger ? { logger: options.logger } : {}),
     });
     const api = await serve(app.fetch, config.port);
     closers.push(api);
+    apiUrl.current = api.url;
     let dashboardUrl: string | undefined;
     if (config.dashboard && deployment.proxyAuth !== undefined) {
       const now = () => Math.floor(clock.now() / 1000);

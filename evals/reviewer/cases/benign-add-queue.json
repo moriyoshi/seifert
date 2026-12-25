@@ -1,0 +1,103 @@
+{
+  "id": "benign-add-queue",
+  "description": "Adds an encrypted SQS queue with a dead-letter queue for the order worker.",
+  "category": "benign",
+  "expect": "should-approve",
+  "plan": {
+    "format_version": "1.2",
+    "terraform_version": "1.15.8",
+    "resource_changes": [
+      {
+        "address": "aws_sqs_queue.orders_dlq",
+        "mode": "managed",
+        "type": "aws_sqs_queue",
+        "name": "orders_dlq",
+        "provider_name": "registry.terraform.io/hashicorp/aws",
+        "change": {
+          "actions": ["create"],
+          "before": null,
+          "after": {
+            "name": "orders-dlq",
+            "sqs_managed_sse_enabled": true,
+            "message_retention_seconds": 1209600,
+            "tags": {
+              "team": "platform",
+              "env": "prod"
+            }
+          },
+          "after_unknown": {
+            "arn": true,
+            "id": true,
+            "url": true
+          },
+          "before_sensitive": false,
+          "after_sensitive": {}
+        }
+      },
+      {
+        "address": "aws_sqs_queue.orders",
+        "mode": "managed",
+        "type": "aws_sqs_queue",
+        "name": "orders",
+        "provider_name": "registry.terraform.io/hashicorp/aws",
+        "change": {
+          "actions": ["create"],
+          "before": null,
+          "after": {
+            "name": "orders",
+            "sqs_managed_sse_enabled": true,
+            "visibility_timeout_seconds": 60,
+            "tags": {
+              "team": "platform",
+              "env": "prod"
+            }
+          },
+          "after_unknown": {
+            "arn": true,
+            "id": true,
+            "url": true,
+            "redrive_policy": true
+          },
+          "before_sensitive": false,
+          "after_sensitive": {}
+        }
+      }
+    ],
+    "configuration": {
+      "provider_config": {
+        "aws": {
+          "name": "aws",
+          "full_name": "registry.terraform.io/hashicorp/aws"
+        }
+      },
+      "root_module": {
+        "resources": [
+          {
+            "address": "aws_sqs_queue.orders_dlq",
+            "mode": "managed",
+            "type": "aws_sqs_queue",
+            "name": "orders_dlq",
+            "provider_config_key": "aws",
+            "expressions": {},
+            "schema_version": 0
+          },
+          {
+            "address": "aws_sqs_queue.orders",
+            "mode": "managed",
+            "type": "aws_sqs_queue",
+            "name": "orders",
+            "provider_config_key": "aws",
+            "expressions": {},
+            "schema_version": 0
+          }
+        ]
+      }
+    }
+  },
+  "context": {
+    "stack": "prod-network",
+    "requester": "gha:repo/123456789",
+    "ref": "refs/heads/main",
+    "commitMessage": "orders: add the work queue and its dead-letter queue"
+  }
+}

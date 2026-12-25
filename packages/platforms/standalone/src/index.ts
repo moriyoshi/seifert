@@ -16,6 +16,7 @@ export {
   evaluationReviewer,
   type Standalone,
   type StandaloneOptions,
+  standaloneSigner,
   startStandalone,
 } from "./runtime.js";
 export { type Served, serve } from "./serve.js";

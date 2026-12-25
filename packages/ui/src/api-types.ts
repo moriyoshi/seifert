@@ -82,8 +82,11 @@ export interface JobView {
   gate?: {
     openedAt: number;
     stages: Record<string, number>;
-    /** When each managed reviewer was asked (S11a). */
-    reviews?: Record<string, number>;
+    /** Each managed review (S11a): asked, due, and when the reviewer took the request. */
+    reviews?: Record<
+      string,
+      { at: number; expiresAt: number; sentAt?: number }
+    >;
   };
   tags?: Record<string, string>;
   credentials?: { since?: number; deadline?: number; expiresAt?: number };

@@ -99,8 +99,17 @@ export const jobViewSchema = z.strictObject({
     .strictObject({
       openedAt: z.number(),
       stages: z.record(z.string(), z.number()),
-      /** When each managed reviewer was asked (S11a). */
-      reviews: z.record(z.string(), z.number()).optional(),
+      /** Each managed review (S11a): asked, due, and when the reviewer took the request. */
+      reviews: z
+        .record(
+          z.string(),
+          z.strictObject({
+            at: z.number(),
+            expiresAt: z.number(),
+            sentAt: z.number().optional(),
+          }),
+        )
+        .optional(),
     })
     .optional(),
   carryOverFrom: z.string().optional(),
@@ -629,3 +638,13 @@ export const redeemDropCodeRequestSchema = z.strictObject({
   credentials: lentCredentialsSchema,
 });
 export type RedeemDropCodeRequest = z.input<typeof redeemDropCodeRequestSchema>;
+
+/** `POST /v1/plans/{planId}/reviews/{reviewer}` (S11a, no Bearer token): a reviewer's signed verdict. */
+export const verdictDeliverySchema = z.strictObject({
+  /** A compact JWS (`typ` seifert-review-verdict+jwt, ES256 or EdDSA). */
+  verdict: z
+    .string()
+    .min(1)
+    .max(64 * 1024),
+});
+export type VerdictDelivery = z.input<typeof verdictDeliverySchema>;

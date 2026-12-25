@@ -1,29 +1,34 @@
 import {
-  abstained,
   buildReviewBundle,
-  outcomeOf,
+  bundleDigestOf,
+  deliverReview,
   type ReviewBundle,
+  type ReviewDelivery,
   type Reviewer,
-  type ReviewOutcome,
-  type ReviewRequest,
-  requestReview,
+  type ReviewRequestClaims,
+  type SeifertPublicJwk,
+  signVerdict,
   type Verdict,
-  verdictSchema,
+  type VerdictClaims,
+  type VerdictKeys,
+  verifyReviewRequest,
 } from "@moriyoshi/seifert-core";
 import { describe, expect, it } from "vitest";
 
 /**
- * The `Reviewer` contract (ARCHITECTURE.md, "Ports", "Managed reviewers (S11a)"): given a bundle,
- * a schema-checked verdict; malformed output, a refusal, a transport error and a timeout are all
- * `abstain` with the reason, never an approval, and `review` itself never rejects for them. A
- * fixture scripts what the backend answers next and exposes what it received.
+ * The `Reviewer` contract (ARCHITECTURE.md, "Ports", "Managed reviewers (S11a)"): an adapter
+ * hands one request (the signed or MACed claims and the bundle's text) to its backend and reports
+ * only whether the backend took it; the verdict comes later, signed, to Seifert's API. A refusal,
+ * an unreachable backend and an answer that is not an acceptance are never `accepted`, and
+ * `request` itself never rejects for them. A fixture scripts what the backend does next, exposes
+ * what it received and how it verifies Seifert's requests.
  */
 export type BackendAnswer =
-  /** A well-formed answer carrying this verdict. */
-  | { verdict: unknown }
-  /** A body that is not a verdict at all (bytes the adapter must not trust). */
-  | { body: string }
-  /** The backend refuses (an HTTP 4xx, a function error). */
+  /** The backend takes the request (HTTP 202, a queued Lambda `Event` invocation). */
+  | { accept: true }
+  /** The backend answers something that is not an acceptance (HTTP 200 with a body, say). */
+  | { unexpected: true }
+  /** The backend refuses (an HTTP 4xx, Lambda's refusal). */
   | { refuse: true }
   /** The backend cannot be reached (on every retry of the call, too). */
   | { unreachable: true }
@@ -32,12 +37,12 @@ export type BackendAnswer =
 
 export interface ReviewerFixture {
   reviewer: Reviewer;
-  /** What the backend does on the next call (then it answers approve). */
+  /** What the backend does on the next call (then it accepts). */
   next(answer: BackendAnswer): void;
-  /** What the backend received, in order. */
-  received(): Promise<
-    { attemptKey: string; planId: string; reviewer: string; format: string }[]
-  >;
+  /** The request bodies the backend received, in order (the JSON text). */
+  received(): Promise<string[]>;
+  /** How the backend checks Seifert's requests. */
+  trust: { jwks?: { keys: readonly SeifertPublicJwk[] }; hmacKey?: Uint8Array };
   dispose?(): Promise<void>;
 }
 
@@ -48,7 +53,6 @@ export const APPROVE: Verdict = {
   findings: [],
 };
 
-/** A small, valid bundle (one created bucket). */
 export function sampleBundle(): ReviewBundle {
   return buildReviewBundle({
     plan: {
@@ -106,11 +110,23 @@ export function sampleBundle(): ReviewBundle {
   });
 }
 
-const request = (attemptKey = "r-1"): Omit<ReviewRequest, "signal"> => ({
-  planId: "plan-1",
-  reviewer: "planreview",
-  attemptKey,
-});
+export async function sampleClaims(
+  bundle: string,
+  attemptKey = "attempt-1",
+): Promise<ReviewRequestClaims> {
+  const now = Math.floor(Date.now() / 1000);
+  return {
+    iss: "seifert:test",
+    aud: "reviewer:planreview",
+    planId: "plan-1",
+    reviewer: "planreview",
+    attemptKey,
+    bundleDigest: await bundleDigestOf(bundle),
+    callbackUrl: "https://api.example.com/v1/plans/plan-1/reviews/planreview",
+    iat: now,
+    exp: now + 3600,
+  };
+}
 
 export function runReviewerContract(
   name: string,
@@ -125,188 +141,222 @@ export function runReviewerContract(
         await f.dispose?.();
       }
     };
-  const direct = async (f: ReviewerFixture): Promise<ReviewOutcome> => {
-    const controller = new AbortController();
-    const outcome = await f.reviewer.review(sampleBundle(), {
-      ...request(),
-      signal: controller.signal,
+  const bundle = JSON.stringify(sampleBundle());
+  const deliver = async (f: ReviewerFixture, attemptKey?: string) =>
+    f.reviewer.request({
+      claims: await sampleClaims(bundle, attemptKey),
+      bundle,
+      signal: new AbortController().signal,
     });
-    expect(verdictSchema.safeParse(outcome.verdict).success).toBe(true);
-    return outcome;
-  };
   describe(`Reviewer contract: ${name}`, () => {
     it(
-      "returns the backend's verdict, and sends it the bundle, the plan, the reviewer and the attempt key",
+      "hands the backend a request it can verify: the claims, the bundle's exact text and its digest",
       withFixture(async (f) => {
-        f.next({ verdict: APPROVE });
-        const outcome = await direct(f);
-        expect(outcome).toEqual({ verdict: APPROVE });
-        expect(await f.received()).toEqual([
-          {
-            attemptKey: "r-1",
-            planId: "plan-1",
-            reviewer: "planreview",
-            format: "seifert-review-bundle/v1",
-          },
-        ]);
-      }),
-    );
-    it(
-      "passes a rejection with its findings, and a reviewer's own abstention with the reason reviewer",
-      withFixture(async (f) => {
-        const reject: Verdict = {
-          decision: "reject",
-          risk: "critical",
-          rationale: "Deletes the production database.",
-          findings: [
-            {
-              severity: "critical",
-              address: "aws_db_instance.main",
-              message: "destroyed without a snapshot",
-            },
-          ],
-        };
-        f.next({ verdict: reject });
-        expect(await direct(f)).toEqual({ verdict: reject });
-        f.next({
-          verdict: { ...APPROVE, decision: "abstain", risk: "unknown" },
+        f.next({ accept: true });
+        expect(await deliver(f)).toEqual({ accepted: true });
+        const [body] = await f.received();
+        const checked = await verifyReviewRequest(body as string, {
+          ...f.trust,
+          audience: "reviewer:planreview",
+          now: Date.now(),
         });
-        expect((await direct(f)).abstain).toEqual({ reason: "reviewer" });
+        expect(checked).toMatchObject({ ok: true, bundle });
+        if (checked.ok) expect(checked.claims.attemptKey).toBe("attempt-1");
       }),
     );
     it(
-      "turns malformed output into abstain (malformed): extra keys, a wrong type, too long a rationale, not JSON",
-      withFixture(async (f) => {
-        for (const answer of [
-          { verdict: { ...APPROVE, approved: true } },
-          { verdict: { ...APPROVE, decision: "APPROVE" } },
-          { verdict: { ...APPROVE, rationale: "x".repeat(4001) } },
-          {
-            verdict: {
-              ...APPROVE,
-              findings: Array.from({ length: 33 }, () => ({
-                severity: "info",
-                message: "x",
-              })),
-            },
-          },
-          { verdict: "approve" },
-          { body: 'Sure! {"decision":"approve"}' },
-        ] satisfies BackendAnswer[]) {
-          f.next(answer);
-          const outcome = await direct(f);
-          expect(outcome.verdict.decision, JSON.stringify(answer)).toBe(
-            "abstain",
-          );
-          expect(outcome.abstain?.reason).toBe("malformed");
-        }
-      }),
-    );
-    it(
-      "turns a refusal and an unreachable backend into abstain, without rejecting",
+      "is never accepted on a refusal, an unreachable backend or an answer that is no acceptance",
       withFixture(async (f) => {
         f.next({ refuse: true });
-        expect((await direct(f)).abstain?.reason).toBe("refused");
+        expect(await deliver(f)).toMatchObject({
+          accepted: false,
+          reason: "refused",
+        });
+        f.next({ unexpected: true });
+        expect(await deliver(f)).toMatchObject({
+          accepted: false,
+          reason: "malformed",
+        });
         f.next({ unreachable: true });
-        expect((await direct(f)).abstain?.reason).toBe("transport");
+        expect(await deliver(f)).toMatchObject({
+          accepted: false,
+          reason: "transport",
+        });
       }),
     );
     it(
-      "is abstain (timeout) when the backend does not answer in time, and stops waiting",
+      "is a timeout when the backend does not take the request in time, and stops waiting",
       withFixture(async (f) => {
         f.next({ hang: true });
         const started = Date.now();
-        const outcome = await requestReview(
+        const result = await deliverReview(
           f.reviewer,
-          sampleBundle(),
-          request(),
+          { claims: await sampleClaims(bundle), bundle },
           { timeoutMs: 100 },
         );
-        expect(outcome.verdict.decision).toBe("abstain");
-        expect(outcome.abstain?.reason).toBe("timeout");
+        expect(result).toMatchObject({ accepted: false, reason: "timeout" });
         expect(Date.now() - started).toBeLessThan(5000);
       }),
     );
     it(
-      "sends the same attempt key on a repeated call, so the backend can deduplicate",
+      "sends the same attempt key on a redelivery, so the backend can deduplicate",
       withFixture(async (f) => {
-        f.next({ verdict: APPROVE });
-        await requestReview(f.reviewer, sampleBundle(), request("r-same"), {
-          timeoutMs: 5000,
-        });
-        f.next({ verdict: APPROVE });
-        await requestReview(f.reviewer, sampleBundle(), request("r-same"), {
-          timeoutMs: 5000,
-        });
-        const keys = (await f.received()).map((r) => r.attemptKey);
-        expect(keys).toEqual(["r-same", "r-same"]);
+        await deliver(f, "attempt-same");
+        await deliver(f, "attempt-same");
+        const keys = await Promise.all(
+          (await f.received()).map(
+            async (body) =>
+              (
+                (await verifyReviewRequest(body, {
+                  ...f.trust,
+                  audience: "reviewer:planreview",
+                  now: Date.now(),
+                })) as { claims: ReviewRequestClaims }
+              ).claims.attemptKey,
+          ),
+        );
+        expect(keys).toEqual(["attempt-same", "attempt-same"]);
       }),
     );
   });
 }
 
+/** A reviewer key pair (Ed25519 by default) and its public JWKS for the deployment's config. */
+export async function reviewerKeyPair(
+  alg: "ES256" | "EdDSA" = "EdDSA",
+): Promise<{
+  privateKey: CryptoKey;
+  alg: "ES256" | "EdDSA";
+  verdictKeys: VerdictKeys;
+}> {
+  const pair = (await crypto.subtle.generateKey(
+    alg === "ES256"
+      ? { name: "ECDSA", namedCurve: "P-256" }
+      : ({ name: "Ed25519" } as AlgorithmIdentifier as EcKeyGenParams),
+    true,
+    ["sign", "verify"],
+  )) as CryptoKeyPair;
+  const jwk = (await crypto.subtle.exportKey(
+    "jwk",
+    pair.publicKey,
+  )) as JsonWebKey;
+  const key =
+    alg === "ES256"
+      ? {
+          kty: "EC" as const,
+          crv: "P-256" as const,
+          x: jwk.x as string,
+          y: jwk.y as string,
+        }
+      : { kty: "OKP" as const, crv: "Ed25519" as const, x: jwk.x as string };
+  return { privateKey: pair.privateKey, alg, verdictKeys: { keys: [key] } };
+}
+
+/** The verdict a reviewer signs for a request's claims. */
+export async function signedVerdictFor(
+  key: { privateKey: CryptoKey; alg: "ES256" | "EdDSA" },
+  claims: ReviewRequestClaims,
+  verdict: Verdict,
+  overrides: Partial<VerdictClaims> = {},
+): Promise<string> {
+  return signVerdict(key, {
+    planId: claims.planId,
+    reviewer: claims.reviewer,
+    attemptKey: claims.attemptKey,
+    bundleDigest: claims.bundleDigest,
+    // As if the reviewer answered at once (tests run on virtual clocks).
+    issuedAt: claims.iat,
+    verdict,
+    ...overrides,
+  });
+}
+
 /**
- * A scripted reviewer (the reference fake): `script` answers each bundle with a verdict, or
- * {@link BackendAnswer}s queued with `next` come first. It records what it received.
+ * A scripted reviewer (the reference fake): it takes every request (unless {@link next} queued
+ * another answer), and, when `deliver` is set, signs `script(bundle)` with its own key and hands
+ * the JWS to `deliver` (a test calls `acceptVerdict` or POSTs it to the API). It records what it
+ * received.
  */
 export class ScriptedReviewer implements Reviewer {
-  readonly requests: {
-    attemptKey: string;
-    planId: string;
-    reviewer: string;
-    format: string;
-    bundle: ReviewBundle;
-  }[] = [];
+  readonly requests: (ReviewDelivery & { parsed: ReviewBundle })[] = [];
+  /** Verdict deliveries still running (tests await them). */
+  readonly pending: Promise<void>[] = [];
   private readonly queue: BackendAnswer[] = [];
 
-  constructor(
-    public script: (bundle: ReviewBundle) => Verdict | Promise<Verdict> = () =>
-      APPROVE,
+  private constructor(
+    readonly key: { privateKey: CryptoKey; alg: "ES256" | "EdDSA" },
+    readonly verdictKeys: VerdictKeys,
+    public script: (bundle: ReviewBundle) => Verdict | Promise<Verdict>,
+    public deliver?: (
+      claims: ReviewRequestClaims,
+      jws: string,
+    ) => Promise<unknown>,
   ) {}
+
+  static async create(
+    options: {
+      script?: (bundle: ReviewBundle) => Verdict | Promise<Verdict>;
+      deliver?: (claims: ReviewRequestClaims, jws: string) => Promise<unknown>;
+      alg?: "ES256" | "EdDSA";
+    } = {},
+  ): Promise<ScriptedReviewer> {
+    const pair = await reviewerKeyPair(options.alg);
+    return new ScriptedReviewer(
+      pair,
+      pair.verdictKeys,
+      options.script ?? (() => APPROVE),
+      options.deliver,
+    );
+  }
 
   next(answer: BackendAnswer): void {
     this.queue.push(answer);
   }
 
-  async review(
-    bundle: ReviewBundle,
-    request: ReviewRequest,
-  ): Promise<ReviewOutcome> {
-    this.requests.push({
-      attemptKey: request.attemptKey,
-      planId: request.planId,
-      reviewer: request.reviewer,
-      format: bundle.format,
-      bundle,
-    });
-    const answer = this.queue.shift();
-    if (!answer) return outcomeOf(await this.script(bundle));
-    if ("verdict" in answer) return outcomeOf(answer.verdict);
-    if ("body" in answer) return outcomeOf(answer.body);
-    if ("refuse" in answer) return abstained("refused", "scripted refusal");
+  async request(delivery: ReviewDelivery) {
+    const answer = this.queue.shift() ?? { accept: true };
+    if ("hang" in answer)
+      return new Promise<never>(() => {
+        // Never answers; `deliverReview` times out.
+      });
+    if ("refuse" in answer)
+      return {
+        accepted: false as const,
+        reason: "refused" as const,
+        detail: "scripted",
+      };
     if ("unreachable" in answer)
-      return abstained("transport", "scripted transport error");
-    return new Promise<ReviewOutcome>((resolve) => {
-      if (request.signal.aborted)
-        return resolve(abstained("timeout", "aborted"));
-      request.signal.addEventListener(
-        "abort",
-        () => resolve(abstained("timeout", "aborted")),
-        { once: true },
+      return {
+        accepted: false as const,
+        reason: "transport" as const,
+        detail: "scripted",
+      };
+    if ("unexpected" in answer)
+      return {
+        accepted: false as const,
+        reason: "malformed" as const,
+        detail: "scripted",
+      };
+    const parsed = JSON.parse(delivery.bundle) as ReviewBundle;
+    this.requests.push({ ...delivery, parsed });
+    const deliver = this.deliver;
+    if (deliver)
+      this.pending.push(
+        (async () => {
+          const verdict = await this.script(parsed);
+          await deliver(
+            delivery.claims,
+            await signedVerdictFor(this.key, delivery.claims, verdict),
+          );
+        })(),
       );
-    });
+    return { accepted: true as const };
   }
-}
 
-/** The fixture of {@link ScriptedReviewer}, so the reference fake passes its own contract. */
-export function scriptedReviewerFixture(): ReviewerFixture {
-  const reviewer = new ScriptedReviewer();
-  return {
-    reviewer,
-    next: (answer) => reviewer.next(answer),
-    received: async () =>
-      reviewer.requests.map(({ bundle: _b, ...rest }) => rest),
-  };
+  /** Wait for every verdict this reviewer has started to deliver. */
+  async settled(): Promise<void> {
+    await Promise.all(this.pending);
+  }
 }
 
 /**

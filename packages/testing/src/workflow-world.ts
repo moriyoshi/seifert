@@ -329,7 +329,13 @@ export function workflowWorld(
       },
     },
     ...(options.notifier ? { notifier: options.notifier } : {}),
-    ...(options.reviewers ? { reviewers: options.reviewers } : {}),
+    ...(options.reviewers
+      ? {
+          reviewers: options.reviewers,
+          apiUrl: "https://api.seifert.test",
+          deploymentName: "test",
+        }
+      : {}),
     ...(options.blob ? { blob: options.blob } : {}),
     ...(options.maxStopChecks === undefined
       ? {}

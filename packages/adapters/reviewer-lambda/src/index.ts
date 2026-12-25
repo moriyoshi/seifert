@@ -1,14 +1,16 @@
 import type { AwsCredentials } from "@moriyoshi/seifert-aws-signing";
-import type { Reviewer } from "@moriyoshi/seifert-core";
+import type { RequestAuth, Reviewer } from "@moriyoshi/seifert-core";
 import { z } from "zod";
 import { FUNCTION_ARN } from "./deployment.js";
 import { LambdaReviewer } from "./reviewer.js";
 
 export {
+  DEFAULT_BUNDLE_BYTES,
   FUNCTION_ARN,
   infra,
   lambdaReviewer,
   MAX_BUNDLE_BYTES,
+  MAX_EVENT_BYTES,
   manifest,
   REVIEWER_ID,
   selectionConfigSchema,
@@ -19,11 +21,12 @@ export { LambdaReviewer } from "./reviewer.js";
 export const configSchema = z.strictObject({
   functionArn: z.string().regex(FUNCTION_ARN, "must be a Lambda function ARN"),
   endpoint: z.url().optional(),
-  /** Each attempt's limit; the review's own time bounds the call as a whole. */
-  requestTimeoutMs: z.number().int().min(1000).max(300_000).default(60_000),
+  requestTimeoutMs: z.number().int().min(1000).max(300_000).optional(),
 });
 export type Config = z.input<typeof configSchema>;
 export interface Bindings {
+  /** The deployment's signer (`auth: signature`) or the shared key (`auth: hmac`). */
+  auth: RequestAuth;
   /** Defaults to the `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` of `environment`. */
   credentials?: () => AwsCredentials | Promise<AwsCredentials>;
   environment?: Readonly<Record<string, string | undefined>>;
@@ -32,8 +35,8 @@ export interface Bindings {
   random?: () => number;
 }
 
-/** The Lambda `Reviewer`: a signed synchronous `Invoke`, no AWS SDK. */
-export function create(config: Config, bindings: Bindings = {}): Reviewer {
+/** The Lambda `Reviewer`: a signed asynchronous `Invoke`, no AWS SDK. */
+export function create(config: Config, bindings: Bindings): Reviewer {
   const parsed = configSchema.parse(config);
   const region = FUNCTION_ARN.exec(parsed.functionArn)?.[1] as string;
   const env = bindings.environment ?? {};
@@ -43,7 +46,10 @@ export function create(config: Config, bindings: Bindings = {}): Reviewer {
       parsed.endpoint ?? `https://lambda.${region}.amazonaws.com`
     ).replace(/\/+$/, ""),
     functionArn: parsed.functionArn,
-    requestTimeoutMs: parsed.requestTimeoutMs,
+    auth: bindings.auth,
+    ...(parsed.requestTimeoutMs
+      ? { requestTimeoutMs: parsed.requestTimeoutMs }
+      : {}),
     credentials:
       bindings.credentials ??
       (() => ({

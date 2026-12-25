@@ -4,6 +4,7 @@ import {
   type DeploymentValidationIssue,
   FUNCTION_ROLES,
   type InfraDescriptor,
+  isEnvRef,
   isS3Prefix,
   type PlatformManifest,
   type PlatformSelection,
@@ -78,6 +79,7 @@ const SUPPORTED: Record<string, readonly string[]> = {
   vault: ["vault-local"],
   notifier: [LOCAL_EVENTS_ID],
   reviewers: ["reviewer-http"],
+  signer: ["signer-secret"],
 };
 
 export function deploymentIssues(
@@ -149,17 +151,39 @@ export function deploymentIssues(
     check("notifier", deployment.notifier.manifest.id, "notifier");
   for (const [key, selection] of Object.entries(deployment.reviewers ?? {})) {
     check(`reviewers.${key}`, selection.manifest.id, "reviewers");
-    if (
-      (selection.config as { keySecretArn?: unknown } | undefined)
-        ?.keySecretArn !== undefined
-    )
+    const own = (selection.config ?? {}) as {
+      keySecretArn?: unknown;
+      auth?: unknown;
+    };
+    if (own.keySecretArn !== undefined)
       issues.push({
         path: `reviewers.${key}.config.keySecretArn`,
         message:
           "The standalone platform has no Secrets Manager: give the HMAC key as a runtime value (key: env(...))",
       });
+    if (own.auth === "signature" && deployment.signer === undefined)
+      issues.push({
+        path: `reviewers.${key}.config.auth`,
+        message:
+          "auth: signature signs requests with the deployment's signer: add signer (secretSigner({ secret: env(...) })), or use auth: hmac",
+      });
   }
-  for (const slot of ["signer", "audit"])
+  if (deployment.signer) {
+    check("signer", deployment.signer.manifest.id, "signer");
+    const binding = deployment.signer.infra.bindings.find(
+      (b) => b.purpose === "primary",
+    );
+    if (
+      deployment.signer.manifest.id === "signer-secret" &&
+      !(binding && isEnvRef(binding.value))
+    )
+      issues.push({
+        path: "signer",
+        message:
+          "The standalone platform reads the signing key from the runtime environment: secretSigner({ secret: env(...) })",
+      });
+  }
+  for (const slot of ["audit"])
     if ((deployment as unknown as Record<string, unknown>)[slot] !== undefined)
       issues.push({
         path: slot,

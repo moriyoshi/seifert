@@ -144,7 +144,7 @@ const reviewerSelections = z
     (value) => Object.keys(value).length > 0,
     "At least one, or none at all",
   )
-  .refine((value) => Object.keys(value).length <= 8, "At most 8 reviewers");
+  .refine((value) => Object.keys(value).length <= 10, "At most 10 reviewers");
 export const rootSchema = z.strictObject({
   name: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
   protection: z.enum(["production", "disposable"]).default("production"),

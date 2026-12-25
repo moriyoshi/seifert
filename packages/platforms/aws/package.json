@@ -35,6 +35,7 @@
     "@moriyoshi/seifert-orchestrator-sfn": "workspace:*",
     "@moriyoshi/seifert-reviewer-http": "workspace:*",
     "@moriyoshi/seifert-reviewer-lambda": "workspace:*",
+    "@moriyoshi/seifert-signer-aws-kms": "workspace:*",
     "@moriyoshi/seifert-source-github-app": "workspace:*",
     "@moriyoshi/seifert-source-s3": "workspace:*",
     "@moriyoshi/seifert-store-dynamodb": "workspace:*",

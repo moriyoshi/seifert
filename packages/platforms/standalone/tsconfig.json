@@ -37,6 +37,9 @@
     },
     {
       "path": "../../adapters/reviewer-http"
+    },
+    {
+      "path": "../../adapters/signer-secret"
     }
   ]
 }

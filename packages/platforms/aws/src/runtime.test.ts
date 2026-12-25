@@ -55,7 +55,8 @@ async function environment(overrides: Record<string, string> = {}) {
         config: {
           functionArn:
             "arn:aws:lambda:ap-northeast-1:111111111111:function:seifert-example-reviewer:live",
-          timeoutSec: 60,
+          auth: "signature",
+          timeoutSec: 3600,
         },
       },
     }),

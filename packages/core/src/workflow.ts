@@ -55,6 +55,7 @@ import {
   NO_PLAN_ID,
 } from "./executor.js";
 import { LEASED_STATUSES, TERMINAL_STATUSES } from "./job-state.js";
+import { recordManagedReview, reviewObligations } from "./managed-review.js";
 import {
   type NotificationEvent,
   type Notifier,
@@ -64,14 +65,15 @@ import type { GateResumption } from "./orchestrator.js";
 import { parsePlan } from "./plan-schema.js";
 import type { Clock, Logger } from "./ports.js";
 import { buildReviewBundle } from "./review-bundle.js";
+import { bundleDigestOf, newAttemptKey } from "./review-protocol.js";
 import {
   abstained,
+  deliverReview,
+  MAX_REVIEW_TIMEOUT_SEC,
   managedReviewerId,
   type Reviewer,
   type ReviewOutcome,
-  requestReview,
   reviewDecisionId,
-  reviewerPrincipal,
 } from "./reviewer.js";
 import {
   type FinishEvent,
@@ -195,7 +197,7 @@ export const workflowStateSchema = z.strictObject({
       reviewers: z
         .array(z.string().regex(/^[a-z][a-z0-9]{0,31}$/))
         .min(1)
-        .max(8),
+        .max(10),
     })
     .optional(),
   /** Events the Notify step delivers, then `after` is where the workflow goes. */
@@ -265,17 +267,25 @@ export interface WorkflowOptions {
   reviewers?: Readonly<Record<string, ManagedReviewer>>;
   /** The plan JSON for review bundles (S11a); without it a review abstains (`bundle`). */
   blob?: Pick<BlobStore, "get">;
+  /**
+   * Where reviewers deliver verdicts (S11a): the API's origin; the request names
+   * `<apiUrl>/v1/plans/<planId>/reviews/<reviewer>`. Without it a review abstains (`refused`).
+   */
+  apiUrl?: string | (() => string | undefined);
+  /** The deployment's name: requests are issued by `seifert:<name>`. */
+  deploymentName?: string;
   logger?: Pick<Logger, "warn" | "info">;
 }
 
 export interface ManagedReviewer {
   reviewer: Reviewer;
+  /** How long the review may take, from the request (at most 1 hour). */
   timeoutMs: number;
   /** The bundle's size bound (256 KiB by default). */
   maxBundleBytes?: number;
 }
 
-/** After a review's own time, how long the gate waits for its verdict before recording `no-verdict`. */
+/** After a review's deadline, how long the gate waits before recording `no-verdict` (a late delivery). */
 export const REVIEW_GRACE_MS = 60_000;
 /** The plan JSON a review bundle is built from is bounded; a larger one abstains (`bundle`). */
 const MAX_REVIEW_PLAN_JSON_BYTES = 64 * 1024 * 1024;
@@ -1141,6 +1151,16 @@ export class JobWorkflow {
           }
           if (work.request.length) {
             const names = work.request;
+            const fresh = Object.fromEntries(
+              names.map((n) => [
+                n,
+                {
+                  at: now,
+                  attempt: newAttemptKey(),
+                  expiresAt: now + this.reviewTimeoutMs(n),
+                },
+              ]),
+            );
             check(
               await scheduler.updateGate(
                 job.id,
@@ -1155,18 +1175,21 @@ export class JobWorkflow {
                           ...Object.fromEntries(
                             names
                               .filter((n) => gate.reviews?.[n] === undefined)
-                              .map((n) => [n, now]),
+                              .map((n) => [n, fresh[n]]),
                           ),
                         },
                       },
                 (_job, gate) =>
                   names
-                    .filter((n) => gate.reviews?.[n] === now)
+                    .filter(
+                      (n) => gate.reviews?.[n]?.attempt === fresh[n]?.attempt,
+                    )
                     .map((n) => ({
                       type: "review.requested",
                       data: {
                         reviewer: n,
                         obligations: work.obligations[n] ?? [],
+                        expiresAt: fresh[n]?.expiresAt ?? now,
                       },
                     })),
               ),
@@ -1517,7 +1540,8 @@ export class JobWorkflow {
    * The managed reviews the gate acts on now (S11a): `request` names reviewers to ask (an open
    * stage has an applicable obligation naming them that their carried approval does not cover,
    * they have no verdict on this plan and were never asked), `overdue` those asked whose verdict
-   * is past their time plus {@link REVIEW_GRACE_MS}, `deadlines` when the others are.
+   * is past its deadline plus {@link REVIEW_GRACE_MS}, `deadlines` when the others are (the gate's
+   * wait ends at the earliest, so a missing verdict is recorded on time).
    */
   private reviewWork(
     job: JobRecord,
@@ -1551,42 +1575,37 @@ export class JobWorkflow {
         out.request.push(name);
         continue;
       }
-      const deadline =
-        asked +
-        (this.options.reviewers?.[name]?.timeoutMs ?? 60_000) +
-        REVIEW_GRACE_MS;
+      const deadline = asked.expiresAt + REVIEW_GRACE_MS;
       if (now >= deadline) out.overdue.push(name);
       else out.deadlines.push(deadline);
     }
     return out;
   }
 
-  /** The applicable obligations of open stages naming a reviewer that it has no counted approval for. */
   private reviewObligations(
     name: string,
     policy: ApprovalPolicy,
     evaluation: ApprovalEvaluation,
     job: JobRecord,
   ): string[] {
-    const named = policyManagedReviewers(policy).get(name);
-    if (!named || job.gate?.stages[named.stage] === undefined) return [];
-    const id = managedReviewerId(name);
-    return evaluation.stages
-      .flatMap((stage) => stage.obligations)
-      .filter(
-        (o) =>
-          named.obligations.includes(o.id) &&
-          o.applies &&
-          !o.approvals.some((a) => a.canonicalId === id),
-      )
-      .map((o) => o.id);
+    return reviewObligations(name, policy, evaluation, job.gate);
+  }
+
+  private reviewTimeoutMs(name: string): number {
+    return Math.min(
+      MAX_REVIEW_TIMEOUT_SEC * 1000,
+      this.options.reviewers?.[name]?.timeoutMs ??
+        MAX_REVIEW_TIMEOUT_SEC * 1000,
+    );
   }
 
   /**
-   * Review (S11a): ask each reviewer in `review.reviewers` for its verdict on the job's plan and
-   * record it, then resume the gate's stored wait. The engine does not wait for this step, so it
-   * returns `done`; it is idempotent on `(plan, reviewer)`, so a repeated invocation records
-   * nothing new and calls no reviewer that has a verdict already.
+   * Review (S11a): send each reviewer in `review.reviewers` its request (the bundle, the signed
+   * claims of the gate's attempt) and return; the verdict arrives later at the API. A request
+   * the reviewer refuses or cannot take is recorded at once as its abstention, and the gate's
+   * wait is resumed. The engine does not wait for this step, so it returns `done`; a repeated
+   * invocation sends the same attempt again (the reviewer deduplicates on its key) and sends
+   * nothing for a reviewer that has a decision already.
    */
   async review(state: WorkflowState): Promise<WorkflowState> {
     const job = await this.job(state.jobId);
@@ -1605,7 +1624,7 @@ export class JobWorkflow {
         }
       }),
     );
-    // Wake the gate: a verdict may decide it. A wait not stored yet sees the new decision itself.
+    // Wake the gate when a refusal was recorded. A wait not stored yet sees the decision itself.
     const after = await this.job(job.id);
     const token = after?.gate?.token;
     if (after?.status === "AWAITING_APPROVAL" && token)
@@ -1626,9 +1645,14 @@ export class JobWorkflow {
       ? await this.options.store.getPlan(job.planId)
       : null;
     const stack = this.options.stacks(job.stack);
-    if (!plan || !stack || stack.approval === "none") return;
-    const id = await reviewDecisionId(plan.id, name);
-    if (await this.options.store.getDecision(id)) return;
+    const attempt = job.gate?.reviews?.[name];
+    if (!plan || !stack || stack.approval === "none" || !attempt) return;
+    if (
+      await this.options.store.getDecision(
+        await reviewDecisionId(plan.id, name),
+      )
+    )
+      return;
     const decisions = await this.options.store.listDecisions(plan.id);
     const evaluation = evaluateApproval({
       policy: stack.approval,
@@ -1646,31 +1670,100 @@ export class JobWorkflow {
     );
     if (obligations.length === 0) return;
     const managed = this.options.reviewers?.[name];
-    let outcome: ReviewOutcome;
-    if (!managed)
-      outcome = abstained(
-        "refused",
-        `reviewer ${name} is not configured in this runtime`,
+    const refuse = (outcome: ReviewOutcome) =>
+      recordManagedReview(this.reviewDeps(), job, name, outcome);
+    const apiUrl =
+      typeof this.options.apiUrl === "function"
+        ? this.options.apiUrl()
+        : this.options.apiUrl;
+    if (!managed || !apiUrl) {
+      await refuse(
+        abstained(
+          "refused",
+          managed
+            ? "this runtime has no API URL for the verdict"
+            : `reviewer ${name} is not configured in this runtime`,
+        ),
       );
-    else {
-      const bundle = await this.reviewBundle(
-        job,
-        plan,
-        stack,
-        evaluation,
-        obligations,
-        managed,
-      );
-      outcome = bundle.ok
-        ? await requestReview(
-            managed.reviewer,
-            bundle.bundle,
-            { planId: plan.id, reviewer: name, attemptKey: id },
-            { timeoutMs: managed.timeoutMs },
-          )
-        : abstained("bundle", bundle.reason);
+      return;
     }
-    await this.recordReview(job, name, outcome, obligations);
+    const bundle = await this.reviewBundle(
+      job,
+      plan,
+      stack,
+      evaluation,
+      obligations,
+      managed,
+    );
+    if (!bundle.ok) {
+      await refuse(abstained("bundle", bundle.reason));
+      return;
+    }
+    const text = JSON.stringify(bundle.bundle);
+    const digest = await bundleDigestOf(text);
+    // The digest is on the job before the reviewer can answer; a redelivery keeps the first.
+    const stored = await this.options.scheduler.updateGate(
+      job.id,
+      "AWAITING_APPROVAL",
+      (gate) => {
+        const entry = gate.reviews?.[name];
+        if (!entry || entry.attempt !== attempt.attempt || entry.bundleDigest)
+          return null;
+        return {
+          ...gate,
+          reviews: {
+            ...gate.reviews,
+            [name]: { ...entry, bundleDigest: digest },
+          },
+        };
+      },
+    );
+    if (!stored.ok) return;
+    const current = stored.job.gate?.reviews?.[name];
+    if (current?.attempt !== attempt.attempt || current.bundleDigest !== digest)
+      return;
+    const result = await deliverReview(managed.reviewer, {
+      claims: {
+        iss: `seifert:${this.options.deploymentName ?? "seifert"}`,
+        aud: managedReviewerId(name),
+        planId: plan.id,
+        reviewer: name,
+        attemptKey: attempt.attempt,
+        bundleDigest: digest,
+        callbackUrl: `${apiUrl.replace(/\/+$/, "")}/v1/plans/${encodeURIComponent(plan.id)}/reviews/${name}`,
+        iat: Math.floor(attempt.at / 1000),
+        exp: Math.floor(attempt.expiresAt / 1000),
+      },
+      bundle: text,
+    });
+    if (!result.accepted) {
+      await refuse(abstained(result.reason, result.detail));
+      return;
+    }
+    const now = this.options.clock.now();
+    await this.options.scheduler.updateGate(
+      job.id,
+      "AWAITING_APPROVAL",
+      (gate) => {
+        const entry = gate.reviews?.[name];
+        if (!entry || entry.attempt !== attempt.attempt || entry.sentAt)
+          return null;
+        return {
+          ...gate,
+          reviews: { ...gate.reviews, [name]: { ...entry, sentAt: now } },
+        };
+      },
+      () => [{ type: "review.sent", data: { reviewer: name } }],
+    );
+  }
+
+  private reviewDeps() {
+    return {
+      store: this.options.store,
+      scheduler: this.options.scheduler,
+      clock: this.options.clock,
+      stacks: this.options.stacks,
+    };
   }
 
   private async reviewBundle(
@@ -1772,75 +1865,13 @@ export class JobWorkflow {
     };
   }
 
-  /**
-   * Record a managed reviewer's outcome as its decision on the plan (one per plan and reviewer;
-   * a repeat finds it and does nothing). `approve` and `reject` count under the policy's rules;
-   * `abstain` is recorded with its reason and never counts.
-   */
+  /** Record a managed reviewer's outcome as its decision on the plan (see `managed-review.ts`). */
   private async recordReview(
     job: JobRecord,
     name: string,
     outcome: ReviewOutcome,
-    obligations?: string[],
   ): Promise<void> {
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const plan = job.planId
-        ? await this.options.store.getPlan(job.planId)
-        : null;
-      const stack = this.options.stacks(job.stack);
-      if (!plan || !stack || stack.approval === "none") return;
-      let ids = obligations;
-      if (!ids) {
-        const current = await this.job(job.id);
-        const evaluation = evaluateApproval({
-          policy: stack.approval,
-          plan,
-          decisions: await this.options.store.listDecisions(plan.id),
-          requester: job.requester.canonicalId,
-          ...(current?.gate ? { gate: current.gate } : {}),
-          now: this.options.clock.now(),
-        });
-        ids = this.reviewObligations(
-          name,
-          stack.approval,
-          evaluation,
-          current ?? job,
-        );
-      }
-      if (ids.length === 0) return;
-      const { verdict } = outcome;
-      const decision: DecisionRecord = {
-        id: await reviewDecisionId(plan.id, name),
-        planId: plan.id,
-        stack: plan.stack,
-        at: this.options.clock.now(),
-        decision: verdict.decision,
-        obligationIds: [...ids],
-        principal: reviewerPrincipal(name),
-        planSha256: plan.sha256,
-        fingerprints: Object.fromEntries(
-          ids.flatMap((o) => {
-            const fingerprint = plan.obligationFingerprints[o];
-            return fingerprint === undefined ? [] : [[o, fingerprint]];
-          }),
-        ),
-        review: {
-          reviewer: name,
-          risk: verdict.risk,
-          rationale: verdict.rationale,
-          findings: structuredClone(verdict.findings),
-          ...(outcome.abstain ? { abstain: { ...outcome.abstain } } : {}),
-        },
-      };
-      const recorded = await this.options.scheduler.recordDecision(
-        decision,
-        plan.version,
-      );
-      if (recorded.ok || recorded.reason === "exists") return;
-      if (recorded.reason !== "conflict")
-        throw new WorkflowError(`review: ${recorded.message}`);
-    }
-    throw new WorkflowError(`review: plan ${job.planId} kept changing`);
+    await recordManagedReview(this.reviewDeps(), job, name, outcome);
   }
 
   /**

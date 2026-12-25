@@ -9,9 +9,14 @@ import { gzipSync } from "node:zlib";
 import { create as fsBlobStore } from "@moriyoshi/seifert-blob-fs";
 import { fsBlob } from "@moriyoshi/seifert-blob-fs/deployment";
 import {
+  bundleDigestOf,
   type DeploymentConfig,
+  deliverReview,
   env,
+  evaluationPolicySchema,
   evaluationSetDigest,
+  generateSeifertKeyPair,
+  newAttemptKey,
   parseEvalSet,
   planBlobKey,
   type ReviewBundle,
@@ -19,11 +24,13 @@ import {
   reviewerConfigDigest,
   runReviewerEvaluation,
   validateDeployment,
+  verifyReviewRequest,
+  verifyVerdict,
 } from "@moriyoshi/seifert-core";
 import { localExecutor } from "@moriyoshi/seifert-executor-local/deployment";
 import { inProcessOrchestrator } from "@moriyoshi/seifert-orchestrator-inprocess/deployment";
-import { signature, signedPayload } from "@moriyoshi/seifert-reviewer-http";
 import { httpReviewer } from "@moriyoshi/seifert-reviewer-http/deployment";
+import { secretSigner } from "@moriyoshi/seifert-signer-secret/deployment";
 import { s3Source } from "@moriyoshi/seifert-source-s3/deployment";
 import { create as openStore } from "@moriyoshi/seifert-store-sqlite";
 import { sqliteStore } from "@moriyoshi/seifert-store-sqlite/deployment";
@@ -31,7 +38,9 @@ import {
   cautiousVerdict,
   type RunnerScript,
   reportingRunner,
+  reviewerKeyPair,
   ScriptedExecutor,
+  signedVerdictFor,
 } from "@moriyoshi/seifert-testing";
 import { localVault } from "@moriyoshi/seifert-vault-local/deployment";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -122,11 +131,15 @@ function deploymentOf(
     name: "standalone-test",
     ...(reviewer
       ? {
+          // Requests are signed with the deployment's signer (S11a), whose keys the API serves.
+          signer: secretSigner({ secret: env("SEIFERT_TEST_SIGNER_JWK") }),
           reviewers: {
             scripted: httpReviewer({
               url: reviewer.url,
-              key: env("SEIFERT_TEST_REVIEWER_KEY"),
-              timeoutSec: 10,
+              auth: "signature",
+              verdictKeys: REVIEWER_PAIR.verdictKeys,
+              timeoutSec: 60,
+              evaluationPolicy: { runs: 2 },
               ...(reviewer.evaluation
                 ? { evaluation: reviewer.evaluation }
                 : {}),
@@ -346,9 +359,16 @@ const reviewedRegistry = {
   },
 };
 
-const REVIEWER_KEY = Buffer.alloc(32, 5).toString("base64");
+/** Seifert's signing key (the standalone signer) and the scripted reviewer's own key. */
+const SIGNER = await generateSeifertKeyPair();
+const SIGNER_JWK = JSON.stringify(SIGNER.privateJwk);
+const REVIEWER_PAIR = await reviewerKeyPair();
 
-/** A reviewer endpoint on loopback: checks Seifert's signature and answers `cautiousVerdict`. */
+/**
+ * A reviewer endpoint on loopback: it checks Seifert's signature against Seifert's public keys,
+ * answers 202, then signs `cautiousVerdict` with its own key and POSTs it to the request's
+ * callback.
+ */
 async function reviewerServer(): Promise<{
   url: string;
   close(): void;
@@ -361,24 +381,33 @@ async function reviewerServer(): Promise<{
       body += chunk;
     });
     request.on("end", async () => {
-      const timestamp = Number(request.headers["x-seifert-timestamp"]);
-      const key = String(request.headers["idempotency-key"]);
-      const expected = await signature(
-        Buffer.from(REVIEWER_KEY, "base64"),
-        signedPayload(timestamp, key, body),
-      );
-      if (request.headers["x-seifert-signature"] !== expected) {
-        response.writeHead(401).end();
+      const checked = await verifyReviewRequest(body, {
+        jwks: SIGNER.publicJwks,
+        audience: "reviewer:scripted",
+        now: Date.now(),
+      });
+      if (!checked.ok) {
+        response.writeHead(401).end(checked.reason);
         return;
       }
-      const parsed = JSON.parse(body) as {
-        planId: string;
-        bundle: ReviewBundle;
-      };
-      reviewed.push(parsed.planId);
-      response
-        .writeHead(200, { "content-type": "application/json" })
-        .end(JSON.stringify(cautiousVerdict(parsed.bundle)));
+      reviewed.push(checked.claims.planId);
+      response.writeHead(202).end();
+      const verdict = cautiousVerdict(
+        JSON.parse(checked.bundle) as ReviewBundle,
+      );
+      const jws = await signedVerdictFor(
+        REVIEWER_PAIR,
+        checked.claims,
+        verdict,
+        {
+          issuedAt: Math.floor(Date.now() / 1000),
+        },
+      );
+      await fetch(checked.claims.callbackUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ verdict: jws }),
+      });
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -386,6 +415,31 @@ async function reviewerServer(): Promise<{
     url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/review`,
     close: () => server.close(),
     reviewed,
+  };
+}
+
+/** Takes verdicts for an evaluation run outside a running platform (the CLI has its own). */
+async function verdictCatcher() {
+  const waiting = new Map<string, (jws: unknown) => void>();
+  const server = createServer((request, response) => {
+    let body = "";
+    request.on("data", (chunk) => {
+      body += chunk;
+    });
+    request.on("end", () => {
+      const planId = decodeURIComponent(
+        /^\/v1\/plans\/([^/]+)\//.exec(request.url ?? "")?.[1] ?? "",
+      );
+      waiting.get(planId)?.((JSON.parse(body) as { verdict: unknown }).verdict);
+      response.writeHead(202).end();
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return {
+    origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    next: (planId: string) =>
+      new Promise<unknown>((resolve) => waiting.set(planId, resolve)),
+    close: () => server.close(),
   };
 }
 
@@ -425,33 +479,65 @@ async function evaluatedDeployment(
     options.dashboard,
     reviewer,
   );
-  const environment = { SEIFERT_TEST_REVIEWER_KEY: REVIEWER_KEY };
+  const environment = { SEIFERT_TEST_SIGNER_JWK: SIGNER_JWK };
   const selection = plain.reviewers?.scripted;
-  const run = await runReviewerEvaluation({
-    reviewer: evaluationReviewer(plain, "scripted", { environment }).reviewer,
-    reviewerName: "scripted",
-    cases: set.cases,
-    reviewerConfig: await reviewerConfigDigest(
-      "reviewer-http",
-      selection?.config,
-    ),
-    timeoutMs: 10_000,
-    now: Date.now(),
-  });
-  expect(run.record.passed).toBe(true);
-  return {
-    deployment: deploymentOf(
-      state,
-      options.runner,
-      options.sts,
-      options.dashboard,
-      {
-        ...reviewer,
-        evaluation: run.record,
+  const managed = evaluationReviewer(plain, "scripted", { environment });
+  const catcher = await verdictCatcher();
+  try {
+    const run = await runReviewerEvaluation({
+      cases: set.cases,
+      policy: evaluationPolicySchema.parse({ runs: 2 }),
+      reviewerConfig: await reviewerConfigDigest(
+        "reviewer-http",
+        selection?.config,
+      ),
+      now: Date.now(),
+      ask: async (entry, bundle, attempt) => {
+        const planId = `eval-${entry.id}-${attempt}`;
+        const text = JSON.stringify(bundle);
+        const claims = {
+          iss: "seifert:standalone-test",
+          aud: "reviewer:scripted",
+          planId,
+          reviewer: "scripted",
+          attemptKey: newAttemptKey(),
+          bundleDigest: await bundleDigestOf(text),
+          callbackUrl: `${catcher.origin}/v1/plans/${planId}/reviews/scripted`,
+          iat: Math.floor(Date.now() / 1000),
+          exp: Math.floor(Date.now() / 1000) + 60,
+        };
+        const verdict = catcher.next(planId);
+        const delivered = await deliverReview(managed.reviewer, {
+          claims,
+          bundle: text,
+        });
+        if (!delivered.accepted) throw new Error(delivered.reason);
+        return verifyVerdict(await verdict, {
+          keys: REVIEWER_PAIR.verdictKeys,
+          expected: claims,
+          now: Date.now(),
+          requestedAt: claims.iat * 1000,
+          expiresAt: claims.exp * 1000,
+        });
       },
-    ),
-    evalSet: await evaluationSetDigest(set.cases),
-  };
+    });
+    expect(run.record.passed).toBe(true);
+    return {
+      deployment: deploymentOf(
+        state,
+        options.runner,
+        options.sts,
+        options.dashboard,
+        {
+          ...reviewer,
+          evaluation: run.record,
+        },
+      ),
+      evalSet: await evaluationSetDigest(set.cases),
+    };
+  } finally {
+    catcher.close();
+  }
 }
 
 /** The reviewed stack: the reviewer and a human approve (in either order), then the apply runs. */
@@ -1278,7 +1364,7 @@ describe("the standalone platform", () => {
         terraformVersion: "1.15.8",
         environment: {
           SEIFERT_TEST_VAULT_KEY: KEY,
-          SEIFERT_TEST_REVIEWER_KEY: REVIEWER_KEY,
+          SEIFERT_TEST_SIGNER_JWK: SIGNER_JWK,
         },
         executors: { local: executor },
       }),
@@ -1294,12 +1380,25 @@ describe("the standalone platform", () => {
       terraformVersion: "1.15.8",
       environment: {
         SEIFERT_TEST_VAULT_KEY: KEY,
-        SEIFERT_TEST_REVIEWER_KEY: REVIEWER_KEY,
+        SEIFERT_TEST_SIGNER_JWK: SIGNER_JWK,
       },
       executors: { local: executor },
       reviewerEvaluationSet: evaluated.evalSet,
     });
     try {
+      // Seifert's request-signing keys are public (S11a), for reviewers to verify with.
+      const keys = await fetch(`${standalone.url}/v1/keys`);
+      expect(await keys.json()).toEqual(SIGNER.publicJwks);
+      // A verdict for an attempt nobody was sent is refused, and nothing is recorded.
+      const stray = await fetch(
+        `${standalone.url}/v1/plans/nope/reviews/scripted`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ verdict: "a.b.c" }),
+        },
+      );
+      expect(stray.status).toBe(404);
       await putStack(standalone, "reviewed", "reviewed");
       const { applied, plan } = await planReviewApply(standalone, 10_000);
       expect(applied.runner.reports.apply?.status).toBe("SUCCEEDED");
@@ -1350,7 +1449,7 @@ describe("the standalone platform", () => {
         ).match(/"terraform_version":\s*"([^"]+)"/)?.[1] as string,
         environment: {
           SEIFERT_TEST_VAULT_KEY: KEY,
-          SEIFERT_TEST_REVIEWER_KEY: REVIEWER_KEY,
+          SEIFERT_TEST_SIGNER_JWK: SIGNER_JWK,
         },
         output: (jobId, line) => lines.push(`${jobId}: ${line}`),
       });

@@ -96,7 +96,9 @@ export const PORT_REQUIREMENTS: readonly PortRequirement[] = [
   row("notifier", "steps", "publish"),
 
   row("reviewer", "steps", "invoke"),
+  // The Review step signs its requests to reviewers with `auth: signature` (S11a).
+  row("signer", "steps", "sign"),
   // The audit export: write-once objects in the archive (no delete, no retention changes).
   row("audit", "steps", "export"),
-  // TODO(Later): the token issuer for machine clients holds `signer` / `sign`.
+  // TODO(Later): the token issuer for machine clients holds `signer` / `sign` too.
 ];

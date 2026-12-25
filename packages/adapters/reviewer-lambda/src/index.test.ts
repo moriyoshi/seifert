@@ -1,12 +1,22 @@
-import type { ReviewBundle } from "@moriyoshi/seifert-core";
 import {
-  APPROVE,
+  createJwkTokenSigner,
+  generateSeifertKeyPair,
+} from "@moriyoshi/seifert-core";
+import {
   type BackendAnswer,
+  reviewerKeyPair,
   runReviewerContract,
   sampleBundle,
+  sampleClaims,
 } from "@moriyoshi/seifert-testing";
 import { describe, expect, it } from "vitest";
-import { create, infra, lambdaReviewer, manifest } from "./index.js";
+import {
+  create,
+  infra,
+  lambdaReviewer,
+  MAX_EVENT_BYTES,
+  manifest,
+} from "./index.js";
 
 const FUNCTION =
   "arn:aws:lambda:ap-northeast-1:111111111111:function:seifert-reviewer:live";
@@ -14,40 +24,22 @@ const credentials = () => ({
   accessKeyId: "AKIDEXAMPLE",
   secretAccessKey: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
 });
+const verdictKeys = (await reviewerKeyPair("ES256")).verdictKeys;
 
 /** A Lambda `Invoke` endpoint that answers as the test scripts it. */
 function fakeLambda() {
   const queue: BackendAnswer[] = [];
-  const received: {
-    attemptKey: string;
-    planId: string;
-    reviewer: string;
-    format: string;
-  }[] = [];
+  const received: string[] = [];
   const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const request = new Request(input, init);
     expect(request.url).toBe(
       `https://lambda.ap-northeast-1.amazonaws.com/2015-03-31/functions/${encodeURIComponent(FUNCTION)}/invocations`,
     );
-    expect(request.headers.get("x-amz-invocation-type")).toBe(
-      "RequestResponse",
-    );
+    expect(request.headers.get("x-amz-invocation-type")).toBe("Event");
     expect(request.headers.get("authorization")).toMatch(
       /^AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE\/\d{8}\/ap-northeast-1\/lambda\//,
     );
-    const payload = (await request.json()) as {
-      planId: string;
-      reviewer: string;
-      attemptKey: string;
-      bundle: ReviewBundle;
-    };
-    received.push({
-      attemptKey: payload.attemptKey,
-      planId: payload.planId,
-      reviewer: payload.reviewer,
-      format: payload.bundle.format,
-    });
-    const answer = queue.shift() ?? { verdict: APPROVE };
+    const answer = queue.shift() ?? { accept: true };
     if ("hang" in answer)
       return new Promise<Response>((_resolve, reject) =>
         init?.signal?.addEventListener("abort", () =>
@@ -59,77 +51,115 @@ function fakeLambda() {
       queue.unshift(answer);
       throw new TypeError("fetch failed");
     }
+    received.push(await request.text());
     if ("refuse" in answer)
-      return new Response(JSON.stringify({ errorMessage: "boom" }), {
-        status: 200,
-        headers: { "x-amz-function-error": "Unhandled" },
+      return new Response("{}", {
+        status: 403,
+        headers: { "x-amzn-errortype": "AccessDeniedException" },
       });
-    return new Response(
-      "body" in answer ? answer.body : JSON.stringify(answer.verdict),
-      { status: 200, headers: { "content-type": "application/json" } },
-    );
+    if ("unexpected" in answer) return new Response("{}", { status: 200 });
+    return new Response(null, { status: 202 });
   }) as typeof globalThis.fetch;
   return { fetch, queue, received };
 }
 
-runReviewerContract("reviewer-lambda", () => {
+runReviewerContract("reviewer-lambda (auth: signature)", async () => {
   const lambda = fakeLambda();
+  const pair = await generateSeifertKeyPair();
   return {
     reviewer: create(
-      { functionArn: FUNCTION, requestTimeoutMs: 5000 },
-      { fetch: lambda.fetch, credentials, sleep: async () => {} },
+      { functionArn: FUNCTION },
+      {
+        auth: {
+          kind: "signature",
+          signer: await createJwkTokenSigner(pair.privateJwk),
+        },
+        fetch: lambda.fetch,
+        credentials,
+        sleep: async () => {},
+      },
     ),
     next: (answer) => lambda.queue.push(answer),
     received: async () => lambda.received,
+    trust: { jwks: pair.publicJwks },
+  };
+});
+
+runReviewerContract("reviewer-lambda (auth: hmac)", () => {
+  const lambda = fakeLambda();
+  const key = new Uint8Array(32).fill(1);
+  return {
+    reviewer: create(
+      { functionArn: FUNCTION },
+      {
+        auth: { kind: "hmac", key },
+        fetch: lambda.fetch,
+        credentials,
+        sleep: async () => {},
+      },
+    ),
+    next: (answer) => lambda.queue.push(answer),
+    received: async () => lambda.received,
+    trust: { hmacKey: key },
   };
 });
 
 describe("reviewer-lambda", () => {
-  it("treats Lambda's refusals as refused and throttling as transport", async () => {
-    const statuses = [403, 404, 429, 500];
+  it("refuses an event over Lambda's asynchronous limit before sending it", async () => {
+    let sent = 0;
     const reviewer = create(
       { functionArn: FUNCTION },
       {
+        auth: { kind: "hmac", key: new Uint8Array(32) },
         credentials,
-        sleep: async () => {},
         fetch: (async () => {
-          const status = statuses[0] as number;
-          if (status < 429) statuses.shift();
-          return new Response("{}", {
-            status,
-            headers: { "x-amzn-errortype": "SomeException" },
-          });
+          sent += 1;
+          return new Response(null, { status: 202 });
         }) as typeof fetch,
       },
     );
-    const reasons: (string | undefined)[] = [];
-    for (let i = 0; i < 3; i++) {
-      reasons.push(
-        (
-          await reviewer.review(sampleBundle(), {
-            planId: "p",
-            reviewer: "r",
-            attemptKey: "k",
-            signal: new AbortController().signal,
-          })
-        ).abstain?.reason,
-      );
-      if (i === 2) statuses.shift();
-    }
-    expect(reasons).toEqual(["refused", "refused", "transport"]);
-  });
-  it("grants lambda:InvokeFunction through its module, on the configured function only", () => {
-    expect(manifest.kind).toBe("reviewer");
-    expect(
-      infra.inputs({ functionArn: FUNCTION } as never, {} as never),
-    ).toEqual({
-      function_arn: FUNCTION,
+    const bundle = JSON.stringify({
+      ...sampleBundle(),
+      pad: "x".repeat(MAX_EVENT_BYTES),
     });
+    expect(
+      await reviewer.request({
+        claims: await sampleClaims(bundle),
+        bundle,
+        signal: new AbortController().signal,
+      }),
+    ).toMatchObject({ accepted: false, reason: "refused" });
+    expect(sent).toBe(0);
+  });
+  it("grants lambda:InvokeFunction through its module, and the key's secret with auth: hmac", () => {
+    expect(manifest.kind).toBe("reviewer");
+    const secret =
+      "arn:aws:secretsmanager:ap-northeast-1:111111111111:secret:k-AbCdEf";
+    expect(
+      infra.inputs(
+        { functionArn: FUNCTION, auth: "signature", verdictKeys } as never,
+        {} as never,
+      ),
+    ).toEqual({ function_arn: FUNCTION });
+    expect(
+      infra.inputs(
+        {
+          functionArn: FUNCTION,
+          auth: "hmac",
+          keySecretArn: secret,
+          verdictKeys,
+        } as never,
+        {} as never,
+      ),
+    ).toEqual({ function_arn: FUNCTION, key_secret_arn: secret });
     expect(() =>
-      lambdaReviewer({ functionArn: "arn:aws:lambda:x" } as never),
-    ).toThrow();
-    expect(lambdaReviewer({ functionArn: FUNCTION }).config).toMatchObject({
-      timeoutSec: 60,
+      lambdaReviewer({ functionArn: FUNCTION, auth: "hmac", verdictKeys }),
+    ).toThrow(/keySecretArn/);
+    expect(
+      lambdaReviewer({ functionArn: FUNCTION, auth: "signature", verdictKeys })
+        .config,
+    ).toMatchObject({
+      timeoutSec: 3600,
     });
   });
 });

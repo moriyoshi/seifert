@@ -52,6 +52,7 @@ import {
   type AdvanceEvent,
   type ApprovalEvaluation,
   AUDIT_CURSOR,
+  acceptVerdict,
   authorize,
   type BlobStore,
   boundPrincipal,
@@ -91,6 +92,7 @@ import {
   supplierIssues,
   TERMINAL_STATUSES,
   type Vault,
+  type VerdictKeys,
 } from "@moriyoshi/seifert-core";
 import { type Context, Hono } from "hono";
 import type { z } from "zod";
@@ -107,6 +109,7 @@ import {
   redeemDropCodeRequestSchema,
   submitJobRequestSchema,
   supplyCredentialsRequestSchema,
+  verdictDeliverySchema,
 } from "./api-schema.js";
 import {
   type Authentication,
@@ -147,6 +150,13 @@ export interface ApiOptions {
   blob?: BlobStore;
   /** How long a drop code lasts (S10); 10 minutes by default. */
   dropCodeTtlMs?: number;
+  /**
+   * The deployment's managed reviewers' public keys (S11a), by name: verdicts delivered to
+   * `POST /v1/plans/{planId}/reviews/{reviewer}` must be signed by one of them.
+   */
+  reviewerKeys?: Readonly<Record<string, VerdictKeys>>;
+  /** The public keys of the deployment's signer, served at `GET /v1/keys` (S11a). */
+  signerJwks?: { keys: readonly Record<string, unknown>[] };
 }
 
 const MAX_BODY_BYTES = 64 * 1024;
@@ -228,8 +238,21 @@ export function jobView(job: JobRecord): JobView {
           gate: {
             openedAt: job.gate.openedAt,
             stages: { ...job.gate.stages },
-            // The managed reviews the gate asked for (S11a), by reviewer.
-            ...(job.gate.reviews ? { reviews: { ...job.gate.reviews } } : {}),
+            // The managed reviews the gate asked for (S11a), never their secret attempt keys.
+            ...(job.gate.reviews
+              ? {
+                  reviews: Object.fromEntries(
+                    Object.entries(job.gate.reviews).map(([name, r]) => [
+                      name,
+                      {
+                        at: r.at,
+                        expiresAt: r.expiresAt,
+                        ...(r.sentAt === undefined ? {} : { sentAt: r.sentAt }),
+                      },
+                    ]),
+                  ),
+                }
+              : {}),
           },
         }
       : {}),
@@ -1649,6 +1672,63 @@ export function createApiApp(options: ApiOptions): Hono {
         201,
       );
     });
+
+  if (entry === "api") {
+    /**
+     * S11a: a managed reviewer's verdict, a compact JWS it signed. No Bearer token: the signature
+     * and the attempt's secret key are the authentication. Unknown attempts get one answer (404)
+     * and record nothing; a second delivery is 409; a known attempt's verdict is recorded as the
+     * reviewer's decision, or as the abstention its checks came to (202 either way).
+     */
+    app.post("/v1/plans/:planId/reviews/:reviewer", async (c) => {
+      if (c.req.header("authorization") !== undefined)
+        throw new ApiFailure(
+          "invalid",
+          "a verdict carries no Authorization header: its signature authenticates it",
+        );
+      const request = await readJson(c, verdictDeliverySchema);
+      const reviewer = c.req.param("reviewer");
+      const keys = Object.hasOwn(options.reviewerKeys ?? {}, reviewer)
+        ? options.reviewerKeys?.[reviewer]
+        : undefined;
+      const result = await acceptVerdict(
+        { store, scheduler, clock: options.clock, stacks: options.stacks },
+        {
+          planId: c.req.param("planId"),
+          reviewer,
+          jws: request.verdict,
+          keys,
+        },
+      );
+      if (result.status === "unknown")
+        throw new ApiFailure("not-found", "no such review attempt");
+      if (result.status === "decided")
+        throw new ApiFailure(
+          "conflict",
+          "the reviewer has a decision on this plan already",
+        );
+      if (result.status === "closed")
+        throw new ApiFailure("conflict", result.message);
+      await resumeGate(result.job.id, { reason: "verdict" });
+      return c.json(
+        {
+          decision: result.outcome.verdict.decision,
+          ...(result.outcome.abstain
+            ? { abstain: { reason: result.outcome.abstain.reason } }
+            : {}),
+        },
+        202,
+      );
+    });
+
+    /** S11a: the signer's public keys, which reviewers verify Seifert's requests with. */
+    app.get("/v1/keys", (c) => {
+      if (!options.signerJwks)
+        throw new ApiFailure("not-found", "this deployment has no signer");
+      c.header("cache-control", "public, max-age=300");
+      return c.json({ keys: options.signerJwks.keys });
+    });
+  }
 
   if (entry === "api")
     app.post("/v1/drop-codes/redeem", async (c) => {

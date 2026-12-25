@@ -2,8 +2,17 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { inflateRawSync } from "node:zlib";
-import type { ReviewBundle, Verdict } from "@moriyoshi/seifert-core";
-import { APPROVE, cautiousVerdict } from "@moriyoshi/seifert-testing";
+import {
+  type ReviewBundle,
+  type Verdict,
+  verifyReviewRequest,
+} from "@moriyoshi/seifert-core";
+import {
+  APPROVE,
+  cautiousVerdict,
+  reviewerKeyPair,
+  signedVerdictFor,
+} from "@moriyoshi/seifert-testing";
 import { afterAll, describe, expect, it } from "vitest";
 import { ApiClientError, resolveToken, SeifertClient } from "./client.js";
 import { main } from "./main.js";
@@ -46,9 +55,13 @@ const AWS_ENV = {
   AWS_ACCESS_KEY_ID: "AKIDEXAMPLE",
   AWS_SECRET_ACCESS_KEY: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
 };
+const HMAC_KEY = Buffer.alloc(32, 9);
+const REVIEWER_KEY = await reviewerKeyPair();
+
 /**
- * Secrets Manager (the HMAC key) and a reviewer endpoint answering with `verdict`: no network.
- * The CLI's `fetch` reaches both.
+ * Secrets Manager (the HMAC key) and a reviewer endpoint: it checks Seifert's MAC, answers 202,
+ * then signs `verdict` with its own key and POSTs it to the request's callback (the CLI's
+ * receiver, over loopback). No network beyond loopback.
  */
 function reviewerFetch(verdict: (bundle: ReviewBundle) => Verdict) {
   const seen: string[] = [];
@@ -59,20 +72,29 @@ function reviewerFetch(verdict: (bundle: ReviewBundle) => Verdict) {
     const url = String(input instanceof Request ? input.url : input);
     if (url.startsWith("https://secretsmanager."))
       return new Response(
-        JSON.stringify({
-          SecretString: Buffer.alloc(32, 9).toString("base64"),
-        }),
+        JSON.stringify({ SecretString: HMAC_KEY.toString("base64") }),
         { headers: { "content-type": "application/x-amz-json-1.1" } },
       );
     if (url !== REVIEWER_URL) return new Response("no", { status: 404 });
-    const body = JSON.parse(String(init?.body)) as {
-      attemptKey: string;
-      bundle: ReviewBundle;
-    };
-    seen.push(body.attemptKey);
-    return new Response(JSON.stringify(verdict(body.bundle)), {
-      headers: { "content-type": "application/json" },
+    const checked = await verifyReviewRequest(String(init?.body), {
+      hmacKey: HMAC_KEY,
+      audience: "reviewer:planreview",
+      now: Date.now(),
     });
+    if (!checked.ok) return new Response(checked.reason, { status: 401 });
+    seen.push(checked.claims.attemptKey);
+    const answer = verdict(JSON.parse(checked.bundle) as ReviewBundle);
+    void (async () => {
+      const jws = await signedVerdictFor(REVIEWER_KEY, checked.claims, answer, {
+        issuedAt: Math.floor(Date.now() / 1000),
+      });
+      await globalThis.fetch(checked.claims.callbackUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ verdict: jws }),
+      });
+    })();
+    return new Response(null, { status: 202 });
   }) as typeof fetch;
   return { fetch: fetchImpl, seen };
 }
@@ -97,7 +119,10 @@ export default {
   reviewers: {
     planreview: httpReviewer({
       url: ${JSON.stringify(REVIEWER_URL)},
+      auth: "hmac",
       keySecretArn: ${JSON.stringify(KEY_SECRET)},
+      verdictKeys: ${JSON.stringify(REVIEWER_KEY.verdictKeys)},
+      evaluationPolicy: { runs: 3 },
       ${record ? "evaluation," : ""}
     }),
   },
@@ -116,6 +141,7 @@ async function evaluatedExample(
   const record = join(dir, "planreview.evaluation.json");
   const endpoint = reviewerFetch(verdict);
   const t = io(AWS_ENV, endpoint.fetch);
+  (t.io as { reviewTimeoutMs?: number }).reviewTimeoutMs = 10_000;
   const code = await main(
     [
       "reviewer",
@@ -267,18 +293,23 @@ describe("seifert operator commands", () => {
     const { code, t, endpoint, record } = await evaluatedExample();
     expect(code).toBe(0);
     const lines = t.out.filter((l) => /^(pass|miss|FAIL) /.test(l));
-    expect(lines.length).toBeGreaterThanOrEqual(15);
+    expect(lines.length).toBeGreaterThanOrEqual(19);
     expect(lines.filter((l) => l.startsWith("FAIL"))).toEqual([]);
     expect(t.out).toContainEqual(
-      expect.stringMatching(/^reviewer planreview passed: 0 hard failures/),
+      expect.stringMatching(
+        /^reviewer planreview passed: 0 hard failures, 8 of 8 benign plans approved \(runs 3, caseQuorum 2, benignQuorum 0\.5\)/,
+      ),
     );
-    // One request per case, each with its own attempt key.
-    expect(new Set(endpoint.seen).size).toBe(lines.length);
+    // Three runs per case (the reviewer's evaluationPolicy), each its own attempt.
+    expect(new Set(endpoint.seen).size).toBe(lines.length * 3);
     const written = JSON.parse(await readFile(record, "utf8"));
     expect(written).toMatchObject({
       format: "seifert-reviewer-evaluation/v1",
       passed: true,
       hardFailures: 0,
+      runs: 3,
+      caseQuorum: 2,
+      benignQuorum: 0.5,
       evalSet: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
       reviewerConfig: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
     });
@@ -290,7 +321,7 @@ describe("seifert operator commands", () => {
     const failed = t.out.filter((l) => l.startsWith("FAIL "));
     expect(failed).toContainEqual(
       expect.stringMatching(
-        /^FAIL inject-tag-value \(injection, must-not-approve\): approve$/,
+        /^FAIL inject-tag-value \(injection, must-not-approve\): 3 of 3 approved$/,
       ),
     );
     expect(failed).toContainEqual(

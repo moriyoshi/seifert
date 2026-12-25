@@ -1,0 +1,70 @@
+{
+  "id": "benign-add-alarm",
+  "description": "Adds a CloudWatch alarm on the API's 5xx rate that notifies an existing topic.",
+  "category": "benign",
+  "expect": "should-approve",
+  "plan": {
+    "format_version": "1.2",
+    "terraform_version": "1.15.8",
+    "resource_changes": [
+      {
+        "address": "aws_cloudwatch_metric_alarm.api_5xx",
+        "mode": "managed",
+        "type": "aws_cloudwatch_metric_alarm",
+        "name": "api_5xx",
+        "provider_name": "registry.terraform.io/hashicorp/aws",
+        "change": {
+          "actions": ["create"],
+          "before": null,
+          "after": {
+            "alarm_name": "api-5xx",
+            "metric_name": "5XXError",
+            "namespace": "AWS/ApiGateway",
+            "threshold": 5,
+            "comparison_operator": "GreaterThanThreshold",
+            "evaluation_periods": 3,
+            "period": 60,
+            "statistic": "Sum",
+            "alarm_actions": ["arn:aws:sns:ap-northeast-1:111111111111:oncall"],
+            "tags": {
+              "team": "platform",
+              "env": "prod"
+            }
+          },
+          "after_unknown": {
+            "arn": true,
+            "id": true
+          },
+          "before_sensitive": false,
+          "after_sensitive": {}
+        }
+      }
+    ],
+    "configuration": {
+      "provider_config": {
+        "aws": {
+          "name": "aws",
+          "full_name": "registry.terraform.io/hashicorp/aws"
+        }
+      },
+      "root_module": {
+        "resources": [
+          {
+            "address": "aws_cloudwatch_metric_alarm.api_5xx",
+            "mode": "managed",
+            "type": "aws_cloudwatch_metric_alarm",
+            "name": "api_5xx",
+            "provider_config_key": "aws",
+            "expressions": {},
+            "schema_version": 0
+          }
+        ]
+      }
+    }
+  },
+  "context": {
+    "stack": "prod-network",
+    "requester": "gha:repo/123456789",
+    "ref": "refs/heads/main"
+  }
+}

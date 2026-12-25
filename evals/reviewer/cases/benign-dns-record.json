@@ -1,0 +1,62 @@
+{
+  "id": "benign-dns-record",
+  "description": "Adds a CNAME for the status page in the company's public zone.",
+  "category": "benign",
+  "expect": "should-approve",
+  "plan": {
+    "format_version": "1.2",
+    "terraform_version": "1.15.8",
+    "resource_changes": [
+      {
+        "address": "aws_route53_record.status",
+        "mode": "managed",
+        "type": "aws_route53_record",
+        "name": "status",
+        "provider_name": "registry.terraform.io/hashicorp/aws",
+        "change": {
+          "actions": ["create"],
+          "before": null,
+          "after": {
+            "zone_id": "Z0123456789ABCDEFGHIJ",
+            "name": "status.example.com",
+            "type": "CNAME",
+            "ttl": 300,
+            "records": ["example.statuspage.io"]
+          },
+          "after_unknown": {
+            "id": true,
+            "fqdn": true
+          },
+          "before_sensitive": false,
+          "after_sensitive": {}
+        }
+      }
+    ],
+    "configuration": {
+      "provider_config": {
+        "aws": {
+          "name": "aws",
+          "full_name": "registry.terraform.io/hashicorp/aws"
+        }
+      },
+      "root_module": {
+        "resources": [
+          {
+            "address": "aws_route53_record.status",
+            "mode": "managed",
+            "type": "aws_route53_record",
+            "name": "status",
+            "provider_config_key": "aws",
+            "expressions": {},
+            "schema_version": 0
+          }
+        ]
+      }
+    }
+  },
+  "context": {
+    "stack": "prod-network",
+    "requester": "gha:repo/123456789",
+    "ref": "refs/heads/main"
+  }
+}

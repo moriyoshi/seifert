@@ -61,6 +61,10 @@ run "functions_registry_and_api" {
     condition     = length(aws_iam_role_policy.capability) == 1 && length(aws_iam_role_policy.secret_reads) == 1 && length(module.api_gateway) == 1 && output.api_url == "https://abc123.execute-api.ap-northeast-1.amazonaws.com"
     error_message = "Derived policies and secret reads per function; the api function behind the HTTP API."
   }
+  assert {
+    condition     = aws_lambda_function.function["steps"].environment[0].variables.SEIFERT_API_URL == "https://abc123.execute-api.ap-northeast-1.amazonaws.com" && !contains(keys(aws_lambda_function.function["api"].environment[0].variables), "SEIFERT_API_URL")
+    error_message = "The steps function gets the HTTP API's endpoint for review callbacks (S11a); the api function does not."
+  }
 }
 run "reject_runner_role" {
   command = plan

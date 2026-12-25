@@ -279,14 +279,9 @@ export const infra: InfraDescriptor<SelectionConfig> = {
     run: { primary: out("policies", "run", "primary") },
     control: { primary: out("policies", "control", "primary") },
   },
-  bindings: [
-    {
-      name: ECS_RUNNER_BINDING,
-      kind: "env",
-      purpose: "primary",
-      value: out("run_task_settings"),
-    },
-  ],
+  // No binding: the steps function reads each executor's settings from `SEIFERT_EXECUTORS` (the
+  // former `SEIFERT_ECS_RUNNER` was unused and dropped in S11a to keep its environment in budget).
+  bindings: [],
 };
 
 /** An ECS Fargate executor of an AWS deployment, keyed under `executors`. */

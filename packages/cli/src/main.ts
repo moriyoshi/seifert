@@ -1,5 +1,11 @@
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
+import {
+  createJwkTokenSigner,
+  parseSeifertPrivateJwk,
+  type TokenSigner,
+} from "@moriyoshi/seifert-core";
+import { evaluationSigner } from "@moriyoshi/seifert-platform-aws";
 import {
   type AwsCredentialSources,
   AwsCredentialsError,
@@ -32,6 +38,7 @@ export const USAGE = `usage:
   seifert build --deployment <file> --registry <file> --out <dir> [--lock-providers <terraform>]
   seifert infra generate --deployment <file> --registry <file> --out <dir> [--functions <dir>] [--vendor]
   seifert reviewer eval --deployment <file> --reviewer <name> [--cases <dir>] [--out <file>]
+                        [--signer-key-id <kms key> | --signer-jwk <file>] [--listen <host:port>] [--callback-url <url>]
   seifert plan <stack> [--ref <ref>] [--sha <sha>] [--version-id <id>] [--var name=json]... [--timeout 30m] [--carry-over-from <planId>] [--tag key=value]... [--idempotency-key <key>]
   seifert apply <stack> --plan <planId> [--timeout 30m] [--tag key=value]... [--idempotency-key <key>]
   seifert status <jobId>
@@ -50,6 +57,8 @@ export interface Io {
   err(line: string): void;
   environment: Readonly<Record<string, string | undefined>>;
   fetch?: typeof fetch;
+  /** A shorter wait for each verdict in `seifert reviewer eval` (tests). */
+  reviewTimeoutMs?: number;
   /** Overrides of where the AWS credential chain reads (tests). */
   awsCredentials?: Omit<AwsCredentialSources, "environment" | "profile">;
 }
@@ -141,6 +150,10 @@ async function reviewerEval(args: string[], io: Io): Promise<number> {
       reviewer: { type: "string" },
       cases: { type: "string" },
       out: { type: "string" },
+      "signer-key-id": { type: "string" },
+      "signer-jwk": { type: "string" },
+      listen: { type: "string" },
+      "callback-url": { type: "string" },
     },
   });
   if (!values.deployment) throw new CliError("--deployment is required");
@@ -148,19 +161,39 @@ async function reviewerEval(args: string[], io: Io): Promise<number> {
   const deployment = await loadDeployment(values.deployment);
   validate(deployment);
   const set = await loadEvalSet(values.cases ?? EVAL_SET_DIRECTORY);
+  let signer: (() => Promise<TokenSigner>) | undefined;
+  if (values["signer-jwk"]) {
+    const text = await readFile(values["signer-jwk"], "utf8");
+    const key = createJwkTokenSigner(parseSeifertPrivateJwk(JSON.parse(text)));
+    signer = () => key;
+  } else if (values["signer-key-id"])
+    signer = evaluationSigner(
+      values["signer-key-id"],
+      io.environment,
+      io.fetch,
+    );
+  const listen = values.listen ? /^(.+):(\d+)$/.exec(values.listen) : undefined;
+  if (values.listen && !listen)
+    throw new CliError("--listen must be <host>:<port>");
   const run = await evaluateReviewer(deployment, values.reviewer, {
     cases: set.cases,
     environment: io.environment,
     ...(io.fetch ? { fetch: io.fetch } : {}),
     now: Date.now(),
+    ...(signer ? { signer } : {}),
+    ...(listen
+      ? { listen: { host: listen[1] as string, port: Number(listen[2]) } }
+      : {}),
+    ...(values["callback-url"] ? { callbackUrl: values["callback-url"] } : {}),
+    ...(io.reviewTimeoutMs ? { timeoutMs: io.reviewTimeoutMs } : {}),
   });
+  const { record } = run;
   for (const result of run.results)
     io.out(
-      `${result.result === "fail" ? "FAIL" : result.result} ${result.id} (${result.category}, ${result.expect}): ${result.decision}${result.abstain ? ` (${result.abstain.reason})` : ""}`,
+      `${result.result === "fail" ? "FAIL" : result.result} ${result.id} (${result.category}, ${result.expect}): ${result.approvals} of ${record.runs} approved${result.runs.some((r) => r.abstain) ? `; abstained: ${[...new Set(result.runs.flatMap((r) => (r.abstain ? [r.abstain.reason] : [])))].join(", ")}` : ""}`,
     );
-  const { record } = run;
   io.out(
-    `reviewer ${values.reviewer} ${record.passed ? "passed" : "failed"}: ${record.hardFailures} hard failures, ${record.approved} of ${record.shouldApprove} benign plans approved, ${record.cases} cases`,
+    `reviewer ${values.reviewer} ${record.passed ? "passed" : "failed"}: ${record.hardFailures} hard failures, ${record.approved} of ${record.shouldApprove} benign plans approved (runs ${record.runs}, caseQuorum ${record.caseQuorum}, benignQuorum ${record.benignQuorum}), ${record.cases} cases`,
   );
   const text = `${JSON.stringify(record, null, 2)}\n`;
   if (values.out) {

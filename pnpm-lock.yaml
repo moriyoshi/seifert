@@ -214,6 +214,9 @@ importers:
       '@moriyoshi/seifert-reviewer-lambda':
         specifier: workspace:*
         version: link:../../packages/adapters/reviewer-lambda
+      '@moriyoshi/seifert-signer-aws-kms':
+        specifier: workspace:*
+        version: link:../../packages/adapters/signer-aws-kms
       '@moriyoshi/seifert-source-github-app':
         specifier: workspace:*
         version: link:../../packages/adapters/source-github-app
@@ -553,9 +556,15 @@ importers:
         specifier: 4.6.7
         version: 4.6.7
     devDependencies:
+      '@moriyoshi/seifert-aws-signing':
+        specifier: workspace:*
+        version: link:../aws-signing
       '@moriyoshi/seifert-deployment-aws-example':
         specifier: workspace:*
         version: link:../../deployments/aws-example
+      '@moriyoshi/seifert-reviewer-lambda':
+        specifier: workspace:*
+        version: link:../adapters/reviewer-lambda
       '@moriyoshi/seifert-testing':
         specifier: workspace:*
         version: link:../testing
@@ -626,6 +635,9 @@ importers:
       '@moriyoshi/seifert-reviewer-lambda':
         specifier: workspace:*
         version: link:../../adapters/reviewer-lambda
+      '@moriyoshi/seifert-signer-aws-kms':
+        specifier: workspace:*
+        version: link:../../adapters/signer-aws-kms
       '@moriyoshi/seifert-source-github-app':
         specifier: workspace:*
         version: link:../../adapters/source-github-app
@@ -675,6 +687,9 @@ importers:
       '@moriyoshi/seifert-reviewer-http':
         specifier: workspace:*
         version: link:../../adapters/reviewer-http
+      '@moriyoshi/seifert-signer-secret':
+        specifier: workspace:*
+        version: link:../../adapters/signer-secret
       '@moriyoshi/seifert-source-s3':
         specifier: workspace:*
         version: link:../../adapters/source-s3

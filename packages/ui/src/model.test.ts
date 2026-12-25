@@ -286,7 +286,7 @@ describe("managed reviewers' verdicts (S11a)", () => {
       gate: {
         openedAt: 10,
         stages: { owners: 11 },
-        reviews: { planreview: 12 },
+        reviews: { planreview: { at: 12, expiresAt: 3_600_012, sentAt: 13 } },
       },
     };
     const entries = timeline(
@@ -297,6 +297,7 @@ describe("managed reviewers' verdicts (S11a)", () => {
     expect(entries.map((e) => e.label)).toEqual(
       expect.arrayContaining([
         "AI review requested",
+        "AI review request accepted",
         "AI reviewer planreview approved, risk low",
       ]),
     );

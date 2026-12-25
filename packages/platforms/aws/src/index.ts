@@ -17,6 +17,7 @@ export {
   type DeployedRuntime,
   deployedRuntime,
   evaluationReviewer,
+  evaluationSigner,
   loadRegistry,
   managedReviewer,
   parseRuntimeEnvironment,
