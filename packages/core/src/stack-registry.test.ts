@@ -149,6 +149,27 @@ describe("stack registry", () => {
     ]);
   });
 
+  it("refuses http and external on every stack, with or without an obligation", () => {
+    expect(
+      paths({
+        net: entry({
+          providers: {
+            allow: [
+              {
+                source: "registry.terraform.io/hashicorp/http",
+                requireObligation: "security",
+              },
+              { source: "registry.opentofu.org/hashicorp/external" },
+            ],
+          },
+        }),
+      }),
+    ).toEqual([
+      "stacks.net.providers.allow.0.source",
+      "stacks.net.providers.allow.1.source",
+    ]);
+  });
+
   it("uses one stack name rule in the registry and in grants", () => {
     expect(STACK_NAME).toBe(STACK_NAME_RULE);
     for (const name of ["prod-network", "a", "x1", "a".repeat(63)])

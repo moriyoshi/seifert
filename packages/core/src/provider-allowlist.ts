@@ -12,12 +12,48 @@ import {
 /** Always allowed: `terraform_data` and `terraform_remote_state`. Never in a lock file. */
 export const BUILTIN_TERRAFORM_PROVIDER = "terraform.io/builtin/terraform";
 
-/** Providers whose resources can read local files, call out over HTTP or run programs. */
+/** Providers that can read local files: allowed only together with a required obligation. */
 export const SECURITY_SENSITIVE_PROVIDERS: readonly string[] = [
   "registry.terraform.io/hashicorp/local",
-  "registry.terraform.io/hashicorp/http",
-  "registry.terraform.io/hashicorp/external",
 ];
+
+/**
+ * Provider types refused on every stack, with no exception (decided 2026-12-25): `external` runs
+ * any program in the image during `plan` (the runner's `node` included), and `http` sends requests
+ * with headers of the configuration's choice, so either could call the runner's loopback
+ * credentials endpoint with the authorization token Terraform can read from its own environment,
+ * or the ECS task role's credentials endpoint.
+ */
+export const DENIED_PROVIDER_TYPES: readonly string[] = ["http", "external"];
+
+/**
+ * The namespaces that publish {@link DENIED_PROVIDER_TYPES} under those names: HashiCorp's own,
+ * OpenTofu's fork of them, and the legacy `-` namespace of pre-0.13 configurations. The host is
+ * not looked at, so a mirror or another registry serving them under the same namespace and type
+ * (`registry.opentofu.org/hashicorp/http`, a private registry's copy) is refused too. The same
+ * capability published under another namespace cannot be enumerated: the allow-list is exact, so
+ * such a provider is refused unless a stack lists it by its full source.
+ */
+export const DENIED_PROVIDER_NAMESPACES: readonly string[] = [
+  "hashicorp",
+  "opentofu",
+  "-",
+];
+
+/** Whether a provider source address is refused on every stack (see {@link DENIED_PROVIDER_TYPES}). */
+export function isDeniedProvider(source: string): boolean {
+  const parts = source.toLowerCase().split("/");
+  if (parts.length !== 3) return false;
+  const [, namespace, type] = parts as [string, string, string];
+  return (
+    DENIED_PROVIDER_NAMESPACES.includes(namespace) &&
+    DENIED_PROVIDER_TYPES.includes(type)
+  );
+}
+
+function deniedMessage(source: string): string {
+  return `provider ${source} is refused on every stack: it can send requests or run programs during plan, which could reach the runner's credentials endpoints`;
+}
 
 export const providerAllowEntrySchema = z.strictObject({
   /** The full source address, exactly as the lock file writes it. */
@@ -52,6 +88,22 @@ export interface ProviderIssue {
 }
 
 /**
+ * The entries of an allow-list that name a refused provider ({@link isDeniedProvider}). The
+ * registry refuses them, the image build refuses them in the deployment's union, and the runner
+ * refuses a job whose recorded allow-list still has one.
+ */
+export function deniedProviderEntries(
+  entries: readonly ProviderAllowEntry[],
+  path = "providers.allow",
+): ProviderIssue[] {
+  return entries.flatMap((entry, i) =>
+    isDeniedProvider(entry.source)
+      ? [{ path: `${path}[${i}].source`, message: deniedMessage(entry.source) }]
+      : [],
+  );
+}
+
+/**
  * Validate a stack's additions. Security-sensitive providers must name a required obligation, and
  * when the stack's obligation ids are known, the obligation must exist.
  */
@@ -60,7 +112,7 @@ export function validateProviderAllowList(
   knownObligations?: ReadonlySet<string>,
   path = "providers.allow",
 ): ProviderIssue[] {
-  const issues: ProviderIssue[] = [];
+  const issues: ProviderIssue[] = deniedProviderEntries(entries, path);
   const seen = new Set<string>();
   for (const [i, entry] of entries.entries()) {
     if (seen.has(entry.source))
@@ -69,13 +121,14 @@ export function validateProviderAllowList(
         message: `duplicate provider ${entry.source}`,
       });
     seen.add(entry.source);
+    if (isDeniedProvider(entry.source)) continue;
     if (
       SECURITY_SENSITIVE_PROVIDERS.includes(entry.source) &&
       entry.requireObligation === undefined
     )
       issues.push({
         path: `${path}[${i}].requireObligation`,
-        message: `${entry.source} can read local files, call out or run programs; allowing it requires an obligation`,
+        message: `${entry.source} can read local files; allowing it requires an obligation`,
       });
     if (
       entry.requireObligation !== undefined &&
@@ -94,7 +147,10 @@ interface EffectiveEntry extends ProviderAllowEntry {
   constraints?: VersionConstraint[];
 }
 
-/** The effective allow-list: the defaults, with a stack entry replacing a default of the same source. */
+/**
+ * The effective allow-list: the defaults, with a stack entry replacing a default of the same source.
+ * An entry for a refused provider gives it nothing: every check refuses it before looking here.
+ */
 export function effectiveAllowList(
   stackEntries: readonly ProviderAllowEntry[],
   defaults: readonly ProviderAllowEntry[] = DEFAULT_PROVIDER_ALLOW_LIST,
@@ -123,6 +179,8 @@ function checkProvider(
   path: string,
 ): ProviderIssue | undefined {
   if (source === BUILTIN_TERRAFORM_PROVIDER) return undefined;
+  // Checked before the allow-list, so no entry can let one through (defense in depth).
+  if (isDeniedProvider(source)) return { path, message: deniedMessage(source) };
   const entry = allow.get(source);
   if (!entry)
     return {

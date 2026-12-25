@@ -423,7 +423,7 @@ describe("plan job", () => {
     );
     expect(external.status).toBe("PRECONDITION_FAILED");
     expect(external.issues[0]?.message).toMatch(
-      /hashicorp\/external is not on the stack's allow-list/,
+      /hashicorp\/external is refused on every stack/,
     );
     const old = await runPlanJob(
       planJob(),
@@ -433,6 +433,33 @@ describe("plan job", () => {
       {
         path: "stack.terraformVersion",
         message: "the runner's Terraform 1.9.0 does not satisfy ~> 1.15.0",
+      },
+    ]);
+  });
+  it("refuses a job record whose allow-list names http or external, before init", async () => {
+    const report = await runPlanJob(
+      planJob({
+        stack: {
+          ...STACK,
+          providers: {
+            allow: [
+              {
+                source: "registry.terraform.io/hashicorp/http",
+                requireObligation: "security",
+              },
+            ],
+          },
+        },
+      }),
+      (await context()).ctx,
+    );
+    expect(report.status).toBe("PRECONDITION_FAILED");
+    expect(report.issues).toEqual([
+      {
+        path: "stack.providers.allow[0].source",
+        message: expect.stringMatching(
+          /hashicorp\/http is refused on every stack/,
+        ),
       },
     ]);
   });

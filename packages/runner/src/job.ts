@@ -16,6 +16,7 @@ import {
   checkLockedProviders,
   checkPlanProviders,
   checkSelectedProviders,
+  deniedProviderEntries,
   type ExcludedChange,
   type ExclusionOptions,
   type ExclusionOutcome,
@@ -624,6 +625,13 @@ async function prepare(
     const lockFile = parseLockFile(lockText);
     if (!lockFile.ok)
       throw refuse([{ path: "lockFile", message: lockFile.error }]);
+    // Defense in depth: the registry refuses `http` and `external` on every stack, and so does
+    // the runner, whatever the job record's allow-list says.
+    const deniedEntries = deniedProviderEntries(
+      stack.providers?.allow ?? [],
+      "stack.providers.allow",
+    );
+    if (deniedEntries.length) throw refuse(deniedEntries);
     const allow = effectiveAllowList(stack.providers?.allow ?? []);
     const lockedIssues = checkLockedProviders(lockFile.providers, allow);
     if (lockedIssues.length) throw refuse(lockedIssues);

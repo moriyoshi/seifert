@@ -9,6 +9,7 @@ import {
   DEFAULT_PROVIDER_ALLOW_LIST,
   type DeploymentConfig,
   type DeploymentValidationIssue,
+  deniedProviderEntries,
   deploymentRegistryOptions,
   deriveDeployment,
   type ProviderAllowEntry,
@@ -190,6 +191,10 @@ export function providerSets(
   for (const entry of DEFAULT_PROVIDER_ALLOW_LIST) add(entry);
   for (const stack of registry.values())
     for (const entry of stack.providers.allow) add(entry);
+  // The registry refuses them already; the image's mirror must never hold one either.
+  const denied = deniedProviderEntries([...entries.values()], "mirror");
+  if (denied.length)
+    throw new Error(denied.map((issue) => issue.message).join("; "));
   const sets = new Map<string, ProviderAllowEntry>();
   for (const [key, entry] of [...entries].sort(([a], [b]) =>
     a < b ? -1 : 1,

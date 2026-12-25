@@ -5,7 +5,9 @@ import {
   checkPlanProviders,
   checkSelectedProviders,
   DEFAULT_PROVIDER_ALLOW_LIST,
+  deniedProviderEntries,
   effectiveAllowList,
+  isDeniedProvider,
   providerAllowEntrySchema,
   providerObligations,
   validateProviderAllowList,
@@ -15,6 +17,8 @@ import { parsedFixture, plan } from "./test-support/plans.js";
 const AWS = "registry.terraform.io/hashicorp/aws";
 const ARCHIVE = "registry.terraform.io/hashicorp/archive";
 const EXTERNAL = "registry.terraform.io/hashicorp/external";
+const HTTP = "registry.terraform.io/hashicorp/http";
+const LOCAL = "registry.terraform.io/hashicorp/local";
 
 describe("provider allow-list", () => {
   it("defaults to aws, random, time and tls", () => {
@@ -41,35 +45,105 @@ describe("provider allow-list", () => {
         [
           { source: ARCHIVE },
           { source: ARCHIVE },
-          { source: EXTERNAL },
-          {
-            source: "registry.terraform.io/hashicorp/http",
-            requireObligation: "nope",
-          },
+          { source: LOCAL },
+          { source: LOCAL, requireObligation: "nope" },
         ],
         new Set(["security"]),
       ).map((i) => i.path),
     ).toEqual([
       "providers.allow[1].source",
       "providers.allow[2].requireObligation",
+      "providers.allow[3].source",
       "providers.allow[3].requireObligation",
     ]);
     expect(
       validateProviderAllowList(
-        [{ source: EXTERNAL, requireObligation: "security" }],
+        [{ source: LOCAL, requireObligation: "security" }],
         new Set(["security"]),
       ),
     ).toEqual([]);
   });
+  it("refuses http and external on every stack, whatever the entry says", () => {
+    expect(
+      validateProviderAllowList(
+        [
+          { source: EXTERNAL, requireObligation: "security" },
+          { source: HTTP, versions: ">= 3.0" },
+          { source: ARCHIVE },
+        ],
+        new Set(["security"]),
+      ),
+    ).toEqual([
+      {
+        path: "providers.allow[0].source",
+        message: expect.stringMatching(
+          /hashicorp\/external is refused on every stack/,
+        ),
+      },
+      {
+        path: "providers.allow[1].source",
+        message: expect.stringMatching(/hashicorp\/http is refused/),
+      },
+    ]);
+    // Mirrors and forks under the same namespace and type, and the legacy namespace.
+    for (const source of [
+      HTTP,
+      EXTERNAL,
+      "registry.opentofu.org/hashicorp/http",
+      "registry.opentofu.org/opentofu/external",
+      "registry.terraform.io/opentofu/http",
+      "registry.terraform.io/-/external",
+      "mirror.example.com/hashicorp/http",
+      "REGISTRY.TERRAFORM.IO/HASHICORP/HTTP",
+    ])
+      expect(isDeniedProvider(source), source).toBe(true);
+    for (const source of [
+      LOCAL,
+      AWS,
+      "registry.terraform.io/hashicorp/http-full",
+      "registry.terraform.io/someone/http",
+      "terraform.io/builtin/terraform",
+    ])
+      expect(isDeniedProvider(source), source).toBe(false);
+    expect(
+      deniedProviderEntries(
+        [{ source: AWS }, { source: HTTP }],
+        "stack.providers.allow",
+      ).map((i) => i.path),
+    ).toEqual(["stack.providers.allow[1].source"]);
+    // No entry lets one through: lock file, selections and plan all refuse it.
+    const allow = effectiveAllowList([{ source: HTTP }, { source: EXTERNAL }]);
+    expect(
+      checkLockedProviders(
+        [
+          { source: HTTP, version: "3.4.0", hashes: [] },
+          { source: EXTERNAL, version: "2.3.0", hashes: [] },
+        ],
+        allow,
+      ).map((i) => i.message),
+    ).toEqual([
+      expect.stringMatching(/hashicorp\/http is refused on every stack/),
+      expect.stringMatching(/hashicorp\/external is refused on every stack/),
+    ]);
+    expect(
+      checkSelectedProviders(new Map([[HTTP, "3.4.0"]]), allow),
+    ).toHaveLength(1);
+    expect(
+      checkPlanProviders(
+        plan([{ address: "data.http.x", actions: ["read"], provider: HTTP }]),
+        allow,
+      ),
+    ).toHaveLength(1);
+  });
   it("checks locked and selected providers, always rejecting", () => {
     const allow = effectiveAllowList([
       { source: AWS, versions: ">= 6.0, < 7.0" },
-      { source: EXTERNAL, requireObligation: "security" },
+      { source: LOCAL, requireObligation: "security" },
     ]);
     const locked = [
       { source: AWS, version: "7.1.0", hashes: [] },
       { source: ARCHIVE, version: "2.0.0", hashes: [] },
-      { source: EXTERNAL, version: "2.3.0", hashes: [] },
+      { source: LOCAL, version: "2.5.0", hashes: [] },
       {
         source: "registry.terraform.io/hashicorp/random",
         version: "3.0.0-beta",

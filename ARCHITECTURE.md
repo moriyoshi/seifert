@@ -869,7 +869,20 @@ still applies; the plan must not be `STALE`.
 - Exact source addresses with optional version ranges; no wildcards.
 - The deployment default is `registry.terraform.io/hashicorp/aws`, `hashicorp/random`, `hashicorp/time`,
   `hashicorp/tls`, plus the built-in `terraform.io/builtin/terraform`. A stack adds others itself (`archive`, `null`
-  and so on). `local`, `http` and `external` can be added only together with a required security obligation.
+  and so on). `local` can be added only together with a required security obligation.
+- **`http` and `external` are refused on every stack, with no exception** (decided 2026-12-25; no obligation can
+  allow them). `external` runs any program in the image during `plan` (the runner's own `node` included), and `http`
+  sends requests with headers of the configuration's choice, so either could call the runner's loopback credentials
+  endpoint with the authorization token Terraform can read from its own environment, or the ECS task role's
+  credentials endpoint. The deny rule is by namespace and type, on any host: `hashicorp/http`, `hashicorp/external`,
+  OpenTofu's `opentofu/...` forks and the legacy `-/...` addresses, so a mirror or another registry serving them
+  under those names is refused too (`isDeniedProvider` in `core/provider-allowlist.ts`). It is checked at registry
+  validation (`stacks.<name>.providers.allow.<i>.source`), when the image's mirror is assembled from the defaults and
+  every stack's list (`seifert build`), and again in the runner: a job record whose allow-list names one is refused,
+  and the lock file, `init`'s provider selections and the plan's providers are checked against the deny rule before
+  the allow-list. Providers offering the same capability under another namespace cannot be enumerated; the
+  allow-list is exact-source, so such a provider is refused unless a stack lists it by its full source, and a
+  reviewer of the registry must treat any such addition as what it is.
 - A provider outside the list is always a rejection (`PRECONDITION_FAILED`, naming the provider and the module that
   requires it). There is no exclude mode for providers: Terraform cannot initialize without them, and providers such as
   `external` run code during `plan`.
@@ -984,8 +997,9 @@ exclusion, upload artifacts; or, for an apply: fetch, verify the plan hash, re-c
   - The runner serves credentials on a loopback container-credentials endpoint and sets only
     `AWS_CONTAINER_CREDENTIALS_FULL_URI` and `AWS_CONTAINER_AUTHORIZATION_TOKEN` for Terraform. Functions such as
     `file("/proc/self/environ")` are evaluated during `plan` and their values reach the plan JSON; with this design they
-    can only reveal a loopback URL and a token that are useless outside the sandbox. The `http` provider is not allowed,
-    so configuration cannot call the endpoint itself.
+    can only reveal a loopback URL and a token that are useless outside the sandbox. The `http` and `external`
+    providers are refused on every stack ([Provider allow-list](#provider-allow-list)), so configuration cannot call
+    the endpoint itself.
   - Terraform's environment is built from an allow-list, not by stripping the runner's: only egress proxy and TLS
     trust variables are inherited, and everything else (`PATH` set to the terraform binary's directory, `HOME`,
     `TMPDIR`, `TF_IN_AUTOMATION`, `TF_INPUT=0`, `CHECKPOINT_DISABLE`, the endpoint variables, the region, the shared

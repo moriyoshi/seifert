@@ -5,6 +5,7 @@ import { inflateRawSync } from "node:zlib";
 import { afterAll, describe, expect, it } from "vitest";
 import { ApiClientError, resolveToken, SeifertClient } from "./client.js";
 import { main } from "./main.js";
+import { providerSets } from "./operator.js";
 import { crc32, zip } from "./zip.js";
 
 const EXAMPLE = join(import.meta.dirname, "../../../deployments/aws-example");
@@ -37,6 +38,25 @@ function io(
 const TOKEN = "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ4In0.c2ln";
 
 describe("seifert operator commands", () => {
+  it("never mirrors http or external into the runner image", () => {
+    const registry = new Map([
+      [
+        "a",
+        {
+          providers: {
+            allow: [{ source: "registry.terraform.io/hashicorp/external" }],
+          },
+        },
+      ],
+    ]);
+    expect(() => providerSets(registry as never)).toThrow(
+      /hashicorp\/external is refused on every stack/,
+    );
+    expect(
+      [...providerSets(new Map() as never).values()].map((e) => e.source),
+    ).toContain("registry.terraform.io/hashicorp/aws");
+  });
+
   it("validates the example deployment and compiles its registry", async () => {
     const t = io();
     const code = await main(
