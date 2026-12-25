@@ -345,12 +345,40 @@ export interface RunnerReportRecord {
   lock?: { mayBeHeld: boolean; id?: string };
   report: JsonValue;
 }
+/**
+ * A runner's claim of a phase (S9): written once, when the runner starts working on the phase, by
+ * the invocation that does the work. An executor without a backend view of its runs (Lambda: no
+ * API lists or describes an invocation) reads it for `find` and `status`, and a second invocation
+ * for the same phase (an at-least-once delivery) finds the claim taken and does nothing.
+ */
+export interface RunnerStartRecord {
+  phase: JobPhase;
+  at: number;
+  /** The backend's identifier of the run (the Lambda request ID). */
+  invocation: string;
+  /** When the backend stops the run at the latest (Lambda's `Lambda-Runtime-Deadline-Ms`). */
+  deadlineAt?: number;
+}
+/**
+ * A request that the runner stop a phase gracefully (S9), for executors that cannot signal the
+ * runner (Lambda has no stop API): `Executor.cancel` writes it, the runner polls for it and takes
+ * the same path as SIGTERM. The first request is kept.
+ */
+export interface RunnerStopRequest {
+  phase: JobPhase;
+  at: number;
+  reason: string;
+}
 export interface RunnerRecords {
   progress: RunnerProgressRecord[];
   warnings: JsonValue[];
   artifacts: ArtifactPointerRecord[];
   /** One report per phase. */
   reports: Partial<Record<JobPhase, RunnerReportRecord>>;
+  /** The runner's claims of phases (absent when there is none). */
+  starts?: Partial<Record<JobPhase, RunnerStartRecord>>;
+  /** Stop requests by phase (absent when there is none). */
+  stops?: Partial<Record<JobPhase, RunnerStopRequest>>;
 }
 
 /**
@@ -366,6 +394,11 @@ export interface RunnerJournal {
   artifact(pointer: ArtifactPointerRecord): Promise<void>;
   /** Written once per phase; a second, different report for a phase is refused. */
   report(report: RunnerReportRecord): Promise<void>;
+  /**
+   * Claim a phase (written once per phase). A claim by another invocation is refused with
+   * `RunnerJournalConflictError`; the same claim again is accepted.
+   */
+  started(start: RunnerStartRecord): Promise<void>;
 }
 
 export type StoreOp =
@@ -469,6 +502,11 @@ export interface Store {
   /** The runner's writer for one job. */
   runnerJournal(jobId: string): RunnerJournal;
   readRunnerRecords(jobId: string): Promise<RunnerRecords>;
+  /**
+   * Ask the runner of a job's phase to stop (S9, `RUN#<jobId>`): idempotent, the first request is
+   * kept. Written by the `steps` role (an executor's `cancel`), read by the runner.
+   */
+  requestRunnerStop(jobId: string, request: RunnerStopRequest): Promise<void>;
   close?(): void | Promise<void>;
 }
 
@@ -621,6 +659,25 @@ export function checkArtifactPointer(pointer: ArtifactPointerRecord): void {
   if (!/^[0-9a-f]{64}$/.test(pointer.sha256))
     throw new StoreUsageError("an artifact's sha256 is 64 hex digits");
   time(pointer.size, "artifact size");
+}
+/** Check a runner's phase claim before an adapter writes it. */
+export function checkRunnerStart(start: RunnerStartRecord): void {
+  if (start.phase !== "plan" && start.phase !== "apply")
+    throw new StoreUsageError("a start's phase is plan or apply");
+  time(start.at, "start time");
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(start.invocation))
+    throw new StoreUsageError("invalid invocation id");
+  if (start.deadlineAt !== undefined) time(start.deadlineAt, "start deadline");
+}
+/** Check a stop request before an adapter writes it. */
+export function checkRunnerStop(request: RunnerStopRequest): void {
+  if (request.phase !== "plan" && request.phase !== "apply")
+    throw new StoreUsageError("a stop request's phase is plan or apply");
+  time(request.at, "stop request time");
+  if (typeof request.reason !== "string" || request.reason.length > 256)
+    throw new StoreUsageError(
+      "a stop request's reason is at most 256 characters",
+    );
 }
 /** Whether two JSON values are equal (for the idempotent runner writes). */
 export function sameJson(a: unknown, b: unknown): boolean {

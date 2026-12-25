@@ -8,6 +8,8 @@ import {
   type CredentialRecord,
   checkArtifactPointer,
   checkRunnerJobId,
+  checkRunnerStart,
+  checkRunnerStop,
   checkTransaction,
   type DecisionRecord,
   type JobRecord,
@@ -19,6 +21,8 @@ import {
   RunnerJournalConflictError,
   type RunnerRecords,
   type RunnerReportRecord,
+  type RunnerStartRecord,
+  type RunnerStopRequest,
   type StackState,
   type Store,
   type StoreOp,
@@ -75,6 +79,10 @@ CREATE INDEX IF NOT EXISTS runner_entries_by_job ON runner_entries (job_id, kind
 CREATE TABLE IF NOT EXISTS runner_artifacts (
   job_id TEXT NOT NULL, name TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (job_id, name));
 CREATE TABLE IF NOT EXISTS runner_reports (
+  job_id TEXT NOT NULL, phase TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (job_id, phase));
+CREATE TABLE IF NOT EXISTS runner_starts (
+  job_id TEXT NOT NULL, phase TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (job_id, phase));
+CREATE TABLE IF NOT EXISTS runner_stops (
   job_id TEXT NOT NULL, phase TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (job_id, phase));
 `;
 
@@ -510,20 +518,12 @@ export class SqliteStore implements Store {
             );
           return;
         }
-        if (table === "runner_artifacts")
-          this.run(
-            "INSERT INTO runner_artifacts (job_id, name, data) VALUES (?, ?, ?)",
-            jobId,
-            key,
-            json(value),
-          );
-        else
-          this.run(
-            "INSERT INTO runner_reports (job_id, phase, data) VALUES (?, ?, ?)",
-            jobId,
-            key,
-            json(value),
-          );
+        this.run(
+          `INSERT INTO ${table} (job_id, ${table === "runner_artifacts" ? "name" : "phase"}, data) VALUES (?, ?, ?)`,
+          jobId,
+          key,
+          json(value),
+        );
       });
     return {
       jobId,
@@ -550,7 +550,32 @@ export class SqliteStore implements Store {
           report,
           `the job's ${report.phase} report`,
         ),
+      started: async (start: RunnerStartRecord) => {
+        checkRunnerStart(start);
+        once(
+          "runner_starts",
+          start.phase,
+          start,
+          `the job's ${start.phase} phase claim`,
+        );
+      },
     };
+  }
+
+  async requestRunnerStop(
+    jobId: string,
+    request: RunnerStopRequest,
+  ): Promise<void> {
+    checkRunnerJobId(jobId);
+    checkRunnerStop(request);
+    this.writing(() =>
+      this.run(
+        "INSERT OR IGNORE INTO runner_stops (job_id, phase, data) VALUES (?, ?, ?)",
+        jobId,
+        request.phase,
+        json(request),
+      ),
+    );
   }
 
   async readRunnerRecords(jobId: string): Promise<RunnerRecords> {
@@ -584,7 +609,24 @@ export class SqliteStore implements Store {
         (row) => parse<ArtifactPointerRecord>(row) as ArtifactPointerRecord,
       ),
       reports,
+      ...this.byPhase<RunnerStartRecord>("runner_starts", "starts", jobId),
+      ...this.byPhase<RunnerStopRequest>("runner_stops", "stops", jobId),
     };
+  }
+
+  private byPhase<T>(
+    table: "runner_starts" | "runner_stops",
+    key: "starts" | "stops",
+    jobId: string,
+  ): Record<string, Partial<Record<"plan" | "apply", T>>> {
+    const found: Partial<Record<"plan" | "apply", T>> = {};
+    for (const row of this.all(
+      `SELECT phase, data FROM ${table} WHERE job_id = ?`,
+      jobId,
+    ))
+      if (row.phase === "plan" || row.phase === "apply")
+        found[row.phase] = parse<T>(row) as T;
+    return Object.keys(found).length ? { [key]: found } : {};
   }
 
   close(): void {

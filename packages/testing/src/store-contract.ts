@@ -674,6 +674,49 @@ export function storeContract(
           });
           expect(() => store.runnerJournal("../x")).toThrow(StoreUsageError);
         }));
+
+      it("keeps one claim per phase and the first stop request per phase", () =>
+        using(async (store) => {
+          const jobId = fresh("job");
+          const journal = store.runnerJournal(jobId);
+          const start = {
+            phase: "plan" as const,
+            at: 10,
+            invocation: "8476a536-e9f4-11e8-9739-2dfe598c3fcd",
+            deadlineAt: 900_010,
+          };
+          await journal.started(start);
+          await journal.started({ ...start });
+          await expect(
+            journal.started({ ...start, invocation: "another-invocation" }),
+          ).rejects.toThrow(RunnerJournalConflictError);
+          await expect(
+            journal.started({ ...start, invocation: "../x" }),
+          ).rejects.toThrow(StoreUsageError);
+          expect((await store.readRunnerRecords(jobId)).stops).toBeUndefined();
+          const stop = { phase: "plan" as const, at: 20, reason: "cancelled" };
+          await store.requestRunnerStop(jobId, stop);
+          await store.requestRunnerStop(jobId, {
+            ...stop,
+            at: 30,
+            reason: "again",
+          });
+          await expect(
+            store.requestRunnerStop(jobId, {
+              ...stop,
+              reason: "x".repeat(257),
+            }),
+          ).rejects.toThrow(StoreUsageError);
+          await expect(store.requestRunnerStop("../x", stop)).rejects.toThrow(
+            StoreUsageError,
+          );
+          const records = await store.readRunnerRecords(jobId);
+          expect(records.starts).toEqual({ plan: start });
+          expect(records.stops).toEqual({ plan: stop });
+          const other = await store.readRunnerRecords(fresh("other"));
+          expect(other.starts).toBeUndefined();
+          expect(other.stops).toBeUndefined();
+        }));
     });
 
     describe("scheduler", () => {

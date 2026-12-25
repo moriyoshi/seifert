@@ -7,6 +7,8 @@ import {
   type CredentialRecord,
   checkArtifactPointer,
   checkRunnerJobId,
+  checkRunnerStart,
+  checkRunnerStop,
   checkTransaction,
   type DecisionRecord,
   type JobPhase,
@@ -20,6 +22,8 @@ import {
   type RunnerProgressRecord,
   type RunnerRecords,
   type RunnerReportRecord,
+  type RunnerStartRecord,
+  type RunnerStopRequest,
   type StackState,
   type Store,
   type StoreOp,
@@ -44,6 +48,8 @@ interface RunnerState {
   warnings: JsonValue[];
   artifacts: Map<string, ArtifactPointerRecord>;
   reports: Partial<Record<JobPhase, RunnerReportRecord>>;
+  starts: Partial<Record<JobPhase, RunnerStartRecord>>;
+  stops: Partial<Record<JobPhase, RunnerStopRequest>>;
 }
 
 const copy = <T>(value: T): T => structuredClone(value);
@@ -303,7 +309,14 @@ export class MemoryStore implements Store {
   private runnerState(jobId: string): RunnerState {
     let state = this.runner.get(jobId);
     if (!state) {
-      state = { progress: [], warnings: [], artifacts: new Map(), reports: {} };
+      state = {
+        progress: [],
+        warnings: [],
+        artifacts: new Map(),
+        reports: {},
+        starts: {},
+        stops: {},
+      };
       this.runner.set(jobId, state);
     }
     return state;
@@ -346,7 +359,29 @@ export class MemoryStore implements Store {
           );
         state.reports[report.phase] = copy(report);
       },
+      started: async (start) => {
+        checkRunnerStart(start);
+        await this.pause();
+        const state = this.runnerState(jobId);
+        const existing = state.starts[start.phase];
+        if (existing && !sameJson(existing, start))
+          throw new RunnerJournalConflictError(
+            `the job's ${start.phase} phase is already claimed`,
+          );
+        state.starts[start.phase] = copy(start);
+      },
     };
+  }
+
+  async requestRunnerStop(
+    jobId: string,
+    request: RunnerStopRequest,
+  ): Promise<void> {
+    checkRunnerJobId(jobId);
+    checkRunnerStop(request);
+    await this.pause();
+    const state = this.runnerState(jobId);
+    state.stops[request.phase] ??= copy(request);
   }
 
   async readRunnerRecords(jobId: string): Promise<RunnerRecords> {
@@ -361,6 +396,8 @@ export class MemoryStore implements Store {
         a.name < b.name ? -1 : 1,
       ),
       reports: state.reports,
+      ...(Object.keys(state.starts).length ? { starts: state.starts } : {}),
+      ...(Object.keys(state.stops).length ? { stops: state.stops } : {}),
     });
   }
 }

@@ -7,6 +7,8 @@ import {
   type CredentialRecord,
   checkArtifactPointer,
   checkRunnerJobId,
+  checkRunnerStart,
+  checkRunnerStop,
   checkTransaction,
   type DecisionRecord,
   type JobRecord,
@@ -19,6 +21,8 @@ import {
   type RunnerProgressRecord,
   type RunnerRecords,
   type RunnerReportRecord,
+  type RunnerStartRecord,
+  type RunnerStopRequest,
   type StackState,
   type Store,
   type StoreOp,
@@ -46,7 +50,7 @@ import { DynamoStoreError, DynamoTransactionCanceledError } from "./errors.js";
  * | Item | PK | SK |
  * |---|---|---|
  * | Job | `JOB#<id>` | `JOB` |
- * | Runner records | `RUN#<jobId>` | `P#<at>#<seq>`, `W#<at>#<seq>`, `A#<name>`, `REPORT#<phase>` |
+ * | Runner records | `RUN#<jobId>` | `P#<at>#<seq>`, `W#<at>#<seq>`, `A#<name>`, `REPORT#<phase>`, `START#<phase>`, `STOP#<phase>` |
  * | Queue entry | `STACK#<name>` | `Q#<position>#<jobId>` |
  * | Lease | `STACK#<name>` | `LEASE` |
  * | Stack state | `STACK#<name>` | `STATE` |
@@ -565,7 +569,40 @@ export class DynamoStore implements Store {
           report,
           `the job's ${report.phase} report`,
         ),
+      started: async (start: RunnerStartRecord) => {
+        checkRunnerStart(start);
+        await putOnce(
+          `START#${start.phase}`,
+          start,
+          `the job's ${start.phase} phase claim`,
+        );
+      },
     };
+  }
+
+  /** A stop request: `RUN#<jobId>` / `STOP#<phase>`, the first one kept. */
+  async requestRunnerStop(
+    jobId: string,
+    request: RunnerStopRequest,
+  ): Promise<void> {
+    checkRunnerJobId(jobId);
+    checkRunnerStop(request);
+    try {
+      await this.client.request("PutItem", {
+        TableName: this.table,
+        Item: data(request, {
+          PK: s(`RUN#${jobId}`),
+          SK: s(`STOP#${request.phase}`),
+        }),
+        ConditionExpression: NOT_EXISTS,
+      });
+    } catch (error) {
+      if (
+        !(error instanceof DynamoStoreError) ||
+        error.providerCode !== "ConditionalCheckFailedException"
+      )
+        throw error;
+    }
   }
 
   async readRunnerRecords(jobId: string): Promise<RunnerRecords> {
@@ -587,6 +624,15 @@ export class DynamoStore implements Store {
         records.reports.plan = this.parseData(item);
       else if (sk === "REPORT#apply")
         records.reports.apply = this.parseData(item);
+      else if (sk === "START#plan" || sk === "START#apply") {
+        records.starts ??= {};
+        records.starts[sk === "START#plan" ? "plan" : "apply"] =
+          this.parseData(item);
+      } else if (sk === "STOP#plan" || sk === "STOP#apply") {
+        records.stops ??= {};
+        records.stops[sk === "STOP#plan" ? "plan" : "apply"] =
+          this.parseData(item);
+      }
     }
     return records;
   }
