@@ -1369,3 +1369,10 @@ ones, all fixed:
   drop code issuance and lending answer 403 naming the binding, with nothing stored.
 
 Verified: typecheck, lint, build exit 0; `pnpm test` 1001 passed, 32 skipped; `SEIFERT_TEST_E2E=1` standalone 7 of 7.
+
+## 2026-12-25 — S10 decisions confirmed
+
+The user confirmed the four S10 decisions: no recent sign-in rule on the API (Bearer tokens bounded by
+`maxLifetimeSec`), ALB OIDC as the first IAP (Verified Access `forward-only`), the ALB session bound as the recent
+sign-in limit behind the ALB, and drop code redemption without a Bearer token. Recorded in ARCHITECTURE.md; the
+IAP and recent sign-in open questions are closed.

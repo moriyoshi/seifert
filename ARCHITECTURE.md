@@ -1655,6 +1655,13 @@ to destroy its table, its KMS keys and the audit bucket.
   holds its base credentials. `http` and `external` are refused on every stack. ECS hands its base credentials over
   as Lambda does, with no init process. CodeBuild is dropped.
 
+- (S10, confirmed 2026-12-25) No recent sign-in rule on the API: Bearer tokens are bounded by each issuer's
+  `maxLifetimeSec`. ALB OIDC is the first IAP; Verified Access only as `forward-only` in front of an operator-made
+  endpoint (the `verified-access` module stays Later). Behind the ALB, the session bound (`recentAuth.source:
+  proxy-session`, 15 minutes in the example) is the recent sign-in limit, accepted as no stronger than an `iat`
+  check; an IdP carrying `auth_time` or WebAuthn may strengthen it Later. Drop code redemption takes no Bearer token:
+  the code and the credentials' principal binding are its authentication.
+
 - (S8, confirmed 2026-12-25) Lent credentials are bound to the plan job's ID and decrypted by the apply's runner
   through its `seifert:plan` tag; `suppliedBy` means eligible for a listed obligation, not having approved (with
   `approval: none`, any principal with `credentials:supply`); `principalBinding` has no default; an `assume` slot on a
@@ -1664,11 +1671,6 @@ to destroy its table, its KMS keys and the audit bucket.
 ## Open questions
 
 - Which identity provider issues human tokens, and where do groups come from?
-- Which IAP fronts the dashboard first: Verified Access or ALB OIDC? S10 built ALB OIDC (with `forward-only` for an
-  operator-made Verified Access endpoint); the `verified-access` module waits for the answer.
-- (S10) Recent sign-in behind the ALB: its assertion has no `auth_time`, so S10 bounds the ALB session itself
-  (`recentAuth.source: proxy-session`, users sign in again through the IdP every `maxAgeSec`). Accept that, or require
-  an IdP whose user info carries `auth_time`, or add WebAuthn confirmation in the dashboard.
 - Is AWS IAM Identity Center how approvers obtain credentials? S8 implements both bindings (`identity-center` with
   an email or prefix mapping, and an explicit `mapping`); a slot must name one. Which one deployments use, and
   whether Identity Center user names are email addresses there, is still open.

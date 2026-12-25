@@ -7,10 +7,6 @@
 - Later (S10): directory resolver adapters (Google Directory, Okta, Entra Graph, with a short cache) once the IdP is
   chosen; the port, the static resolver and the hook in `http/auth.ts` are built. WebAuthn confirmation for
   destructive tiers in the dashboard.
-- Decision needed (S10): recent sign-in behind the ALB. Its assertion has no `auth_time`, so the example bounds the
-  ALB session (`recentAuth.source: proxy-session`, 15 minutes, users sign in again that often). Accept, or require an
-  IdP whose user info carries `auth_time`, or WebAuthn. Also to confirm: no recent sign-in rule on the API (Bearer
-  tokens bounded by `maxLifetimeSec`), drop code redemption without a Bearer token, ALB OIDC as the first IAP.
 - Later: minting Seifert tokens (the token issuer for machine clients); the claim set is fixed in
   `seifertTokenClaimsSchema`.
 - Later (S10): a secondary index only if finished jobs by principal or a cross-stack job history is wanted; every S10
