@@ -11,7 +11,9 @@ import {
   jobDetailResponseSchema,
   jobResponseSchema,
   type ReasonRequest,
+  type RedeemDropCodeRequest,
   reasonRequestSchema,
+  redeemDropCodeRequestSchema,
   type SubmitJobRequest,
   type SupplyCredentialsRequest,
   submitJobRequestSchema,
@@ -67,7 +69,8 @@ export async function resolveToken(sources: TokenSources): Promise<string> {
 
 export interface ClientOptions {
   url: string;
-  token: string;
+  /** The Bearer token; absent only for a drop code redemption, which the code authenticates. */
+  token?: string;
   fetch?: typeof fetch;
 }
 
@@ -102,7 +105,9 @@ export class SeifertClient {
     const response = await (this.options.fetch ?? fetch)(url, {
       method,
       headers: {
-        authorization: `Bearer ${this.options.token}`,
+        ...(this.options.token
+          ? { authorization: `Bearer ${this.options.token}` }
+          : {}),
         accept: "application/json",
         ...(body === undefined ? {} : { "content-type": "application/json" }),
         ...headers,
@@ -250,6 +255,19 @@ export class SeifertClient {
       `v1/plans/${encodeURIComponent(planId)}/credentials`,
       supplyCredentialsResponseSchema,
       supplyCredentialsRequestSchema.parse(request),
+    );
+  }
+
+  /**
+   * Redeem a dashboard drop code (S10) with the supplier's credentials: no Bearer token, the code
+   * and the credentials' principal binding authenticate the request.
+   */
+  redeemDropCode(request: RedeemDropCodeRequest) {
+    return this.call(
+      "POST",
+      "v1/drop-codes/redeem",
+      supplyCredentialsResponseSchema,
+      redeemDropCodeRequestSchema.parse(request),
     );
   }
 

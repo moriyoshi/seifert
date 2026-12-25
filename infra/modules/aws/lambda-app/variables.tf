@@ -142,3 +142,39 @@ variable "runner_job_policies" {
   default     = []
   nullable    = false
 }
+variable "dashboard_alb" {
+  type = object({
+    listener_arn    = string
+    host            = string
+    priority        = number
+    session_timeout = optional(number, 604800)
+    forward_only    = optional(bool, false)
+    auth = optional(object({
+      cognito = optional(object({
+        user_pool_arn = string
+        client_id     = string
+        domain        = string
+      }))
+      oidc = optional(object({
+        issuer                 = string
+        authorization_endpoint = string
+        token_endpoint         = string
+        user_info_endpoint     = string
+        client_id              = string
+        scope                  = optional(string, "openid")
+      }))
+    }))
+  })
+  validation {
+    condition     = var.dashboard_alb == null || length([for fn in values(var.functions) : fn if contains(fn.http, "dashboard")]) == 1
+    error_message = "dashboard_alb needs exactly one function serving the dashboard over HTTP."
+  }
+  description = "The dashboard function behind an existing ALB listener (S10, ../alb-lambda-target): sign-in at the load balancer (auth) or forward only (Verified Access in front of an internal ALB). Null exposes no dashboard."
+  default     = null
+}
+variable "dashboard_oidc_client_secret" {
+  type        = string
+  description = "The OIDC client secret of dashboard_alb.auth.oidc (stored in Terraform state as part of the listener rule)."
+  default     = null
+  sensitive   = true
+}

@@ -1,6 +1,14 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  cp,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -158,6 +166,50 @@ function bundledFunctions(deployment: DeploymentConfig): string[] {
     .functions.filter((fn) => !fn.roles.includes("runner"))
     .map((fn) => fn.id);
 }
+/** The functions that serve the dashboard role, and so carry the SPA's built files. */
+function dashboardFunctions(deployment: DeploymentConfig): Set<string> {
+  return new Set(
+    deriveDeployment(deployment)
+      .functions.filter((fn) => fn.roles.includes("dashboard"))
+      .map((fn) => fn.id),
+  );
+}
+
+/** Where `pnpm build` writes the dashboard SPA (`packages/ui`, Vite). */
+export const UI_DIST = join(REPOSITORY_ROOT, "packages/ui/dist");
+
+/**
+ * The SPA's built files as ZIP entries under `ui/`, which the dashboard function serves from its
+ * own bundle (S10). Refused when the build is missing (run `pnpm build` first).
+ */
+async function uiEntries(): Promise<{ name: string; data: Uint8Array }[]> {
+  const entries: { name: string; data: Uint8Array }[] = [];
+  const walk = async (directory: string, prefix: string) => {
+    let names: { name: string; isDirectory(): boolean }[];
+    try {
+      names = await readdir(directory, { withFileTypes: true });
+    } catch {
+      throw new CliError(
+        `the dashboard's SPA is not built (${UI_DIST}): run pnpm build first`,
+      );
+    }
+    for (const entry of names.sort((a, b) => (a.name < b.name ? -1 : 1))) {
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) await walk(path, `${prefix}${entry.name}/`);
+      else
+        entries.push({
+          name: `ui/${prefix}${entry.name}`,
+          data: await readFile(path),
+        });
+    }
+  };
+  await walk(UI_DIST, "");
+  if (!entries.some((entry) => entry.name === "ui/index.html"))
+    throw new CliError(
+      `the dashboard's SPA build has no index.html (${UI_DIST})`,
+    );
+  return entries;
+}
 
 const HANDLERS: Record<string, string> = {
   aws: "@moriyoshi/seifert-platform-aws/handler",
@@ -229,7 +281,7 @@ export interface BuildOptions {
 
 /**
  * `seifert build`: the control plane's Lambda ZIPs (`functions/<id>.zip`, one esbuild bundle of the
- * platform's handler as `index.mjs`), the runner bundle, and the runner image's build context
+ * platform's handler as `index.mjs`, and for a dashboard function the SPA under `ui/`), the runner bundle, and the runner image's build context
  * (`runner-image/`: the Dockerfile, the bundle and the provider sets with their lock files).
  */
 export async function build(
@@ -255,9 +307,17 @@ export async function build(
     );
     const code = await readFile(bundleFile);
     await mkdir(join(out, "functions"), { recursive: true });
+    const dashboards = dashboardFunctions(deployment);
+    const ui = dashboards.size ? await uiEntries() : [];
     for (const id of bundledFunctions(deployment)) {
       const path = join(out, "functions", `${id}.zip`);
-      await writeFile(path, zip([{ name: "index.mjs", data: code }]));
+      await writeFile(
+        path,
+        zip([
+          { name: "index.mjs", data: code },
+          ...(dashboards.has(id) ? ui : []),
+        ]),
+      );
       functions[id] = path;
       log(`functions/${id}.zip`);
     }

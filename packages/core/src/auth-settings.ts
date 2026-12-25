@@ -231,10 +231,15 @@ export type IssuerSettingsInput = Refable<
   jwks?: JwksSetting | OutputRef | VariableRef;
 };
 export type ProxySettingsInput = Refable<
-  Omit<ProxySettings, "preset" | "actors" | "canonicalId"> & {
+  Omit<
+    ProxySettings,
+    "preset" | "actors" | "canonicalId" | "recentAuth" | "directory"
+  > & {
     preset?: ProxyPreset;
     actors?: ActorRule[];
     canonicalId?: CanonicalIdRule;
+    recentAuth?: Partial<RecentAuthSettings>;
+    directory?: Omit<DirectorySettings, "claim"> & { claim?: string };
   }
 >;
 

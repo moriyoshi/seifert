@@ -13,11 +13,11 @@ mock_provider "aws" {
 }
 variables {
   name          = "example"
-  tags          = { app = "errtraq" }
+  tags          = { app = "seifert" }
   listener_arn  = "arn:aws:elasticloadbalancing:us-east-1:123456789012:listener/app/example/50dc6c495c0c9188/f2f7dc8efc522ab2"
-  host          = "errtraq.example.com"
+  host          = "seifert.example.com"
   priority      = 100
-  function_name = "example-api"
+  function_name = "example-dashboard"
   function_arn  = "arn:aws:lambda:us-east-1:123456789012:function:example-api"
 }
 run "cognito_rule_signs_in_before_it_forwards" {
@@ -26,11 +26,11 @@ run "cognito_rule_signs_in_before_it_forwards" {
     auth = { cognito = { user_pool_arn = "arn:aws:cognito-idp:us-east-1:123456789012:userpool/us-east-1_Example", client_id = "exampleclientid", domain = "auth.example.com" } }
   }
   assert {
-    condition     = aws_lb_target_group.api.target_type == "lambda" && aws_lb_target_group.api.lambda_multi_value_headers_enabled == true && aws_lb_target_group.api.name == "example-api"
+    condition     = aws_lb_target_group.api.target_type == "lambda" && aws_lb_target_group.api.lambda_multi_value_headers_enabled == true && aws_lb_target_group.api.name == "example-dashboard"
     error_message = "The target group must be a Lambda target group with multi-value headers on."
   }
   assert {
-    condition     = aws_lambda_permission.alb.principal == "elasticloadbalancing.amazonaws.com" && aws_lambda_permission.alb.action == "lambda:InvokeFunction" && aws_lambda_permission.alb.source_arn == aws_lb_target_group.api.arn && aws_lambda_permission.alb.function_name == "example-api" && aws_lambda_permission.alb.source_account == null
+    condition     = aws_lambda_permission.alb.principal == "elasticloadbalancing.amazonaws.com" && aws_lambda_permission.alb.action == "lambda:InvokeFunction" && aws_lambda_permission.alb.source_arn == aws_lb_target_group.api.arn && aws_lambda_permission.alb.function_name == "example-dashboard" && aws_lambda_permission.alb.source_account == null
     error_message = "Only the load balancer service may invoke the function, and only on behalf of this target group."
   }
   assert {
@@ -40,7 +40,7 @@ run "cognito_rule_signs_in_before_it_forwards" {
   assert {
     condition = (
       length(aws_lb_listener_rule.api) == 2 &&
-      alltrue([for r in aws_lb_listener_rule.api : r.listener_arn == var.listener_arn && length(r.condition) >= 1 && alltrue([for c in r.condition : length(c.host_header) == 0 || (length(c.host_header) == 1 && c.host_header[0].values == toset(["errtraq.example.com"]))])]) &&
+      alltrue([for r in aws_lb_listener_rule.api : r.listener_arn == var.listener_arn && length(r.condition) >= 1 && alltrue([for c in r.condition : length(c.host_header) == 0 || (length(c.host_header) == 1 && c.host_header[0].values == toset(["seifert.example.com"]))])]) &&
       aws_lb_listener_rule.api["api_calls"].priority == 100 &&
       aws_lb_listener_rule.api["catch_all"].priority == 101
     )
@@ -49,13 +49,13 @@ run "cognito_rule_signs_in_before_it_forwards" {
   assert {
     condition = (
       length(aws_lb_listener_rule.api["api_calls"].condition) == 2 &&
-      length([for c in aws_lb_listener_rule.api["api_calls"].condition : c if length(c.host_header) == 1 && c.host_header[0].values == toset(["errtraq.example.com"])]) == 1 &&
-      [for c in aws_lb_listener_rule.api["api_calls"].condition : c.path_pattern[0].values if length(c.path_pattern) == 1] == [toset(["/api/0/*"])] &&
+      length([for c in aws_lb_listener_rule.api["api_calls"].condition : c if length(c.host_header) == 1 && c.host_header[0].values == toset(["seifert.example.com"])]) == 1 &&
+      [for c in aws_lb_listener_rule.api["api_calls"].condition : c.path_pattern[0].values if length(c.path_pattern) == 1] == [toset(["/api/*"])] &&
       length(aws_lb_listener_rule.api["catch_all"].condition) == 1 &&
-      one(aws_lb_listener_rule.api["catch_all"].condition).host_header[0].values == toset(["errtraq.example.com"]) &&
+      one(aws_lb_listener_rule.api["catch_all"].condition).host_header[0].values == toset(["seifert.example.com"]) &&
       length(one(aws_lb_listener_rule.api["catch_all"].condition).path_pattern) == 0
     )
-    error_message = "The API rule adds the /api/0/* path to the host; the catch-all matches the host only."
+    error_message = "The API rule adds the /api/* path to the host; the catch-all matches the host only."
   }
   assert {
     condition = alltrue([
@@ -80,13 +80,13 @@ run "cognito_rule_signs_in_before_it_forwards" {
       for r in aws_lb_listener_rule.api : (
         one([for a in r.action : a if a.type == "authenticate-cognito"]).authenticate_cognito[0].user_pool_client_id == "exampleclientid" &&
         one([for a in r.action : a if a.type == "authenticate-cognito"]).authenticate_cognito[0].user_pool_domain == "auth.example.com" &&
-        one([for a in r.action : a if a.type == "authenticate-cognito"]).authenticate_cognito[0].session_cookie_name == "errtraq-example"
+        one([for a in r.action : a if a.type == "authenticate-cognito"]).authenticate_cognito[0].session_cookie_name == "seifert-example"
       )
     ])
     error_message = "Both rules must share the stack's own session cookie, so a sign-in on a page covers its API calls."
   }
   assert {
-    condition     = output.target_group_arn == aws_lb_target_group.api.arn && output.load_balancer_arn == "arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/app/example/50dc6c495c0c9188" && output.api_url == "https://errtraq.example.com"
+    condition     = output.target_group_arn == aws_lb_target_group.api.arn && output.load_balancer_arn == "arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/app/example/50dc6c495c0c9188" && output.api_url == "https://seifert.example.com"
     error_message = "The outputs must carry the target group, the listener's load balancer and the public origin."
   }
 }
@@ -108,7 +108,7 @@ run "oidc_rule_carries_the_secret_in_the_action" {
         [for a in r.action : a.type if a.order == 1] == ["authenticate-oidc"] &&
         [for a in r.action : a.type if a.order == 2] == ["forward"] &&
         one([for a in r.action : a if a.type == "authenticate-oidc"]).authenticate_oidc[0].scope == "openid" &&
-        one([for a in r.action : a if a.type == "authenticate-oidc"]).authenticate_oidc[0].session_cookie_name == "errtraq-example" &&
+        one([for a in r.action : a if a.type == "authenticate-oidc"]).authenticate_oidc[0].session_cookie_name == "seifert-example" &&
         one([for a in r.action : a if a.type == "authenticate-oidc"]).authenticate_oidc[0].user_info_endpoint == "https://idp.example.com/userinfo"
       )
     ])
@@ -147,7 +147,7 @@ run "forward_only_adds_one_rule_that_only_forwards" {
       aws_lb_listener_rule.api["forward"].priority == 100 &&
       aws_lb_listener_rule.api["forward"].listener_arn == var.listener_arn &&
       length(aws_lb_listener_rule.api["forward"].condition) == 1 &&
-      one(aws_lb_listener_rule.api["forward"].condition).host_header[0].values == toset(["errtraq.example.com"]) &&
+      one(aws_lb_listener_rule.api["forward"].condition).host_header[0].values == toset(["seifert.example.com"]) &&
       length(one(aws_lb_listener_rule.api["forward"].condition).path_pattern) == 0
     )
     error_message = "The forward-only rule matches the host at the stack's priority."
@@ -260,4 +260,18 @@ run "listener_must_be_an_alb_listener" {
     listener_arn = "arn:aws:elasticloadbalancing:us-east-1:123456789012:listener/net/example/50dc6c495c0c9188/f2f7dc8efc522ab2"
   }
   expect_failures = [var.listener_arn]
+}
+run "session_timeout_bounds_the_sign_in" {
+  command = apply
+  variables {
+    auth               = { oidc = { issuer = "https://idp.example.com", authorization_endpoint = "https://idp.example.com/a", token_endpoint = "https://idp.example.com/t", user_info_endpoint = "https://idp.example.com/u", client_id = "seifert" } }
+    oidc_client_secret = "s3cret"
+    session_timeout    = 900
+  }
+  assert {
+    condition = alltrue([
+      for r in aws_lb_listener_rule.api : one([for a in r.action : a if a.type == "authenticate-oidc"]).authenticate_oidc[0].session_timeout == 900 && one([for a in r.action : a if a.type == "authenticate-oidc"]).authenticate_oidc[0].session_cookie_name == "seifert-example"
+    ])
+    error_message = "Both rules bound the ALB session by session_timeout and share the seifert-<name> cookie."
+  }
 }

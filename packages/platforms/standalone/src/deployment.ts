@@ -50,6 +50,22 @@ export const configSchema = z.strictObject({
    * a regional STS URL. Without it the standalone API refuses credential supplies.
    */
   sts: z.strictObject({ endpoint: z.url() }).optional(),
+  /**
+   * The dashboard (S10) on its own loopback port (0: any free port). With `proxyAuth.preset: dev`
+   * the platform's development proxy signs users in: `devUsers` names each user and the claims
+   * the proxy asserts for them. Only on loopback, and the aws platform refuses the `dev` preset.
+   */
+  dashboard: z
+    .strictObject({
+      port: z.number().int().min(0).max(65535).default(8081),
+      devUsers: z
+        .record(
+          z.string().regex(/^[A-Za-z0-9._-]{1,64}$/),
+          z.record(z.string(), z.unknown()),
+        )
+        .optional(),
+    })
+    .optional(),
 });
 export type Config = z.input<typeof configSchema>;
 
@@ -79,12 +95,38 @@ export function deploymentIssues(
         path: "platform.config.roles",
         message: `The standalone platform runs the ${required} role`,
       });
-  for (const other of ["dashboard", "reviewer"] as const)
-    if (parsed.data.roles.includes(other))
-      issues.push({
-        path: "platform.config.roles",
-        message: `The standalone platform does not serve the ${other} role (S10, S11)`,
-      });
+  if (parsed.data.roles.includes("reviewer"))
+    issues.push({
+      path: "platform.config.roles",
+      message: "The standalone platform does not serve the reviewer role (S11)",
+    });
+  const serving = parsed.data.roles.includes("dashboard");
+  if (serving !== (parsed.data.dashboard !== undefined))
+    issues.push({
+      path: "platform.config.dashboard",
+      message: serving
+        ? "The dashboard role needs platform.config.dashboard (its loopback port)"
+        : "platform.config.dashboard serves the dashboard role: add it to roles",
+    });
+  const preset = (deployment.proxyAuth as { preset?: string } | undefined)
+    ?.preset;
+  const devUsers = parsed.data.dashboard?.devUsers;
+  if (serving && preset === "dev" && !devUsers)
+    issues.push({
+      path: "platform.config.dashboard.devUsers",
+      message:
+        "The dev preset signs in the users listed here: name at least one",
+    });
+  if (devUsers && preset !== "dev")
+    issues.push({
+      path: "platform.config.dashboard.devUsers",
+      message: "Only with proxyAuth.preset: dev (the development proxy)",
+    });
+  if (serving && (preset === "aws-alb" || preset === "aws-verified-access"))
+    issues.push({
+      path: "proxyAuth.preset",
+      message: `The standalone platform has no ${preset} in front of it: use dev, or a proxy you run (generic)`,
+    });
   const check = (path: string, id: string, slot: string) => {
     const allowed = SUPPORTED[slot];
     if (allowed && !allowed.includes(id))

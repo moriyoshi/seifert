@@ -5,8 +5,8 @@
 # the api function behind an HTTP API (`../api-gateway`). The runner is not a function here: the
 # executors run it (`ecs-runner`, `lambda-runner`); the runner's job role, shared by the executors
 # and trusting their base roles, is created here through `../runner-job-role` (S9), since it is no
-# single executor's. The dashboard function gets no exposure yet (TODO(S10): the ALB
-# or Verified Access in front of it).
+# single executor's. The dashboard function (S10) is exposed behind an existing ALB listener through
+# `../alb-lambda-target` when `dashboard_alb` is set; it is never given a function URL.
 locals {
   # Each registry version is its own object, so a function reads exactly the registry it was
   # configured with (and checks its SHA-256); a new registry is a new key and a new configuration.
@@ -18,12 +18,13 @@ locals {
     { SEIFERT_ROLES = join(",", fn.roles) },
     var.registry == null ? {} : { SEIFERT_REGISTRY = "s3://${var.registry.bucket}/${local.registry_key}", SEIFERT_REGISTRY_SHA256 = local.registry_sha256 },
   ) }
-  policies         = { for item in flatten([for id, fn in var.functions : [for index, policy in fn.policies : { key = "${id}-${index}", id = id, policy = policy }]]) : item.key => item }
-  secret_functions = { for id, fn in var.functions : id => fn if length(fn.secret_reads) > 0 }
-  vpc_enabled      = length(var.vpc_subnet_ids) > 0 && length(var.vpc_security_group_ids) > 0
-  vpc_functions    = local.vpc_enabled ? { for id, fn in var.functions : id => fn if fn.vpc } : {}
-  vpc_policy       = jsonencode({ Version = "2012-10-17", Statement = [{ Effect = "Allow", Action = ["ec2:CreateNetworkInterface", "ec2:DescribeNetworkInterfaces", "ec2:DescribeSubnets", "ec2:DeleteNetworkInterface", "ec2:AssignPrivateIpAddresses", "ec2:UnassignPrivateIpAddresses"], Resource = ["*"] }] })
-  api_function_ids = [for id, fn in var.functions : id if contains(fn.http, "api")]
+  policies               = { for item in flatten([for id, fn in var.functions : [for index, policy in fn.policies : { key = "${id}-${index}", id = id, policy = policy }]]) : item.key => item }
+  secret_functions       = { for id, fn in var.functions : id => fn if length(fn.secret_reads) > 0 }
+  vpc_enabled            = length(var.vpc_subnet_ids) > 0 && length(var.vpc_security_group_ids) > 0
+  vpc_functions          = local.vpc_enabled ? { for id, fn in var.functions : id => fn if fn.vpc } : {}
+  vpc_policy             = jsonencode({ Version = "2012-10-17", Statement = [{ Effect = "Allow", Action = ["ec2:CreateNetworkInterface", "ec2:DescribeNetworkInterfaces", "ec2:DescribeSubnets", "ec2:DeleteNetworkInterface", "ec2:AssignPrivateIpAddresses", "ec2:UnassignPrivateIpAddresses"], Resource = ["*"] }] })
+  api_function_ids       = [for id, fn in var.functions : id if contains(fn.http, "api")]
+  dashboard_function_ids = [for id, fn in var.functions : id if contains(fn.http, "dashboard")]
 }
 data "aws_partition" "current" {}
 data "aws_iam_policy_document" "assume" {
@@ -149,4 +150,22 @@ module "runner_job_role" {
   tags           = var.tags
   base_role_arns = var.runner_base_role_arns
   policies       = var.runner_job_policies
+}
+
+# The dashboard behind an existing ALB listener (S10): sign-in at the load balancer, or forward only
+# behind Verified Access. The function verifies the proxy assertion on every request itself.
+module "dashboard_alb" {
+  count              = var.dashboard_alb == null ? 0 : 1
+  source             = "../alb-lambda-target"
+  name               = var.name
+  tags               = var.tags
+  listener_arn       = var.dashboard_alb.listener_arn
+  host               = var.dashboard_alb.host
+  priority           = var.dashboard_alb.priority
+  session_timeout    = var.dashboard_alb.session_timeout
+  forward_only       = var.dashboard_alb.forward_only
+  auth               = var.dashboard_alb.auth
+  oidc_client_secret = var.dashboard_oidc_client_secret
+  function_name      = aws_lambda_function.function[local.dashboard_function_ids[0]].function_name
+  function_arn       = aws_lambda_function.function[local.dashboard_function_ids[0]].arn
 }

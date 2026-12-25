@@ -92,6 +92,8 @@
     "api_url": "string",
     "bootstrap_function_arn": "string",
     "bootstrap_function_name": "string",
+    "dashboard_load_balancer_arn": "string",
+    "dashboard_url": "string",
     "image_repository_url": "string",
     "ingest_url": "string",
     "issuer_url": "string",
@@ -159,10 +161,5 @@
         "primary": "json-document"
       }
     }
-  },
-  "static-site": {
-    "bucket_name": "string",
-    "distribution_id": "string",
-    "domain_name": "string"
   }
 }

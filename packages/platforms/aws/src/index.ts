@@ -13,8 +13,8 @@ export {
 } from "./deployment.js";
 export { registryIssues } from "./registry.js";
 export {
+  bundledAssets,
   type DeployedRuntime,
-  dashboardPlaceholder,
   deployedRuntime,
   loadRegistry,
   parseRuntimeEnvironment,

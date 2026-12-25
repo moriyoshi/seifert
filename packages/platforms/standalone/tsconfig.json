@@ -8,13 +8,32 @@
   "include": ["src/**/*.ts"],
   "exclude": ["src/**/*.test.ts", "src/test-support/**"],
   "references": [
-    { "path": "../../aws-signing" },
-    { "path": "../../core" },
-    { "path": "../../http" },
-    { "path": "../../adapters/executor-local" },
-    { "path": "../../adapters/orchestrator-inprocess" },
-    { "path": "../../adapters/source-s3" },
-    { "path": "../../adapters/store-sqlite" },
-    { "path": "../../adapters/vault-local" }
+    {
+      "path": "../../aws-signing"
+    },
+    {
+      "path": "../../core"
+    },
+    {
+      "path": "../../http"
+    },
+    {
+      "path": "../../adapters/executor-local"
+    },
+    {
+      "path": "../../adapters/orchestrator-inprocess"
+    },
+    {
+      "path": "../../adapters/source-s3"
+    },
+    {
+      "path": "../../adapters/store-sqlite"
+    },
+    {
+      "path": "../../adapters/vault-local"
+    },
+    {
+      "path": "../../adapters/blob-fs"
+    }
   ]
 }

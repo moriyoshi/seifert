@@ -46,6 +46,9 @@
     },
     {
       "path": "../../adapters/audit-s3"
+    },
+    {
+      "path": "../../adapters/blob-s3"
     }
   ]
 }

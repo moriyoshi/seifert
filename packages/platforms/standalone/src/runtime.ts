@@ -1,6 +1,8 @@
-import { chmod, mkdir, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { StsError, stsVerifier } from "@moriyoshi/seifert-aws-signing";
+import { create as fsBlob } from "@moriyoshi/seifert-blob-fs";
 import {
   type Clock,
   CredentialVerificationError,
@@ -22,12 +24,19 @@ import {
   systemClock,
 } from "@moriyoshi/seifert-core";
 import { create as localExecutor } from "@moriyoshi/seifert-executor-local";
-import { createApiApp, createAuthenticator } from "@moriyoshi/seifert-http";
+import {
+  assetContentType,
+  createApiApp,
+  createAuthenticator,
+  createDashboardApp,
+  type DashboardAssets,
+} from "@moriyoshi/seifert-http";
 import { create as inProcessOrchestrator } from "@moriyoshi/seifert-orchestrator-inprocess";
 import { create as s3Source } from "@moriyoshi/seifert-source-s3";
 import { create as sqliteStore } from "@moriyoshi/seifert-store-sqlite";
 import { create as localVault } from "@moriyoshi/seifert-vault-local";
 import { configSchema, LOCAL_EVENTS_ID } from "./deployment.js";
+import { createDevProxy } from "./dev-proxy.js";
 import { localEventsFile } from "./local-events.js";
 import { type Served, serve } from "./serve.js";
 import { servicesApp } from "./services.js";
@@ -72,11 +81,37 @@ export interface StandaloneOptions {
   executors?: Readonly<Record<string, Executor>>;
   /** The runner's output lines. */
   output?: (jobId: string, line: string) => void;
+  /** The dashboard SPA's built files (default: `packages/ui/dist` of this repository). */
+  dashboardAssets?: string;
+}
+
+/** The repository's dashboard build, which `pnpm build` writes. */
+const UI_DIST = fileURLToPath(new URL("../../../ui/dist/", import.meta.url));
+function directoryAssets(root: string): DashboardAssets {
+  return {
+    async get(path) {
+      if (
+        path !== "index.html" &&
+        !/^assets\/[A-Za-z0-9._-]{1,128}$/.test(path)
+      )
+        return null;
+      try {
+        return {
+          body: new Uint8Array(await readFile(join(root, path))),
+          contentType: assetContentType(path),
+        };
+      } catch {
+        return null;
+      }
+    },
+  };
 }
 
 export interface Standalone {
   /** The API's origin. */
   url: string;
+  /** The dashboard's origin, when the deployment serves the dashboard role (S10). */
+  dashboardUrl?: string;
   /** The archive and state services' origin (`/_state/<stack>`, `/<bucket>/<key>`). */
   servicesUrl: string;
   /** Where stack archives go: `<archives>/<bucket>/<key>`. */
@@ -297,8 +332,60 @@ export async function startStandalone(
     });
     const api = await serve(app.fetch, config.port);
     closers.push(api);
+    let dashboardUrl: string | undefined;
+    if (config.dashboard && deployment.proxyAuth !== undefined) {
+      const now = () => Math.floor(clock.now() / 1000);
+      const settings = parseAuthSettings(
+        { proxyAuth: deployment.proxyAuth },
+        { deploymentName: deployment.name },
+      );
+      const proxySettings = settings.proxyAuth;
+      if (!proxySettings)
+        throw new Error("proxyAuth: required by the dashboard");
+      const devUsers = config.dashboard.devUsers;
+      const devProxy =
+        proxySettings.preset === "dev" && devUsers
+          ? await createDevProxy({
+              users: devUsers as Record<string, Record<string, never>>,
+              now,
+            })
+          : undefined;
+      const dashboard = createDashboardApp({
+        authenticate: createAuthenticator({
+          entry: "dashboard",
+          // The development proxy's key is made at start: its public half is the key set.
+          settings: devProxy
+            ? {
+                ...settings,
+                proxyAuth: { ...proxySettings, jwks: devProxy.jwks as never },
+              }
+            : settings,
+          now,
+        }),
+        scheduler,
+        store,
+        stacks,
+        stackNames: () => [...registry.keys()],
+        orchestrator,
+        clock,
+        vault,
+        blob: fsBlob({ root: blobConfig.root }),
+        ...(proxySettings.recentAuth
+          ? { recentAuth: proxySettings.recentAuth }
+          : {}),
+        assets: directoryAssets(options.dashboardAssets ?? UI_DIST),
+        ...(options.logger ? { logger: options.logger } : {}),
+      });
+      const served = await serve(
+        devProxy ? devProxy.handler(dashboard.fetch) : dashboard.fetch,
+        config.dashboard.port,
+      );
+      closers.push(served);
+      dashboardUrl = served.url;
+    }
     return {
       url: api.url,
+      ...(dashboardUrl ? { dashboardUrl } : {}),
       servicesUrl: services.url,
       archives: paths.archives,
       registry,

@@ -1,3 +1,6 @@
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { create as auditS3 } from "@moriyoshi/seifert-audit-s3";
 import {
   type AwsCredentials,
@@ -5,6 +8,7 @@ import {
   StsError,
   stsVerifier,
 } from "@moriyoshi/seifert-aws-signing";
+import { create as s3Blob } from "@moriyoshi/seifert-blob-s3";
 import {
   AuditExporter,
   type Clock,
@@ -25,7 +29,13 @@ import {
 } from "@moriyoshi/seifert-core";
 import { create as ecsExecutor } from "@moriyoshi/seifert-executor-ecs";
 import { create as lambdaExecutor } from "@moriyoshi/seifert-executor-lambda";
-import { createApiApp, createAuthenticator } from "@moriyoshi/seifert-http";
+import {
+  assetContentType,
+  createApiApp,
+  createAuthenticator,
+  createDashboardApp,
+  type DashboardAssets,
+} from "@moriyoshi/seifert-http";
 import { create as eventBridgeNotifier } from "@moriyoshi/seifert-notifier-eventbridge";
 import { create as githubPrNotifier } from "@moriyoshi/seifert-notifier-github-pr";
 import { create as sfnOrchestrator } from "@moriyoshi/seifert-orchestrator-sfn";
@@ -33,7 +43,7 @@ import { create as githubSource } from "@moriyoshi/seifert-source-github-app";
 import { create as s3Source } from "@moriyoshi/seifert-source-s3";
 import { create as dynamoStore } from "@moriyoshi/seifert-store-dynamodb";
 import { create as kmsVault } from "@moriyoshi/seifert-vault-kms";
-import { Hono } from "hono";
+import type { Hono } from "hono";
 import { z } from "zod";
 import { ENV } from "./deployment.js";
 
@@ -48,7 +58,9 @@ import { ENV } from "./deployment.js";
  * - `steps`: `JobWorkflow` over the store, the scheduler, the registry, the sources (`mint`), the
  *   vault (`encrypt`) and the executors (`find`, `status`, `cancel`; the Lambda executor's through
  *   the store);
- * - `dashboard`: a placeholder that authenticates the proxy assertion and answers 501 until S10.
+ * - `dashboard` (S10): the dashboard BFF (`createDashboardApp`) over the same scheduler, store,
+ *   registry and orchestrator, with the blob store for plans and logs, and the SPA's built files
+ *   from the function's own bundle (`ui/`, next to `index.mjs`).
  */
 const json = <T extends z.ZodType>(schema: T) =>
   z
@@ -122,6 +134,7 @@ export const runtimeEnvironmentSchema = z.looseObject({
   ).optional(),
   SEIFERT_NOTIFIER_EVENT_BUS: z.string().optional(),
   SEIFERT_AUDIT_BUCKET: z.string().optional(),
+  SEIFERT_BLOB_BUCKET: z.string().optional(),
   [ENV.issuers]: json(z.array(z.unknown())).optional(),
   [ENV.proxyAuth]: json(z.record(z.string(), z.unknown())).optional(),
 });
@@ -151,6 +164,8 @@ export function parseRuntimeEnvironment(
   need("SEIFERT_VAULT_KEY_ID", "api");
   need(ENV.executors, "steps");
   need(ENV.proxyAuth, "dashboard");
+  need("SEIFERT_STATE_MACHINE_ARN", "dashboard");
+  need("SEIFERT_BLOB_BUCKET", "dashboard");
   if (
     env.SEIFERT_ROLES.includes("steps") &&
     env.SEIFERT_NOTIFIER?.adapter === "notifier-eventbridge" &&
@@ -191,6 +206,8 @@ export interface RuntimeDependencies {
   fetch?: typeof fetch;
   clock?: Clock;
   logger?: Logger;
+  /** The dashboard's built files (default: `ui/` next to the bundle). */
+  assets?: DashboardAssets;
 }
 
 function credentialsOf(
@@ -444,50 +461,73 @@ export async function deployedRuntime(
     });
   }
   if (env.SEIFERT_ROLES.includes("dashboard")) {
+    const settings = parseAuthSettings(
+      { proxyAuth: env.SEIFERT_PROXY_AUTH },
+      { deploymentName: env.SEIFERT_DEPLOYMENT },
+    );
     const authenticate = createAuthenticator({
       entry: "dashboard",
-      settings: parseAuthSettings(
-        { proxyAuth: env.SEIFERT_PROXY_AUTH },
-        { deploymentName: env.SEIFERT_DEPLOYMENT },
-      ),
+      settings,
       now: () => Math.floor(clock.now() / 1000),
       ...(fetchImpl ? { fetch: fetchImpl } : {}),
+      ...(dependencies.logger ? { logger: dependencies.logger } : {}),
     });
-    runtime.dashboard = dashboardPlaceholder(authenticate);
+    runtime.dashboard = createDashboardApp({
+      authenticate,
+      scheduler,
+      store,
+      stacks,
+      stackNames: () => [...registry.keys()],
+      orchestrator: sfnOrchestrator(
+        { stateMachineArn: env.SEIFERT_STATE_MACHINE_ARN as string },
+        { ...aws, environment },
+      ),
+      clock,
+      blob: s3Blob(
+        { bucket: env.SEIFERT_BLOB_BUCKET as string, region },
+        { ...aws, environment },
+      ),
+      ...(settings.proxyAuth?.recentAuth
+        ? { recentAuth: settings.proxyAuth.recentAuth }
+        : {}),
+      assets: dependencies.assets ?? bundledAssets(),
+      ...(dependencies.logger ? { logger: dependencies.logger } : {}),
+    });
   }
   return runtime;
 }
 
 /**
- * The dashboard role until S10: it authenticates the proxy assertion (so a deployed dashboard
- * already refuses everyone the proxy did not vouch for) and answers 501 to the rest.
- * TODO(S10): the dashboard BFF and the SPA.
+ * The SPA's built files from the function's own bundle: `ui/` next to the handler's `index.mjs`
+ * (`seifert build` puts them there), read once each and kept in memory.
  */
-export function dashboardPlaceholder(
-  authenticate: ReturnType<typeof createAuthenticator>,
-): Hono {
-  const app = new Hono();
-  app.all("*", async (c) => {
-    const result = await authenticate(c.req.raw);
-    if (!result.ok)
-      return c.json(
-        {
-          error: {
-            code: result.status === 401 ? "unauthenticated" : "forbidden",
-            message: result.detail,
-          },
-        },
-        result.status,
-      );
-    return c.json(
-      {
-        error: {
-          code: "unsupported",
-          message: "the dashboard is not built until S10",
-        },
-      },
-      501,
-    );
-  });
-  return app;
+export function bundledAssets(
+  root: string = fileURLToPath(new URL("./ui/", import.meta.url)),
+): DashboardAssets {
+  const cache = new Map<
+    string,
+    Promise<{ body: Uint8Array; contentType: string } | null>
+  >();
+  return {
+    get(path) {
+      // Only `index.html` and `assets/<file>` (the BFF checks the shape too).
+      if (
+        path !== "index.html" &&
+        !/^assets\/[A-Za-z0-9._-]{1,128}$/.test(path)
+      )
+        return Promise.resolve(null);
+      let file = cache.get(path);
+      if (!file) {
+        file = readFile(join(root, path)).then(
+          (body) => ({
+            body: new Uint8Array(body),
+            contentType: assetContentType(path),
+          }),
+          () => null,
+        );
+        cache.set(path, file);
+      }
+      return file;
+    },
+  };
 }

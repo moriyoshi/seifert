@@ -17,6 +17,7 @@ import {
   REGISTRY_ARTIFACT,
   rawAuthSettings,
   UNSUPPORTED_EXECUTORS,
+  variable,
   withoutReferences,
 } from "@moriyoshi/seifert-core";
 import { ECS_MIN_BACKSTOP_MARGIN_SEC } from "@moriyoshi/seifert-executor-ecs/deployment";
@@ -82,6 +83,66 @@ const LOG_RETENTION_DAYS = [
   1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827,
   2192, 2557, 2922, 3288, 3653,
 ];
+/** A literal or a config reference (`variable()`), rendered by Terraform. */
+const refOr = <T extends z.ZodType>(schema: T) =>
+  z.union([schema, z.custom<InfraValue>((value) => isInfraRef(value))]);
+const httpsUrl = z
+  .string()
+  .regex(/^https:\/\/[^/?#@]+(\/[^?#]*)?$/, "an https URL");
+/**
+ * The dashboard behind an existing ALB listener (S10, `alb-lambda-target`): `auth` signs users in
+ * at the load balancer (`oidc` with its client secret as a `variable()`, or `cognito`), with
+ * `proxyAuth.preset: aws-alb`; `forward-only` puts Verified Access in front of an internal ALB
+ * (`proxyAuth.preset: aws-verified-access`; the Verified Access instance, trust provider and
+ * endpoint are the operator's: TODO(Later) a `verified-access` module).
+ */
+const dashboardSchema = z.strictObject({
+  alb: z.strictObject({
+    listenerArn: refOr(
+      z
+        .string()
+        .regex(
+          /^arn:aws(-cn|-us-gov)?:elasticloadbalancing:[a-z0-9-]+:[0-9]{12}:listener\/app\/[A-Za-z0-9-]{1,32}\/[0-9a-f]{16}\/[0-9a-f]{16}$/,
+          "an Application Load Balancer listener ARN",
+        ),
+    ),
+    host: z
+      .string()
+      .regex(
+        /^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])$/,
+        "a lower-case DNS host name",
+      ),
+    priority: z.number().int().min(1).max(49999),
+    auth: z.union([
+      z.literal("forward-only"),
+      z.strictObject({
+        oidc: z.strictObject({
+          issuer: httpsUrl,
+          authorizationEndpoint: httpsUrl,
+          tokenEndpoint: httpsUrl,
+          userInfoEndpoint: httpsUrl,
+          clientId: z.string().min(1),
+          scope: z.string().min(1).optional(),
+          /**
+           * The name of a variable declared `sensitive: true` holding the client secret: a
+           * literal would sit in the deployment file. It goes into the listener rule, and so into
+           * the Terraform state.
+           */
+          clientSecretVariable: z
+            .string()
+            .regex(/^[A-Za-z_][A-Za-z0-9_]{0,63}$/),
+        }),
+      }),
+      z.strictObject({
+        cognito: z.strictObject({
+          userPoolArn: z.string().min(1),
+          clientId: z.string().min(1),
+          domain: z.string().min(1),
+        }),
+      }),
+    ]),
+  }),
+});
 export const configSchema = z.strictObject({
   roles: z.array(role).min(1),
   split: z.array(role),
@@ -104,6 +165,8 @@ export const configSchema = z.strictObject({
       message: "must be a CloudWatch Logs retention period",
     })
     .default(30),
+  /** The dashboard's exposure (S10). */
+  dashboard: dashboardSchema.optional(),
   /** The HTTP API's default route throttle. */
   apiThrottle: z
     .strictObject({
@@ -344,11 +407,93 @@ function roleIssues(config: z.output<typeof configSchema>) {
       path: "platform.config.http",
       message: "The api role is served over HTTP (the HTTP API in front of it)",
     });
-  if ((config.http ?? []).includes("dashboard"))
+  const exposed = (config.http ?? []).includes("dashboard");
+  if (exposed && !config.roles.includes("dashboard"))
     issues.push({
       path: "platform.config.http",
       message:
-        "The dashboard is not exposed until S10 (the ALB or Verified Access in front of it)",
+        "The dashboard is served over HTTP only when the dashboard role is deployed",
+    });
+  if (exposed !== (config.dashboard !== undefined))
+    issues.push({
+      path: "platform.config.dashboard",
+      message: exposed
+        ? "An exposed dashboard needs dashboard.alb: the listener it is reached through (the aws platform gives it no function URL)"
+        : "dashboard.alb exposes the dashboard: list dashboard in http too",
+    });
+  if (config.roles.includes("dashboard") && !exposed)
+    issues.push({
+      path: "platform.config.http",
+      message:
+        "The dashboard role is reached only through the load balancer: list dashboard in http and set dashboard.alb",
+    });
+  return issues;
+}
+
+const LISTENER =
+  /^arn:aws(?:-cn|-us-gov)?:elasticloadbalancing:([a-z0-9-]+):([0-9]{12}):listener\/app\/([A-Za-z0-9-]+)\/([0-9a-f]{16})\//;
+const LOAD_BALANCER =
+  /^arn:aws(?:-cn|-us-gov)?:elasticloadbalancing:([a-z0-9-]+):([0-9]{12}):loadbalancer\/app\/([A-Za-z0-9-]+)\/([0-9a-f]{16})$/;
+
+/**
+ * The dashboard's proxy must match its exposure: `aws-alb` with sign-in at the load balancer,
+ * `aws-verified-access` with forward-only; the standalone platform's `dev` preset and the other
+ * presets (proxies the aws platform does not put in front) are refused.
+ */
+function dashboardIssues(
+  config: z.output<typeof configSchema>,
+  deployment: DeploymentConfig,
+): DeploymentValidationIssue[] {
+  const raw = deployment.proxyAuth as
+    | { preset?: string; signer?: unknown; recentAuth?: { source?: string } }
+    | undefined;
+  const issues: DeploymentValidationIssue[] = [];
+  if (raw?.preset === "dev")
+    issues.push({
+      path: "proxyAuth.preset",
+      message:
+        "The dev preset is the standalone platform's development proxy; the aws platform never accepts it",
+    });
+  const alb = config.dashboard?.alb;
+  if (alb && alb.auth !== "forward-only" && "oidc" in alb.auth) {
+    const name = alb.auth.oidc.clientSecretVariable;
+    const declared = deployment.variables?.[name];
+    if (!declared || !declared.sensitive || declared.type !== "string")
+      issues.push({
+        path: "platform.config.dashboard.alb.auth.oidc.clientSecretVariable",
+        message: `must name a variable declared { type: "string", sensitive: true } (${name} is ${declared ? "not" : "not declared"})`,
+      });
+  }
+  if (!alb || !raw) return issues;
+  const forwardOnly = alb.auth === "forward-only";
+  const expected = forwardOnly ? "aws-verified-access" : "aws-alb";
+  if (raw.preset !== expected && raw.preset !== "dev")
+    issues.push({
+      path: "proxyAuth.preset",
+      message: forwardOnly
+        ? "A forward-only dashboard is fronted by Verified Access: proxyAuth.preset must be aws-verified-access"
+        : "A dashboard signed in at the ALB is asserted by the ALB: proxyAuth.preset must be aws-alb",
+    });
+  if (raw.recentAuth?.source === "proxy-session" && forwardOnly)
+    issues.push({
+      path: "proxyAuth.recentAuth.source",
+      message:
+        "proxy-session bounds the ALB's own session; behind Verified Access use claims",
+    });
+  // The assertion's signer is the listener's load balancer: when both are literals they must agree.
+  const listener =
+    typeof alb.listenerArn === "string" ? LISTENER.exec(alb.listenerArn) : null;
+  const signer =
+    typeof raw.signer === "string" ? LOAD_BALANCER.exec(raw.signer) : null;
+  if (
+    !forwardOnly &&
+    listener &&
+    signer &&
+    listener.slice(1).join("/") !== signer.slice(1).join("/")
+  )
+    issues.push({
+      path: "proxyAuth.signer",
+      message: `is not the load balancer of platform.config.dashboard.alb.listenerArn (${listener[3]}/${listener[4]})`,
     });
   return issues;
 }
@@ -418,6 +563,7 @@ export function deploymentIssues(
     }));
   return [
     ...roleIssues(parsed.data),
+    ...dashboardIssues(parsed.data, deployment),
     ...slotIssues(deployment),
     ...authIssues(deployment),
     ...marginIssues(deployment),
@@ -476,7 +622,11 @@ export const infra: InfraDescriptor<Config> = {
       role_arns: { map: "string" },
       registry_key: "string",
       runner_job_role_arn: "string",
+      dashboard_url: "string",
+      dashboard_load_balancer_arn: "string",
     },
+    // The dashboard's OIDC client secret (a sensitive variable) goes into the ALB's listener rule.
+    sensitiveInputs: ["dashboard_oidc_client_secret"],
   },
   inputs: (config, view) => {
     const parsed = configSchema.parse(config);
@@ -531,12 +681,70 @@ export const infra: InfraDescriptor<Config> = {
       ...(parsed.apiThrottle
         ? { api_throttle: { ...parsed.apiThrottle } }
         : {}),
+      ...dashboardInputs(parsed, view),
     };
   },
   resources: {},
   capabilities: {},
   bindings: [],
 };
+
+/** `dashboard_alb` and its OIDC client secret for `lambda-app` (S10). */
+function dashboardInputs(
+  config: z.output<typeof configSchema>,
+  view: DeploymentView,
+): Record<string, InfraValue> {
+  const alb = config.dashboard?.alb;
+  if (!alb) return {};
+  const recent = (
+    view.settings?.proxyAuth as
+      | { recentAuth?: { source?: string; maxAgeSec?: number } }
+      | undefined
+  )?.recentAuth;
+  const auth = alb.auth;
+  return {
+    dashboard_alb: {
+      listener_arn: alb.listenerArn,
+      host: alb.host,
+      priority: alb.priority,
+      // proxy-session: the ALB's session is the recent sign-in bound (default 15 minutes).
+      ...(recent?.source === "proxy-session"
+        ? { session_timeout: recent.maxAgeSec ?? 900 }
+        : {}),
+      ...(auth === "forward-only"
+        ? { forward_only: true }
+        : "oidc" in auth
+          ? {
+              auth: {
+                oidc: {
+                  issuer: auth.oidc.issuer,
+                  authorization_endpoint: auth.oidc.authorizationEndpoint,
+                  token_endpoint: auth.oidc.tokenEndpoint,
+                  user_info_endpoint: auth.oidc.userInfoEndpoint,
+                  client_id: auth.oidc.clientId,
+                  ...(auth.oidc.scope ? { scope: auth.oidc.scope } : {}),
+                },
+              },
+            }
+          : {
+              auth: {
+                cognito: {
+                  user_pool_arn: auth.cognito.userPoolArn,
+                  client_id: auth.cognito.clientId,
+                  domain: auth.cognito.domain,
+                },
+              },
+            }),
+    },
+    ...(auth !== "forward-only" && "oidc" in auth
+      ? {
+          dashboard_oidc_client_secret: variable(
+            auth.oidc.clientSecretVariable,
+          ),
+        }
+      : {}),
+  };
+}
 
 /** The platform selection of an AWS deployment. */
 export function awsPlatform(config: Config): PlatformSelection {

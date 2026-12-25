@@ -25,6 +25,7 @@
   "dependencies": {
     "@moriyoshi/seifert-audit-s3": "workspace:*",
     "@moriyoshi/seifert-aws-signing": "workspace:*",
+    "@moriyoshi/seifert-blob-s3": "workspace:*",
     "@moriyoshi/seifert-core": "workspace:*",
     "@moriyoshi/seifert-executor-ecs": "workspace:*",
     "@moriyoshi/seifert-executor-lambda": "workspace:*",

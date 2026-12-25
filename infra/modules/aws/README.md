@@ -7,7 +7,7 @@ descriptors (the aws platform, S6c); `target-roles` is installed by the operator
 
 | Module | Origin | Use |
 |---|---|---|
-| `lambda-app` | errtraq, adapted in S6c | The aws platform: the api, steps and dashboard functions (`<name>-<id>`, ZIPs from `seifert build`), one role per function with its derived policies, the compiled stack registry as the content-addressed object `registry/<sha256>.json` in the blob bucket (each function may read exactly its version), and the api function behind `api-gateway`. The runner is not a function here; the runner's job role, shared by the executors, comes from `runner-job-role` (S9). The dashboard is not exposed until S10 |
+| `lambda-app` | errtraq, adapted in S6c | The aws platform: the api, steps and dashboard functions (`<name>-<id>`, ZIPs from `seifert build`), one role per function with its derived policies, the compiled stack registry as the content-addressed object `registry/<sha256>.json` in the blob bucket (each function may read exactly its version), and the api function behind `api-gateway`. The runner is not a function here; the runner's job role, shared by the executors, comes from `runner-job-role` (S9). The dashboard function behind an existing ALB listener through `alb-lambda-target` (S10, `dashboard_alb`) |
 | `api-gateway` | Seifert (S6c) | An HTTP API with one `$default` route to the api function (payload 2.0), throttled, access logs without headers |
 | `step-functions` | Seifert (S6c) | The `orchestrator-sfn` state machine `<name>-jobs` (the definition the descriptor renders, the steps function by name), its execution role (invoke steps, the executors' `run` policies, `ecs:StopTask`, `ecs:DescribeTasks`, the `.sync` EventBridge rule), error-level logs, and the `start`, `signal`, `stop` policies |
 | `ecs-runner` | Seifert (S6) | The `executor-ecs` cluster and Fargate task definition (read-only root, writable `/tmp`, no init process: the runner is PID 1, `stopTimeout` 120 s), the execution and task roles (the task role, `base_role_arn`, may only assume the deployment's job role `<name>-runner-job`), HTTPS-only egress (narrowable to CIDRs and prefix lists), `states_run_task` for the state machine |
@@ -21,8 +21,7 @@ descriptors (the aws platform, S6c); `target-roles` is installed by the operator
 | `github-app-secret` | Seifert (S5) | The GitHub App key secret and the `resolve` and `mint` policies |
 | `s3-source` | Seifert (S5) | Policies over the operator's versioned buckets; the runner's `fetch` is scoped to `<prefix><seifert:stack tag>/` |
 | `private-network` | errtraq | An optional VPC for the runner and the control plane |
-| `alb-lambda-target` | errtraq | The dashboard behind an ALB (S10) |
-| `static-site` | errtraq | Not used: the dashboard function serves its own assets (decided in S6c); kept until S10 confirms it can go |
+| `alb-lambda-target` | errtraq, adapted in S10 | The dashboard function behind an existing HTTPS listener: a Lambda target group, the invoke permission, and the sign-in rules (`/api/*` deny, catch-all authenticate) or one forward-only rule (Verified Access in front); `session_timeout` bounds the ALB session. Called by `lambda-app` |
 
 `output-shapes.json` records the forked modules' output types. Generic contracts: every resource honours
 `protection` (`production` refuses destroying protected resources, `disposable` permits teardown); policy outputs are

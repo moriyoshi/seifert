@@ -25,12 +25,15 @@ Forked so far:
   (from `packages/testing/src/auth-jwt.test.ts`), `auth.test.ts` (adapted from
   `packages/testing/src/auth-api.test.ts` and `auth-issuers.test.ts`) and `test-support/jwt-fixtures.ts` (from
   `packages/testing/src/jwt-fixtures.ts`)
-- `infra/modules/aws/{lambda-app,dynamodb,s3,kms-signing-key,alb-lambda-target,static-site,private-network}` and
+- `infra/modules/aws/{lambda-app,dynamodb,s3,kms-signing-key,alb-lambda-target,private-network}` and
   `infra/modules/aws/output-shapes.json` (from `infra/modules/aws`, unchanged apart from provenance headers; the
   shapes file is trimmed to these modules); in S4 `dynamodb` was rewritten for Seifert's table and `s3` lost
   errtraq's prefixes and lifecycle rules, and in S6c `lambda-app` was adapted to Seifert's control plane
   (errtraq's triggers, bootstrap, image functions, URLs, auth, UI and ALB inputs removed, the registry object and
-  the HTTP API added) and its test suite rewritten, keeping their provenance headers
+  the HTTP API added) and its test suite rewritten, and in S10 `alb-lambda-target` was adapted to the dashboard
+  (`/api/*`, the `seifert-<name>` cookie, `session_timeout`) and `lambda-app` gained its `dashboard_alb` input;
+  errtraq's `static-site` was forked in S0 and removed in S10 (the dashboard function serves its own assets),
+  keeping their provenance headers
 - `packages/adapters/store-dynamodb/src/errors.ts` (from `packages/adapters/store-dynamodb/src/errors.ts`),
   `client.ts` (the endpoint check and request mapping of `runtime.ts`, the item size check of
   `repository-base.ts`) and `contract.emulated.test.ts` (adapted from the same file and

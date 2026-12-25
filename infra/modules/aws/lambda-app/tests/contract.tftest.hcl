@@ -16,6 +16,9 @@ mock_provider "aws" {
   mock_resource "aws_lambda_function" {
     defaults = { arn = "arn:aws:lambda:ap-northeast-1:111111111111:function:example-fn", invoke_arn = "arn:aws:apigateway:ap-northeast-1:lambda:path/2015-03-31/functions/arn:aws:lambda:ap-northeast-1:111111111111:function:example-fn/invocations" }
   }
+  mock_resource "aws_lb_target_group" {
+    defaults = { arn = "arn:aws:elasticloadbalancing:ap-northeast-1:111111111111:targetgroup/example-dashboard/0123456789abcdef" }
+  }
   mock_resource "aws_apigatewayv2_api" {
     defaults = { id = "abc123", api_endpoint = "https://abc123.execute-api.ap-northeast-1.amazonaws.com", execution_arn = "arn:aws:execute-api:ap-northeast-1:111111111111:abc123" }
   }
@@ -104,5 +107,43 @@ run "runner_job_role" {
   assert {
     condition     = module.runner_job_role[0].job_role_name == "example-runner-job" && output.runner_job_role_arn == module.runner_job_role[0].job_role_arn
     error_message = "One job role for the deployment's executors, by its fixed name."
+  }
+}
+run "dashboard_behind_the_alb" {
+  command = apply
+  override_data {
+    target = module.dashboard_alb[0].data.aws_lb_listener.this
+    values = { protocol = "HTTPS", load_balancer_arn = "arn:aws:elasticloadbalancing:ap-northeast-1:111111111111:loadbalancer/app/seifert/0123456789abcdef" }
+  }
+  variables {
+    functions = {
+      api = {
+        roles       = ["api"], http = ["api"], artifact = "tests/artifact.txt", memory_mb = 512, timeout_sec = 30, architecture = "arm64"
+        environment = {}, policies = [], secret_reads = []
+      }
+      dashboard = {
+        roles       = ["dashboard"], http = ["dashboard"], artifact = "tests/artifact.txt", memory_mb = 512, timeout_sec = 29, architecture = "arm64"
+        environment = {}, policies = [], secret_reads = []
+      }
+    }
+    dashboard_alb = {
+      listener_arn    = "arn:aws:elasticloadbalancing:ap-northeast-1:111111111111:listener/app/seifert/0123456789abcdef/0123456789abcdef"
+      host            = "seifert.example.com"
+      priority        = 100
+      session_timeout = 900
+      auth            = { oidc = { issuer = "https://idp.example.com", authorization_endpoint = "https://idp.example.com/a", token_endpoint = "https://idp.example.com/t", user_info_endpoint = "https://idp.example.com/u", client_id = "seifert" } }
+    }
+    dashboard_oidc_client_secret = "s3cret"
+  }
+  assert {
+    condition     = length(module.dashboard_alb) == 1 && output.dashboard_url == "https://seifert.example.com" && output.dashboard_load_balancer_arn == "arn:aws:elasticloadbalancing:ap-northeast-1:111111111111:loadbalancer/app/seifert/0123456789abcdef"
+    error_message = "The dashboard function is exposed behind the given listener; the load balancer is the assertion's signer."
+  }
+}
+run "no_dashboard_without_dashboard_alb" {
+  command = apply
+  assert {
+    condition     = length(module.dashboard_alb) == 0 && output.dashboard_url == ""
+    error_message = "Without dashboard_alb the dashboard is not exposed."
   }
 }

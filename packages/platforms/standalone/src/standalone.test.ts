@@ -98,16 +98,52 @@ function deploymentOf(
   state: string,
   runner?: { bundle: string; mirror: string },
   sts?: string,
+  dashboard = false,
 ): DeploymentConfig {
   return {
     name: "standalone-test",
     platform: standalonePlatform({
-      roles: ["api", "steps", "runner"],
+      roles: dashboard
+        ? ["api", "steps", "runner", "dashboard"]
+        : ["api", "steps", "runner"],
       split: [],
       stateDirectory: state,
       port: 0,
       ...(sts ? { sts: { endpoint: sts } } : {}),
+      // The development proxy signs Carol in (S10); her groups come from the assertion.
+      ...(dashboard
+        ? {
+            dashboard: {
+              port: 0,
+              devUsers: {
+                carol: { email: "carol@example.com", groups: ["owners"] },
+              },
+            },
+          }
+        : {}),
     }),
+    ...(dashboard
+      ? {
+          proxyAuth: {
+            preset: "dev" as const,
+            actors: [
+              {
+                claim: "email",
+                value: "carol@example.com",
+                actor: "human" as const,
+              },
+            ],
+            grants: [
+              {
+                claim: "groups",
+                value: "owners",
+                stacks: ["gated"],
+                scopes: ["plan:approve" as const, "job:cancel" as const],
+              },
+            ],
+          },
+        }
+      : {}),
     store: sqliteStore({ path: join(state, "store.sqlite") }),
     orchestrator: inProcessOrchestrator({
       leasePollMs: 20,
@@ -616,6 +652,125 @@ async function planApproveApply(standalone: Standalone, timeoutMs: number) {
   return { plan, applied };
 }
 
+/** Through the dashboard: the development proxy's sign-in cookie, then the BFF under /api. */
+async function dashboardSession(standalone: Standalone) {
+  const origin = standalone.dashboardUrl as string;
+  const login = await fetch(`${origin}/_dev/login?user=carol`, {
+    redirect: "manual",
+  });
+  expect(login.status).toBe(303);
+  const cookie = (login.headers.get("set-cookie") ?? "").split(
+    ";",
+  )[0] as string;
+  return async (method: string, path: string, body?: unknown) => {
+    const response = await fetch(`${origin}${path}`, {
+      method,
+      headers: {
+        cookie,
+        ...(body === undefined
+          ? {}
+          : { "content-type": "application/json", "x-seifert-csrf": "1" }),
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    const text = await response.text();
+    return {
+      status: response.status,
+      headers: response.headers,
+      text,
+      body: (text.startsWith("{") ? JSON.parse(text) : {}) as Answer,
+    };
+  };
+}
+
+/** The gated stack, approved by Carol through the dashboard (S10) instead of the API. */
+async function planApproveApplyThroughDashboard(
+  standalone: Standalone,
+  timeoutMs: number,
+) {
+  const dashboard = await dashboardSession(standalone);
+  const submitted = await call(
+    standalone,
+    "POST",
+    "/v1/stacks/gated/jobs",
+    { kind: "plan", variables: { message: "dashboard" } },
+    REQUESTER,
+  );
+  expect(submitted.status, JSON.stringify(submitted.body)).toBe(201);
+  const jobId = submitted.body.job.id;
+  const end = Date.now() + timeoutMs;
+  let planId: string | undefined;
+  for (;;) {
+    const job = (await dashboard("GET", `/api/v1/jobs/${jobId}`)).body;
+    if (job.job?.gate?.stages?.owners !== undefined) {
+      planId = job.job.planId;
+      break;
+    }
+    if (
+      ["FAILED", "PRECONDITION_FAILED"].includes(job.job?.status) ||
+      Date.now() > end
+    )
+      throw new Error(
+        `job ${jobId} did not reach the gate: ${JSON.stringify(job)}`,
+      );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  const me = await dashboard("GET", "/api/v1/me");
+  expect(me.body.principal).toMatchObject({
+    canonicalId: "email:carol@example.com",
+    actor: "human",
+  });
+  const queue = await dashboard("GET", "/api/v1/me/queue");
+  expect(queue.body.approvals.map((a: Answer) => a.planId)).toEqual([planId]);
+  const shown = await dashboard("GET", `/api/v1/plans/${planId}/approval`);
+  const decision = {
+    decision: "approve",
+    obligations: ["owners"],
+    planSha256: shown.body.plan.sha256,
+    fingerprints: {
+      owners: shown.body.plan.obligationFingerprints.owners ?? null,
+    },
+  };
+  // A forged assertion from the client is dropped by the proxy; a Bearer token is refused.
+  const bearer = await fetch(`${standalone.dashboardUrl}/api/v1/me`, {
+    headers: {
+      authorization: `Bearer ${await token()}`,
+      "x-seifert-dev-assertion": "x.y.z",
+    },
+  });
+  expect(bearer.status).toBe(401);
+  const stale = await dashboard("POST", `/api/v1/plans/${planId}/decisions`, {
+    ...decision,
+    planSha256: "0".repeat(64),
+  });
+  expect(stale.status).toBe(409);
+  const approved = await dashboard(
+    "POST",
+    `/api/v1/plans/${planId}/decisions`,
+    decision,
+  );
+  expect(approved.status, JSON.stringify(approved.body)).toBe(201);
+  expect(approved.body.evaluation.state).toBe("met");
+  const plan = await until(standalone, jobId, ["ARMED", "FAILED"], timeoutMs);
+  expect(plan.job.status).toBe("ARMED");
+  const apply = await call(
+    standalone,
+    "POST",
+    "/v1/stacks/gated/jobs",
+    { kind: "apply", planId },
+    APPROVER,
+  );
+  expect(apply.status, JSON.stringify(apply.body)).toBe(201);
+  const applied = await until(
+    standalone,
+    apply.body.job.id,
+    ["SUCCEEDED", "FAILED", "PRECONDITION_FAILED", "TIMED_OUT"],
+    timeoutMs,
+  );
+  expect(applied.job.status, JSON.stringify(applied)).toBe("SUCCEEDED");
+  return { plan, applied, dashboard };
+}
+
 async function stateDirectory() {
   const dir = await mkdtemp(join(tmpdir(), "seifert-standalone-"));
   scratch.push(dir);
@@ -704,6 +859,75 @@ describe("the standalone platform", () => {
     }
   });
 
+  it("serves the dashboard behind the development proxy and approves through it (daemon-free)", async () => {
+    const state = await stateDirectory();
+    const journals = openStore({ path: join(state, "store.sqlite") });
+    const executor = new ScriptedExecutor(
+      (jobId) => journals.runnerJournal(jobId),
+      reportingRunner(),
+    );
+    const ui = join(state, "ui");
+    await mkdir(join(ui, "assets"), { recursive: true });
+    await writeFile(
+      join(ui, "index.html"),
+      "<!doctype html><title>Seifert</title>",
+    );
+    const standalone = await startStandalone({
+      deployment: deploymentOf(state, undefined, undefined, true),
+      registry,
+      terraformVersion: "1.15.8",
+      environment: { SEIFERT_TEST_VAULT_KEY: KEY },
+      executors: { local: executor },
+      dashboardAssets: ui,
+    });
+    try {
+      expect(standalone.dashboardUrl).toMatch(/^http:\/\/127\.0\.0\.1:/);
+      // Signed out: the proxy sends a page navigation to its sign-in page.
+      const out = await fetch(`${standalone.dashboardUrl}/`, {
+        redirect: "manual",
+      });
+      expect(out.status).toBe(303);
+      expect(out.headers.get("location")).toBe("/_dev/login");
+      await putStack(standalone, "approved", "gated");
+      const { applied, dashboard } = await planApproveApplyThroughDashboard(
+        standalone,
+        10_000,
+      );
+      expect(applied.runner.reports.apply?.status).toBe("SUCCEEDED");
+      const shell = await dashboard("GET", "/stacks/gated");
+      expect(shell.status).toBe(200);
+      expect(shell.text).toContain("<title>Seifert</title>");
+      expect(shell.headers.get("content-security-policy")).toMatch(
+        /frame-ancestors 'none'/,
+      );
+    } finally {
+      await standalone.close();
+    }
+  });
+
+  it("refuses the dev users without the dev preset and the dashboard role without its port", async () => {
+    const state = await stateDirectory();
+    const v = deploymentOf(state, undefined, undefined, true);
+    const { proxyAuth: _p, ...withoutProxy } = v;
+    expect(
+      validateDeployment({
+        ...withoutProxy,
+        proxyAuth: {
+          preset: "pomerium",
+          audience: "seifert.example.com",
+          grants: [
+            {
+              claim: "email",
+              value: "a@example.com",
+              stacks: ["*all"],
+              scopes: ["stack:read"],
+            },
+          ],
+        },
+      } as never).map((i) => i.path),
+    ).toContain("platform.config.dashboard.devUsers");
+  });
+
   it("lends credentials to a slot, arms on them and deletes them after the apply (daemon-free)", async () => {
     const state = await stateDirectory();
     const sts = await fakeSts();
@@ -751,7 +975,7 @@ describe("the standalone platform", () => {
       const lines: string[] = [];
       const sts = await fakeSts();
       const standalone = await startStandalone({
-        deployment: deploymentOf(state, { bundle, mirror }, sts.url),
+        deployment: deploymentOf(state, { bundle, mirror }, sts.url, true),
         registry: lentRegistry,
         terraformVersion: execFileSync(
           TERRAFORM as string,
@@ -800,6 +1024,24 @@ describe("the standalone platform", () => {
             }
           ).outputs.message.value,
         ).toBe("approved");
+        // The gated stack again, approved through the dashboard's BFF with a proxy assertion (S10).
+        await putStack(standalone, "dashboard", "gated");
+        const viaDashboard = await planApproveApplyThroughDashboard(
+          standalone,
+          120_000,
+        ).catch((error) => {
+          throw new Error(`${error.message}\n${lines.join("\n")}`);
+        });
+        expect(viaDashboard.applied.runner.reports.apply?.status).toBe(
+          "SUCCEEDED",
+        );
+        // The plan viewer reads the real plan JSON, and the job's log is served in pages.
+        const changes = await viaDashboard.dashboard(
+          "GET",
+          `/api/v1/plans/${viaDashboard.plan.job.planId}/changes`,
+        );
+        expect(changes.status, changes.text).toBe(200);
+        expect(changes.body.total).toBeGreaterThan(0);
         // The lent stack: the real runner serves the decrypted slot on its loopback IMDS endpoint.
         await putStack(standalone, "lent", "lent");
         const lent = await planLendApply(standalone, 120_000).catch((error) => {

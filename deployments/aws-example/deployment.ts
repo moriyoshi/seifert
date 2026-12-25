@@ -27,10 +27,32 @@ const deployment: DeploymentConfig = {
     },
   },
   outputs: {},
+  // The dashboard (S10) behind an existing HTTPS listener, signing users in with the IdP at the ALB.
+  variables: {
+    dashboard_oidc_client_secret: { type: "string", sensitive: true },
+  },
   platform: awsPlatform({
-    roles: ["api", "steps", "runner"],
-    split: ["api"],
-    http: ["api"],
+    roles: ["api", "steps", "runner", "dashboard"],
+    split: ["api", "dashboard"],
+    http: ["api", "dashboard"],
+    dashboard: {
+      alb: {
+        listenerArn:
+          "arn:aws:elasticloadbalancing:ap-northeast-1:111111111111:listener/app/seifert/0123456789abcdef/0123456789abcdef",
+        host: "seifert.example.com",
+        priority: 100,
+        auth: {
+          oidc: {
+            issuer: "https://idp.example.com",
+            authorizationEndpoint: "https://idp.example.com/authorize",
+            tokenEndpoint: "https://idp.example.com/token",
+            userInfoEndpoint: "https://idp.example.com/userinfo",
+            clientId: "seifert-dashboard",
+            clientSecretVariable: "dashboard_oidc_client_secret",
+          },
+        },
+      },
+    },
   }),
   store: dynamoStore(),
   orchestrator: sfnOrchestrator(),
@@ -83,5 +105,35 @@ const deployment: DeploymentConfig = {
       ],
     },
   ],
+  // The ALB asserts who signed in (x-amzn-oidc-data, ES256, signed by the load balancer). Its
+  // payload is the IdP's user info and is re-signed on every request, so the recent sign-in
+  // bound for approve, reject, unlock and cancel is the ALB's own session (15 minutes here).
+  proxyAuth: {
+    preset: "aws-alb",
+    signer:
+      "arn:aws:elasticloadbalancing:ap-northeast-1:111111111111:loadbalancer/app/seifert/0123456789abcdef",
+    canonicalId: { type: "email" },
+    actors: [{ claim: "email_verified", value: true, actor: "human" }],
+    recentAuth: { source: "proxy-session", maxAgeSec: 900 },
+    grants: [
+      {
+        claim: "groups",
+        value: "platform",
+        stacks: ["*all"],
+        scopes: ["plan:approve", "credentials:supply", "job:cancel"],
+      },
+      {
+        claim: "email",
+        value: "oncall@example.com",
+        stacks: ["*all"],
+        scopes: ["stack:read", "stack:unlock"],
+      },
+    ],
+    // The IdP's user info carries no groups here; a static directory adds them (S10).
+    directory: {
+      type: "static",
+      members: { "email:alice@example.com": ["platform"] },
+    },
+  },
 };
 export default deployment;

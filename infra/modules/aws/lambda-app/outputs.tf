@@ -24,3 +24,11 @@ output "runner_job_role_arn" {
   value       = length(module.runner_job_role) > 0 ? module.runner_job_role[0].job_role_arn : ""
   description = "errtraq-type=string; errtraq-keys=; The runner's job role shared by the executors, or an empty string without executors"
 }
+output "dashboard_url" {
+  value       = length(module.dashboard_alb) > 0 ? module.dashboard_alb[0].api_url : ""
+  description = "errtraq-type=string; errtraq-keys=; The dashboard's origin behind the load balancer, or an empty string without dashboard_alb"
+}
+output "dashboard_load_balancer_arn" {
+  value       = length(module.dashboard_alb) > 0 ? module.dashboard_alb[0].load_balancer_arn : ""
+  description = "errtraq-type=string; errtraq-keys=; The listener's load balancer, the signer of x-amzn-oidc-data (proxyAuth.signer), or an empty string"
+}

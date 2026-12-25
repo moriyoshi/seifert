@@ -32,6 +32,7 @@ export const USAGE = `usage:
   seifert approval <planId>
   seifert approve <planId> [--obligation <id>]... [--comment <text>] [--idempotency-key <key>] [--with-credentials [--slot <id>]... [--profile <aws profile>]]
   seifert lend <planId> [--slot <id>]... [--profile <aws profile>]
+  seifert lend --drop-code <code> [--profile <aws profile>]   (a code from the dashboard; no token)
   seifert reject <planId> [--obligation <id>]... [--comment <text>]
   seifert withdraw <planId> --obligation <id>... [--comment <text>]
 client options: --url <api> (SEIFERT_URL), --token <jws> | --token-file <file> (SEIFERT_TOKEN, SEIFERT_TOKEN_FILE)`;
@@ -133,8 +134,42 @@ async function client(command: string, args: string[], io: Io) {
       "with-credentials": { type: "boolean" },
       slot: { type: "string", multiple: true },
       profile: { type: "string" },
+      "drop-code": { type: "string" },
     },
   });
+  const dropCode = values["drop-code"];
+  if (dropCode !== undefined) {
+    // The dashboard issued the code to a signed-in supplier for one slot; it is the request's
+    // only authentication, so no token is read or sent.
+    if (command !== "lend") throw new CliError("--drop-code goes with lend");
+    if (positionals.length || values.slot?.length)
+      throw new CliError(
+        "lend --drop-code takes no plan or --slot: the code names them",
+      );
+    if (values.token || values["token-file"])
+      throw new CliError("lend --drop-code sends no token");
+    const url = values.url ?? io.environment.SEIFERT_URL;
+    if (!url) throw new CliError("--url or SEIFERT_URL is required");
+    const api = new SeifertClient({
+      url,
+      ...(io.fetch ? { fetch: io.fetch } : {}),
+    });
+    const { credentials, source } = await resolveAwsCredentials({
+      environment: io.environment,
+      ...(values.profile === undefined ? {} : { profile: values.profile }),
+      ...(io.fetch ? { fetch: io.fetch } : {}),
+      ...(io.awsCredentials ?? {}),
+    });
+    const { body } = await api.redeemDropCode({ code: dropCode, credentials });
+    io.out(
+      JSON.stringify(
+        { credentials: [{ ...body.credential, source }] },
+        null,
+        2,
+      ),
+    );
+    return;
+  }
   if (
     (values.slot?.length || values.profile !== undefined) &&
     command !== "lend" &&

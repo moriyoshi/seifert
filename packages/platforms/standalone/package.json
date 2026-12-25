@@ -19,6 +19,7 @@
   },
   "dependencies": {
     "@moriyoshi/seifert-aws-signing": "workspace:*",
+    "@moriyoshi/seifert-blob-fs": "workspace:*",
     "@moriyoshi/seifert-core": "workspace:*",
     "@moriyoshi/seifert-executor-local": "workspace:*",
     "@moriyoshi/seifert-http": "workspace:*",

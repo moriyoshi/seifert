@@ -1,14 +1,17 @@
 # alb-lambda-target
 
-Exposes the API function through an existing Application Load Balancer listener (slice ALB-a of
-`.agents-docs/ALB_EXPOSURE_DESIGN.md`). `lambda-app` instantiates it for its `alb` input; it is not used alone.
+Exposes the dashboard function (the BFF and the SPA it serves) through an existing Application Load Balancer
+listener (forked from errtraq, adapted in S10). `lambda-app` instantiates it for its `dashboard_alb` input; it is
+not used alone. The BFF's calls are `/api/*` (`api_path_pattern`), the session cookie is `seifert-<name>`, and
+`session_timeout` bounds the load balancer's authentication session (the dashboard's recent sign-in bound with
+`proxyAuth.recentAuth.source: proxy-session`).
 
 Created: a Lambda target group (`target_type = "lambda"`, multi-value headers on), the permission for
 `elasticloadbalancing.amazonaws.com` to invoke the function on behalf of that target group only, the
 function as the group's target and, with `auth`, two listener rules for the host, each with an
-`authenticate-cognito` or `authenticate-oidc` action (a session cookie named `errtraq-<stack name>`, the same
+`authenticate-cognito` or `authenticate-oidc` action (a session cookie named `seifert-<name>`, the same
 in both) at order 1, then a `forward` at order 2: `api_calls` (priority `P`, `host_header` plus `path_pattern`
-`/api/0/*`, `on_unauthenticated_request = "deny"`, so an XHR without a session gets a 401 the web UI handles
+`/api/*`, `on_unauthenticated_request = "deny"`, so an XHR without a session gets a 401 the web UI handles
 instead of a cross-origin redirect it cannot read) and `catch_all` (priority `P + 1`, the host only,
 `on_unauthenticated_request = "authenticate"`, which redirects page navigations to the identity provider).
 Both priorities must be free on the listener. With `forward_only = true` (exclusive with `auth`) one rule `forward`
@@ -21,10 +24,10 @@ its listener, a certificate, DNS, a VPC or a user pool.
   `oidc`. The OIDC client secret is `oidc_client_secret` (sensitive); it is part of the rule's action, so it is
   stored in Terraform state. This is an owner-approved exception to keeping secrets out of state.
 - `load_balancer_arn` is the listener's load balancer, the `signer` of the `x-amzn-oidc-data` assertion.
-- (verify) in a real account (slice ALB-b): the headers the ALB sends a Lambda target, `authenticate-*` with a
-  `forward` to a Lambda target group, the permission's `source_arn` form, rule priority collisions, how the ALB
-  answers an oversized Lambda response, and the session cookie sharding (`<name>-0`, `-1`).
+- Verified on a real ALB by errtraq (ALB-b runs 1 to 3), not yet by Seifert: the headers the ALB sends a Lambda
+  target, `authenticate-*` with a `forward` to a Lambda target group, the permission's `source_arn` form, an
+  oversized Lambda response (about 1,010,000 bytes passed, 1,060,000 gave a 502), and the session cookie sharding.
 
 Outputs: `target_group_arn`, `load_balancer_arn`, `api_url` (`https://<host>`). Inputs are validated (listener ARN
 shape, host, priority 1 to 49999, exactly one sign-in method, the secret only with `oidc`); the mock-provider tests
-and the mutations in `scripts/infra-mutations-alb.json` pin the security-relevant parts.
+pin the security-relevant parts.

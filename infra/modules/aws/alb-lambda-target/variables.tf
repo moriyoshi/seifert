@@ -106,3 +106,17 @@ variable "oidc_client_secret" {
     error_message = "oidc_client_secret is required with auth.oidc and invalid without it."
   }
 }
+variable "api_path_pattern" {
+  type        = string
+  description = "Path pattern of the BFF's calls, answered 401 (deny) without a session instead of a redirect to the identity provider."
+  default     = "/api/*"
+}
+variable "session_timeout" {
+  type        = number
+  description = "Maximum lifetime of the load balancer's authentication session, in seconds (the ALB's default is 604800, 7 days). With proxyAuth.recentAuth.source = proxy-session it is the dashboard's recent sign-in bound."
+  default     = 604800
+  validation {
+    condition     = var.session_timeout >= 60 && var.session_timeout <= 604800 && floor(var.session_timeout) == var.session_timeout
+    error_message = "session_timeout must be a whole number of seconds from 60 to 604800."
+  }
+}

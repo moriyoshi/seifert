@@ -27,6 +27,7 @@ function generated() {
     generationEnv: {},
     artifactPaths: {
       api: "functions/api.zip",
+      dashboard: "functions/dashboard.zip",
       shared: "functions/shared.zip",
       registry: "registry.json",
     },
@@ -52,7 +53,11 @@ describe("the aws platform", () => {
       json_environment: Record<string, Record<string, unknown>>;
       registry: { file: string; bucket: string };
     };
-    expect(Object.keys(platform.functions).sort()).toEqual(["api", "shared"]);
+    expect(Object.keys(platform.functions).sort()).toEqual([
+      "api",
+      "dashboard",
+      "shared",
+    ]);
     expect(platform.functions.shared?.roles).toEqual(["steps"]);
     expect(platform.registry).toEqual({
       file: "registry.json",
@@ -176,6 +181,69 @@ describe("the aws platform", () => {
     expect(main.module.vault).toMatchObject({
       runner_role_suffixes: ["runner-job"],
     });
+  });
+
+  it("puts the dashboard behind the example's ALB listener with the ALB session as the recent sign-in bound", () => {
+    const main = generated();
+    const platform = main.module.platform as Record<string, unknown> & {
+      functions: Record<string, { roles: string[]; http: string[] }>;
+      json_environment: Record<string, Record<string, unknown>>;
+    };
+    expect(platform.functions.dashboard).toMatchObject({
+      roles: ["dashboard"],
+      http: ["dashboard"],
+    });
+    expect(platform.dashboard_alb).toMatchObject({
+      host: "seifert.example.com",
+      priority: 100,
+      session_timeout: 900,
+      auth: { oidc: { client_id: "seifert-dashboard" } },
+    });
+    expect(platform.dashboard_oidc_client_secret).toBe(
+      "${var.dashboard_oidc_client_secret}",
+    );
+    expect(
+      Object.keys(platform.json_environment.dashboard ?? {}).sort(),
+    ).toEqual(["SEIFERT_PROXY_AUTH", "SEIFERT_SOURCES"]);
+  });
+
+  it("refuses the dev proxy, a proxy that does not match the exposure, and an unexposed dashboard", () => {
+    const paths = (d: DeploymentConfig) =>
+      deploymentIssues(d).map((issue) => issue.path);
+    const proxy = example.proxyAuth as Record<string, unknown>;
+    expect(
+      paths({ ...clone(), proxyAuth: { ...proxy, preset: "dev" } as never }),
+    ).toContain("proxyAuth.preset");
+    expect(
+      paths({
+        ...clone(),
+        proxyAuth: { ...proxy, preset: "google-iap", audience: "x" } as never,
+      }),
+    ).toContain("proxyAuth.preset");
+    expect(
+      paths({
+        ...clone(),
+        proxyAuth: {
+          ...proxy,
+          signer:
+            "arn:aws:elasticloadbalancing:ap-northeast-1:111111111111:loadbalancer/app/other/0123456789abcdef",
+        } as never,
+      }),
+    ).toContain("proxyAuth.signer");
+    const config = example.platform.config as Record<string, unknown>;
+    const withConfig = (c: Record<string, unknown>) => ({
+      ...clone(),
+      platform: { ...example.platform, config: { ...config, ...c } },
+    });
+    expect(paths(withConfig({ dashboard: undefined }))).toContain(
+      "platform.config.dashboard",
+    );
+    expect(paths(withConfig({ http: ["api"] }))).toContain(
+      "platform.config.http",
+    );
+    expect(paths({ ...clone(), variables: {} })).toContain(
+      "platform.config.dashboard.alb.auth.oidc.clientSecretVariable",
+    );
   });
 
   it("refuses adapters it does not compose, naming the slot", () => {

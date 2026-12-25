@@ -154,7 +154,7 @@ describe("the deployed runtime", () => {
     expect(response.statusCode).toBe(401);
     expect(JSON.parse(response.body).error.code).toBe("unauthenticated");
     await expect(dispatch(runtime, { hello: 1 })).rejects.toThrow(
-      /not an HTTP API event/,
+      /not an HTTP API, ALB or step event/,
     );
     await expect(
       dispatch(runtime, { step: "nope", state: { jobId: "x" } }),
@@ -177,5 +177,84 @@ describe("the deployed runtime", () => {
     expect(request.url).toBe("https://api.example/v1/jobs/j1/cancel?a=1");
     expect(request.headers.get("authorization")).toBe("Bearer x");
     expect(await request.json()).toEqual({ reason: "r" });
+  });
+});
+
+describe("the dashboard function (S10)", () => {
+  it("serves ALB events only, through the proxy, with the CSP; reads the SPA from its bundle", async () => {
+    const { mkdtemp, mkdir, writeFile, rm } = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { bundledAssets } = await import("./runtime.js");
+    const { albResultOf, albRequestOf } = await import("./handler.js");
+    const root = await mkdtemp(join(tmpdir(), "seifert-ui-"));
+    try {
+      await mkdir(join(root, "assets"));
+      await writeFile(join(root, "index.html"), "<!doctype html>");
+      await writeFile(join(root, "assets", "a-1.js"), "1");
+      const assets = bundledAssets(root);
+      expect((await assets.get("index.html"))?.contentType).toMatch(
+        /text\/html/,
+      );
+      expect(await assets.get("assets/a-1.js")).not.toBeNull();
+      expect(await assets.get("../secret")).toBeNull();
+      const runtime = await deployedRuntime(
+        await environment({
+          SEIFERT_ROLES: "dashboard",
+          SEIFERT_BLOB_BUCKET: "seifert-example-blob",
+          SEIFERT_PROXY_AUTH: JSON.stringify({
+            preset: "aws-alb",
+            signer:
+              "arn:aws:elasticloadbalancing:ap-northeast-1:111111111111:loadbalancer/app/example/0123456789abcdef",
+            canonicalId: { type: "email" },
+            recentAuth: { source: "proxy-session" },
+            grants: [
+              {
+                claim: "email",
+                value: "a@example.com",
+                stacks: ["*all"],
+                scopes: ["stack:read"],
+              },
+            ],
+          }),
+        }),
+        { fetch: fakeAws(), assets },
+      );
+      const alb = {
+        requestContext: {
+          elb: { targetGroupArn: "arn:aws:elasticloadbalancing:x" },
+        },
+        httpMethod: "GET",
+        path: "/stacks",
+        multiValueQueryStringParameters: { a: ["1%202"] },
+        multiValueHeaders: { host: ["seifert.example.com"] },
+      };
+      expect(albRequestOf(alb).url).toBe(
+        "https://seifert.example.com/stacks?a=1%202",
+      );
+      const result = (await dispatch(runtime, alb)) as Awaited<
+        ReturnType<typeof albResultOf>
+      >;
+      expect(result.statusCode).toBe(401);
+      expect(result.multiValueHeaders["content-security-policy"]?.[0]).toMatch(
+        /frame-ancestors 'none'/,
+      );
+      // The dashboard is never behind the HTTP API.
+      await expect(
+        dispatch(runtime, {
+          version: "2.0",
+          rawPath: "/",
+          requestContext: { http: { method: "GET" } },
+        }),
+      ).rejects.toThrow(/no api role/);
+      const binary = await albResultOf(
+        new Response(new Uint8Array([0, 255]), {
+          headers: { "content-type": "image/png" },
+        }),
+      );
+      expect(binary).toMatchObject({ isBase64Encoded: true, body: "AP8=" });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

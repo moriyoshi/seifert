@@ -1,5 +1,9 @@
 # Forked from errtraq (https://github.com/moriyoshi/errtraq) infra/modules/aws/alb-lambda-target/main.tf
 # at 49f7ff726f9be0533f1f8999ad5fd6e897b5d3a1. See THIRD_PARTY_NOTICES.md.
+# Adapted to Seifert (S10): exposes the dashboard function (the BFF and the SPA it serves) through an
+# existing Application Load Balancer listener; the BFF's calls are /api/*, the session cookie is
+# seifert-<name>, and the authentication session's lifetime is session_timeout (the dashboard's
+# recent sign-in bound with proxyAuth.recentAuth.source = proxy-session).
 # Exposes the API function through an existing Application Load Balancer listener. The load balancer,
 # its listener, the certificate and the DNS record belong to the operator; this module adds a Lambda
 # target group, the permission for the load balancer to invoke the function and, with `auth`, two
@@ -10,9 +14,9 @@ data "aws_lb_listener" "this" {
 }
 locals {
   # The target group name is at most 32 characters and may not begin or end with a hyphen.
-  target_group_name = trimsuffix(substr("${var.name}-api", 0, 32), "-")
+  target_group_name = trimsuffix(substr("${var.name}-dashboard", 0, 32), "-")
   # Distinct per stack so two stacks on one load balancer do not share (and overwrite) a session.
-  session_cookie_name = "errtraq-${var.name}"
+  session_cookie_name = "seifert-${var.name}"
 }
 resource "aws_lb_target_group" "api" {
   name        = local.target_group_name
@@ -53,7 +57,7 @@ resource "aws_lb_target_group_attachment" "api" {
 # itself (Bearer JWTs), and the load balancer is only the front door.
 locals {
   rules = var.auth != null ? {
-    api_calls = { priority = var.priority, paths = ["/api/0/*"], on_unauthenticated_request = "deny" }
+    api_calls = { priority = var.priority, paths = [var.api_path_pattern], on_unauthenticated_request = "deny" }
     catch_all = { priority = var.priority + 1, paths = [], on_unauthenticated_request = "authenticate" }
     } : (var.forward_only ? {
       forward = { priority = var.priority, paths = [], on_unauthenticated_request = "" }
@@ -89,6 +93,7 @@ resource "aws_lb_listener_rule" "api" {
         on_unauthenticated_request = each.value.on_unauthenticated_request
         scope                      = "openid"
         session_cookie_name        = local.session_cookie_name
+        session_timeout            = var.session_timeout
       }
     }
   }
@@ -107,6 +112,7 @@ resource "aws_lb_listener_rule" "api" {
         on_unauthenticated_request = each.value.on_unauthenticated_request
         scope                      = action.value.scope
         session_cookie_name        = local.session_cookie_name
+        session_timeout            = var.session_timeout
       }
     }
   }

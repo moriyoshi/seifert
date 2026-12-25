@@ -412,6 +412,49 @@ describe("seifert client commands", () => {
     expect(await main(["reject", "p1", "--slot", "prod"], static_.io)).toBe(1);
   });
 
+  it("redeems a drop code with the environment's credentials and no token", async () => {
+    const calls: { url: string; init: RequestInit }[] = [];
+    const fetchImpl = (async (url: URL | string, init: RequestInit) => {
+      calls.push({ url: String(url), init });
+      return new Response(
+        JSON.stringify({
+          credential: {
+            slot: "prod",
+            mode: "direct",
+            accountId: "111111111111",
+            minRemainingMs: 1_800_000,
+            supplied: true,
+          },
+        }),
+        { status: 201 },
+      );
+    }) as typeof fetch;
+    const code = `sdc_${"A".repeat(32)}`;
+    const t = io(
+      {
+        SEIFERT_URL: "https://api.example/",
+        AWS_ACCESS_KEY_ID: "ASIAEXAMPLEEXAMPLE00",
+        AWS_SECRET_ACCESS_KEY: "s".repeat(40),
+        AWS_SESSION_TOKEN: "t".repeat(100),
+        AWS_CREDENTIAL_EXPIRATION: "2026-12-25T12:00:00Z",
+      },
+      fetchImpl,
+    );
+    expect(await main(["lend", "--drop-code", code], t.io)).toBe(0);
+    expect(calls.map((c) => c.url)).toEqual([
+      "https://api.example/v1/drop-codes/redeem",
+    ]);
+    const headers = calls[0]?.init.headers as Record<string, string>;
+    expect(headers).not.toHaveProperty("authorization");
+    expect(JSON.parse(String(calls[0]?.init.body))).toMatchObject({ code });
+    expect(t.out.join("\n")).not.toContain("s".repeat(40));
+    expect(await main(["lend", "p1", "--drop-code", code], t.io)).toBe(1);
+    expect(
+      await main(["lend", "--drop-code", code, "--token", TOKEN], t.io),
+    ).toBe(1);
+    expect(await main(["approve", "p1", "--drop-code", code], t.io)).toBe(1);
+  });
+
   it("refuses an answer that does not match the schema", async () => {
     const client = new SeifertClient({
       url: "https://api.example",
