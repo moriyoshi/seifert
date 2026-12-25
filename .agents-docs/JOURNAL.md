@@ -1458,3 +1458,75 @@ Found wrong or underspecified in ARCHITECTURE.md:
 - "Run against an evaluation set before it may count" gave no pass criterion, no staleness rule and no enforcement
   point; and the deployment model's `reviewer` role ("a reviewer function the deployment hosts") is not what
   `reviewer-lambda` (an existing function) needs.
+
+## 2026-12-26 — S11a follow-up: asynchronous signed reviews, signed verdicts, the evaluation's consensus rule, winterbaume
+
+The user reviewed the twelve S11a decisions (relayed with the follow-up brief): 2, 4, 5, 8, 10 and 12 kept as built;
+the rest changed as below (ARCHITECTURE.md "Managed reviewers (S11a)").
+
+Built:
+
+- At most 10 reviewers (deployment schema, the workflow state's `review.reviewers`).
+- Asynchronous reviews of up to 1 hour (`timeoutSec` 5 to 3600, 3600 by default): the `Reviewer` port now only hands
+  over a request (`request` -> accepted or refused/transport/timeout/malformed, `deliverReview` bounds it at 30 s);
+  `reviewer-lambda` invokes with `InvocationType: Event`, `reviewer-http` expects 202. The gate makes a random secret
+  attempt key and the deadline (`gate.reviews.<name>`, never in views); the Review step builds the bundle, stores its
+  digest, sends the request with the callback URL and records `sentAt` (`review.sent`) or the refusal. The gate's wait
+  ends at each review's deadline plus 60 s, then `no-verdict`.
+- The request (`core/review-protocol.ts`): `{ request, hmac?, bundle }`, the bundle as JSON text with its SHA-256 in
+  the claims; `auth: signature` (ES256 JWS through the `Signer`: `signer-aws-kms` on aws, `signer-secret` with a
+  runtime JWK on standalone, which now composes it; `GET /v1/keys` serves the public keys; requirement row `signer
+  steps sign`) or `auth: hmac` (Secrets Manager key on aws for both adapters, `key: env(...)` on standalone), no
+  default. `verifyReviewRequest` is the reviewer's side.
+- Signed verdicts: each reviewer's `verdictKeys` (ES256 or EdDSA, required); `POST /v1/plans/{planId}/reviews/{reviewer}`
+  without a Bearer token (`acceptVerdict`, `core/managed-review.ts`): unknown attempts 404 with nothing recorded, a
+  known attempt's verdict recorded as itself or as abstain `unsigned`/`signature`/`mismatch`/`expired`/`malformed`,
+  a second delivery 409; the gate's wait is resumed.
+- Evaluation consensus: `evaluationPolicy` (`runs` 5, `caseQuorum` majority, `benignQuorum` 0.5) in the reviewer's
+  config, recorded in the evaluation record and folded into its `evalSet` digest. 4 more benign cases (8 benign, 19 in
+  all). `seifert reviewer eval` sends real requests (`--signer-key-id` or `--signer-jwk` for signature, the shared key
+  for hmac), receives verdicts at its own listener (`--listen`, `--callback-url`), checks them with `verifyVerdict`.
+- aws platform: `SEIFERT_REVIEWERS` without keys (steps), `SEIFERT_REVIEWER_KEYS` and `SEIFERT_SIGNER_JWKS` (api),
+  `SEIFERT_API_URL` for steps from `lambda-app` (the HTTP API resource depends on no function, so no cycle; `terraform
+  test` passes); `auth: signature` without a signer is refused at `reviewers.<n>.config.auth`. The steps function's
+  environment went over the 4 KB estimate, so the unused `SEIFERT_ECS_RUNNER` binding (already a TODO) was dropped.
+- `reviewer-lambda` module: optional `key_secret_arn` (`GetSecretValue` for `auth: hmac`). The example adds
+  `signer: awsKmsSigner()` and gives `planreview` `auth: signature` and an example Ed25519 key; still no record.
+- Dashboard timeline: request, deadline, acceptance, verdict.
+
+winterbaume (opt-in test `packages/cli/src/winterbaume.test.ts`, skipped unless `SEIFERT_TEST_WINTERBAUME` names the
+endpoint). Setup used, nothing committed: the v0.2.12 release binary at
+`.agents-workspace/tmp/wb-0.2.12/winterbaume-server-aarch64-apple-darwin/winterbaume-server` (checksum verified and
+ad-hoc signed with `com.apple.security.hypervisor` by the coordinator), started as
+`DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib <binary> --port 4599 --lambda-execute --lambda-network
+--lambda-image-cache-dir <repo>/.agents-workspace/tmp/wbcache-mnt/images` (a case-sensitive APFS image with the
+nodejs:22 arm64 base image cached). Pitfall: starting it through `nohup` (an SIP-protected binary) drops
+`DYLD_FALLBACK_LIBRARY_PATH`, so the VM helper cannot load `libkrunfw.5.dylib` and `Invoke` silently answers a stub
+`{}`; start it without such a wrapper. With `--lambda-network` a function reaches the host's loopback as
+`127.0.0.1` (probed), so it can POST to a test's callback. Verified, 2 of 2 in about 1.4 s: Seifert's signed `Event`
+invocation (202) of a real nodejs22.x arm64 function (esbuild-bundled from core's `verifyReviewRequest` and
+`signVerdict`) that verified the request and the bundle digest, signed a verdict with its Ed25519 key and POSTed it to
+the test's receiver, where `verifyVerdict` accepted it (and refused it with another key); and `reviewer-http`'s HMAC key
+read from Secrets Manager (`CreateSecret`, `GetSecretValue` through `managedReviewer`'s new `secretsEndpoint`) and the
+request's MAC checked. Not covered: Step Functions (executions stay RUNNING), IAM enforcement on Invoke, the deployed api
+and steps functions. The server and the probe HTTP server were stopped afterwards; the disk image was left mounted.
+
+Verified:
+
+- `pnpm install` (workspace dependencies changed; no new external packages), `pnpm install --frozen-lockfile`,
+  `pnpm typecheck`, `pnpm lint` (the one pre-existing `useOptionalChain` warning), `pnpm build`: all exit 0.
+- `pnpm test`: 89 files passed, 4 skipped; 1055 tests passed, 34 skipped (the 2 winterbaume tests skip).
+- `SEIFERT_TEST_E2E=1 npx vitest run packages/platforms/standalone`: 8 of 8 (the reviewed stack now goes through the
+  signed request, the reviewer's signed verdict at the API's callback, `GET /v1/keys`, and a 404 for an unknown attempt).
+- `SEIFERT_TEST_WINTERBAUME=http://127.0.0.1:4599 npx vitest run packages/cli/src/winterbaume.test.ts`: 2 of 2.
+- Terraform 1.15.8, hashicorp/aws 6.75.0: `terraform test` reviewer-lambda 4/4, reviewer-http 2/2, lambda-app 7/7,
+  step-functions 3/3, ecs-runner 6/6; `fmt -check -recursive infra` clean; the example root regenerated with a
+  synthetic record kept under `.agents-workspace/tmp` passes `terraform validate`.
+
+Decisions in the follow-up (* need the user's confirmation): * the callback route under the plan
+(`/v1/plans/{planId}/reviews/{reviewer}`) and the secret random attempt key as its authentication with the signature; *
+a known attempt's bad verdict uses up the reviewer's one decision (only the reviewer was sent the key); * delivery
+bounded at 30 s; * the bundle as JSON text in the request (`bundleDigest` over its bytes, no canonical form); *
+`reviewer-lambda` bundles of 160 KiB by default, 192 KiB at most, and events over 256,000 bytes refused before sending
+(the documented asynchronous limit assumed); * HMAC for `reviewer-lambda` too; * the evaluation policy lives in each
+reviewer's config; * `SEIFERT_ECS_RUNNER` dropped.

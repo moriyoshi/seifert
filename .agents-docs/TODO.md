@@ -5,14 +5,17 @@
   `seifert reviewer eval` before any obligation names it. S11a built the port, the bundle, the Review step, the two
   adapters, the evaluation set and its gate (ARCHITECTURE.md "Managed reviewers (S11a)").
 - Later (S11a): the source diff since the last applied SHA in the review bundle; commit messages from the sources
-  (the bundle has the field, only the evaluation set fills it); a response signature for `reviewer-http` (answers are
-  trusted through TLS today); an age limit or a schedule for re-running a reviewer's evaluation; findings tied to
-  addresses in the plan page's change list (they are listed under the verdict today); a second attempt at a review
-  after a transport error (one verdict per plan and reviewer today, a re-plan asks again).
+  (the bundle has the field, only the evaluation set fills it); an age limit or a schedule for re-running a
+  reviewer's evaluation; findings tied to addresses in the plan page's change list (they are listed under the verdict
+  today); a second attempt at a review after a transport error (one verdict per plan and reviewer, a re-plan asks
+  again); rotating the signer's key with an overlap (`GET /v1/keys` serves one key); a published verdict JSON schema
+  and a reviewer SDK beyond `verifyReviewRequest` and `signVerdict`.
 - Not verified (needs AWS, S11a): the `Review` Task (`lambda:invoke` with `InvocationType: Event` in JSONata
-  Arguments) and Lambda's asynchronous retries of the steps function; `reviewer-lambda`'s `Invoke` of a qualified
-  ARN with the module's policy; `reviewer-http` reading its HMAC key from Secrets Manager with the steps role; the
-  steps function's timeout bounding a review.
+  Arguments) and Lambda's asynchronous retries of the steps function; `reviewer-lambda`'s `Event` invocation of a real
+  function with the module's IAM policy and a qualified ARN (winterbaume ran an unqualified ARN without IAM); the
+  asynchronous payload limit (assumed 256 KB); KMS signing of review requests by the steps role (`signer steps
+  sign`); the HTTP API passing a verdict POST without an Authorization header to the api function; `SEIFERT_API_URL`
+  from a real HTTP API.
 - Later: multipart uploads in `blob-s3` for objects over one `PutObject` (`maxObjectBytes`, 256 MiB by default);
   KMS throttling (`ThrottlingException`) is not in `aws-signing`'s retry codes for `kms` and `ecs`.
 - Later (S10): directory resolver adapters (Google Directory, Okta, Entra Graph, with a short cache) once the IdP is
@@ -65,9 +68,8 @@
   to start otherwise, so the ECS executor would not run); `process.execve` as PID 1 on Fargate; `StopTask`'s SIGTERM
   reaching the runner as PID 1; base credentials refreshed from the container endpoint over a job of several hours.
 - Later (S9): several executors of the same adapter (the `ecs-runner` and `lambda-runner` resources are named after
-  the deployment, so the aws platform takes one of each); `executor-ecs`'s `SEIFERT_ECS_RUNNER` binding is unused at
-  run time (the `steps` function reads `SEIFERT_EXECUTORS`) and costs environment budget: drop it with the next ECS
-  change.
+  the deployment, so the aws platform takes one of each). (The unused `SEIFERT_ECS_RUNNER` binding was dropped in the
+  S11a follow-up.)
 - Later: separation of duties against the commit and PR authors (the requester is the token's `canonicalId` only).
 - Later: `replanOnStale` (refused when `true`): re-plan a plan made stale by another apply with `carryOverFrom` set;
   the steps role would need `orchestrator` `start`.
