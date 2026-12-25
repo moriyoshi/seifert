@@ -1327,3 +1327,27 @@ Found wrong or underspecified in ARCHITECTURE.md:
 - The Verified Access preset (S2) would check `iss` and `aud` where the documentation puts neither.
 - Whether drop code redemption needs a token, where N comes from, and whether the API also needs recent sign-in.
 - "Withdrawal is possible until the apply starts" needs a plan-job condition the apply path does not have.
+
+## 2026-12-25 — S10 follow-up: the dashboard in a browser, five fixes
+
+The standalone dashboard was clicked through in headless Chrome (its own profile, driven over CDP from a throwaway
+script under `.agents-workspace/tmp`): the real runner, `demo` applied, `gated` approved by a dev-proxy user and armed,
+`lent` waiting for credentials with a drop code issued, a read-only user refused `gated`, CSRF and Bearer refusals and
+the CSP checked from the page. Fixed what it found:
+
+- API answers had no `Cache-Control` (only the drop code had `no-store`): plans, logs and audit could stay in a
+  browser's disk cache. `createApiApp` now defaults every answer to `no-store`.
+- "Credential slots I can fill" listed a slot whose principal binding can never map a caller to the viewer (a
+  `mapping` without the viewer's canonical ID, or an Identity Center binding outside the viewer's namespace).
+  `supplierIssues` now refuses such a principal (`bindingAdmits`), so the queue, drop code issuance and lending all
+  refuse before any credentials; `boundPrincipal` still decides on the caller ARN.
+- "Withdraw my approval" showed without a standing approval: it shows, and a withdrawal names, only obligations the
+  viewer approved (`withdrawableObligations`, the viewer from `/me`).
+- The plan heading kept the status it loaded with: it now reads the polled approval view's job status, and a decision
+  reloads both views and looks again 2 s later (arming is asynchronous).
+- A favicon request 404'd on every load: the shell declares an empty `data:` icon.
+
+Verified: typecheck, lint, build exit 0; `pnpm test` 1000 passed, 32 skipped; `SEIFERT_TEST_E2E=1` standalone 7 of 7;
+the browser pass repeated on the new build (heading ARMED after approving, no withdraw button, `no-store` on `/api`,
+the lent slot gone from carol's queue, no console errors). There is still no command that starts the standalone
+dashboard (TODO.md).

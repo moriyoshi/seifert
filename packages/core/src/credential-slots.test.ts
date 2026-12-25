@@ -146,6 +146,27 @@ describe("suppliers", () => {
     expect(
       supplierIssues({ ...input, principal: principal({ actor: "ai" }) }),
     ).toEqual([expect.stringContaining("human")]);
+    // A principal the binding can never map a caller to is refused up front.
+    expect(
+      supplierIssues({
+        ...input,
+        principal: principal({ canonicalId: "gha:repo/1" }),
+      }),
+    ).toEqual([expect.stringContaining("principal binding")]);
+    expect(
+      supplierIssues({
+        ...input,
+        slot: slot({
+          principalBinding: {
+            type: "mapping",
+            principals: {
+              "email:bob@example.com": ["arn:aws:iam::111111111111:user/bob"],
+            },
+          },
+        }),
+        principal: principal(),
+      }),
+    ).toEqual([expect.stringContaining("principal binding")]);
     // Separation of duties: the requester supplies nothing.
     expect(
       supplierIssues({

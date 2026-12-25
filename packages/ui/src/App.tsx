@@ -50,7 +50,11 @@ export function App() {
           )}
           {route.page === "job" && <Job id={route.jobId} navigate={navigate} />}
           {route.page === "plan" && (
-            <Plan id={route.planId} navigate={navigate} />
+            <Plan
+              id={route.planId}
+              viewer={me.data?.principal.canonicalId}
+              navigate={navigate}
+            />
           )}
           {route.page === "queue" && <Queue navigate={navigate} />}
           {route.page === "not-found" && <p>No such page: {route.path}</p>}

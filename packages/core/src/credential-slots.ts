@@ -209,6 +209,24 @@ export function boundPrincipal(
   return { ok: true, canonicalId };
 }
 
+/**
+ * Whether the binding can ever map a caller to this canonical ID: a key of the mapping, or the
+ * namespace Identity Center session names map into. Lets a principal no caller ARN can bind to be
+ * refused before any credentials are shown (the queue, drop codes); `boundPrincipal` still decides.
+ */
+export function bindingAdmits(
+  binding: PrincipalBinding,
+  canonicalId: string,
+): boolean {
+  if (binding.type === "mapping")
+    return Object.hasOwn(binding.principals, canonicalId);
+  return canonicalId.startsWith(
+    binding.canonicalId.type === "email"
+      ? EMAIL_NAMESPACE
+      : binding.canonicalId.prefix,
+  );
+}
+
 /** A slot as the registry gives it (`stack-registry.ts`, `credentialSlotSchema`). */
 export interface CredentialSlot {
   id: string;
@@ -284,6 +302,10 @@ export function supplierIssues(input: {
   if (principal.actor !== slot.actor)
     return [
       `slot ${slot.id} is supplied by a ${slot.actor} principal, not a ${principal.actor} one`,
+    ];
+  if (!bindingAdmits(slot.principalBinding, principal.canonicalId))
+    return [
+      `slot ${slot.id}'s principal binding maps no caller to ${principal.canonicalId}`,
     ];
   if (policy === "none") return [];
   const obligations = new Map<string, ObligationPolicy>(

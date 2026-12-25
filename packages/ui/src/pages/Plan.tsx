@@ -16,6 +16,7 @@ import {
   show,
   slotStatus,
   summaryLine,
+  withdrawableObligations,
 } from "../model.ts";
 import {
   Failure,
@@ -112,18 +113,32 @@ function Changes({ planId }: { planId: string }) {
   );
 }
 
-function Decide({ approval, done }: { approval: Approval; done: () => void }) {
+function Decide({
+  approval,
+  viewer,
+  done,
+}: {
+  approval: Approval;
+  viewer: string | undefined;
+  done: () => void;
+}) {
   const obligations = decidableObligations(approval);
+  const withdrawable = withdrawableObligations(approval, viewer);
   const [chosen, setChosen] = useState<string[]>(obligations);
   const [comment, setComment] = useState("");
   const [error, setError] = useState<ApiError>();
   if (obligations.length === 0) return null;
   const send = async (decision: "approve" | "reject" | "withdraw") => {
-    if (!chosen.length) return;
+    // A withdrawal names only what the viewer approved.
+    const named =
+      decision === "withdraw"
+        ? chosen.filter((id) => withdrawable.includes(id))
+        : chosen;
+    if (!named.length) return;
     try {
       await post(
         `/plans/${encodeURIComponent(approval.plan.id)}/decisions`,
-        decisionBody(approval, decision, chosen, comment || undefined),
+        decisionBody(approval, decision, named, comment || undefined),
       );
       setError(undefined);
     } catch (e) {
@@ -166,9 +181,11 @@ function Decide({ approval, done }: { approval: Approval; done: () => void }) {
       <button type="button" onClick={() => send("reject")}>
         Reject
       </button>
-      <button type="button" onClick={() => send("withdraw")}>
-        Withdraw my approval
-      </button>
+      {withdrawable.length > 0 && (
+        <button type="button" onClick={() => send("withdraw")}>
+          Withdraw my approval
+        </button>
+      )}
       <Failure error={error} />
     </div>
   );
@@ -237,7 +254,12 @@ function Slots({ approval }: { approval: Approval }) {
   );
 }
 
-export default function Plan(props: { id: string; navigate: Navigate }) {
+export default function Plan(props: {
+  id: string;
+  /** The signed-in principal's canonical ID (`/me`). */
+  viewer: string | undefined;
+  navigate: Navigate;
+}) {
   const { navigate } = props;
   const path = `/plans/${encodeURIComponent(props.id)}`;
   const detail = useResource<PlanDetail>(path);
@@ -249,10 +271,18 @@ export default function Plan(props: { id: string; navigate: Navigate }) {
     return detail.error ? <Failure error={detail.error} /> : <Loading />;
   const { plan, job, policy } = detail.data;
   const a = approval.data;
+  // The approval view is polled, so its job status is the fresher one.
+  const status = a?.job.status ?? job.status;
+  // A decision arms the plan asynchronously: look again shortly after, not only at the next poll.
+  const decided = () => {
+    approval.reload();
+    detail.reload();
+    setTimeout(approval.reload, 2000);
+  };
   return (
     <>
       <h1>
-        Plan {plan.id} <Status status={job.status} />
+        Plan {plan.id} <Status status={status} />
       </h1>
       <p>
         <Link to={{ page: "stack", stack: plan.stack }} navigate={navigate}>
@@ -324,7 +354,7 @@ export default function Plan(props: { id: string; navigate: Navigate }) {
               )}
             </tbody>
           </table>
-          <Decide approval={a} done={approval.reload} />
+          <Decide approval={a} viewer={props.viewer} done={decided} />
           <h3>Decisions</h3>
           <ul>
             {a.decisions.map((d) => (

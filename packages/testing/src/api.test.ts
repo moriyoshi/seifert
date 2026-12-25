@@ -342,7 +342,13 @@ describe("the API", () => {
                 roleArn: "arn:aws:iam::111111111111:role/seifert-apply-prod",
                 principalBinding: {
                   type: "mapping",
-                  principals: { "gha:repo/555": [approverArn] },
+                  // 556 binds too, to another session: alice's credentials are not its own.
+                  principals: {
+                    "gha:repo/555": [approverArn],
+                    "gha:repo/556": [
+                      "arn:aws:sts::111111111111:assumed-role/Approver/other",
+                    ],
+                  },
                 },
               },
             ],

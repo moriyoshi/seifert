@@ -13,6 +13,7 @@ import {
   routePath,
   slotStatus,
   timeline,
+  withdrawableObligations,
 } from "./model.ts";
 
 const change = (
@@ -166,6 +167,21 @@ describe("the dashboard's view-model", () => {
     expect(
       decidableObligations({ ...approval, job: { ...job, status: "ARMED" } }),
     ).toEqual([]);
+    // Withdrawal only names an obligation the viewer has approved.
+    expect(withdrawableObligations(approval, "email:bob@example.com")).toEqual(
+      [],
+    );
+    const approved: Approval = structuredClone(approval);
+    approved.evaluation?.stages[0]?.obligations[0]?.approvals.push({
+      decisionId: "d1",
+      canonicalId: "email:bob@example.com",
+      actor: "human",
+      givenAt: 5000,
+    });
+    expect(withdrawableObligations(approved, "email:bob@example.com")).toEqual([
+      "platform",
+    ]);
+    expect(withdrawableObligations(approved, undefined)).toEqual([]);
     expect(
       decisionBody(approval, "approve", ["platform", "other"], "ok"),
     ).toEqual({

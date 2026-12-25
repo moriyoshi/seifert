@@ -327,6 +327,9 @@ describe("the dashboard BFF", () => {
     expect(js.headers.get("content-type")).toBe("text/javascript");
     expect((await d.call("GET", "/assets/missing.js")).status).toBe(404);
     expect((await d.call("GET", "/favicon.ico")).status).toBe(404);
+    // API answers are never cached by the browser.
+    const me = await d.call("GET", "/api/v1/me");
+    expect(me.headers.get("cache-control")).toBe("no-store");
     // A Bearer token is refused even beside a valid assertion.
     const bearer = await d.call("GET", "/api/v1/me", undefined, {
       headers: { authorization: "Bearer x.y.z" },

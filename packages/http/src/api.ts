@@ -378,6 +378,12 @@ const SUBMIT_REFUSALS: Record<string, ApiErrorCode> = {
 export function createApiApp(options: ApiOptions): Hono {
   const app = new Hono();
   const { scheduler, store, orchestrator } = options;
+  // Plans, logs, audit and credential views are never kept by a browser or a shared cache.
+  app.use("*", async (c, next) => {
+    await next();
+    if (!c.res.headers.has("cache-control"))
+      c.res.headers.set("cache-control", "no-store");
+  });
 
   const entry = options.entry ?? "api";
   async function authenticated(c: Context): Promise<Authentication> {

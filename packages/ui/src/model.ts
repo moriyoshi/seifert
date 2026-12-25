@@ -128,6 +128,22 @@ export function decidableObligations(approval: Approval): string[] {
     );
 }
 
+/** The decidable obligations the viewer has a standing approval on (what a withdrawal can name). */
+export function withdrawableObligations(
+  approval: Approval,
+  viewer: string | undefined,
+): string[] {
+  if (viewer === undefined) return [];
+  const open = new Set(decidableObligations(approval));
+  return (approval.evaluation?.stages ?? [])
+    .flatMap((stage) => stage.obligations)
+    .filter(
+      (o) =>
+        open.has(o.id) && o.approvals.some((a) => a.canonicalId === viewer),
+    )
+    .map((o) => o.id);
+}
+
 export interface DecisionBody {
   decision: "approve" | "reject" | "withdraw";
   obligations: string[];

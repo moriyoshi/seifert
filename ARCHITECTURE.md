@@ -1340,7 +1340,9 @@ and `wiring.ts`, the CLI's `approve --with-credentials` and `lend`, `aws-signing
 - **Suppliers.** The `credentials:supply` scope on the stack (it is not implied by `plan:approve`), the slot's actor,
   and eligibility (the evaluator's: grants, actor, separation of duties) for one of `suppliedBy`'s obligations; with
   `approval: none` any principal with the scope and the actor. Eligibility, not an approval decision, so a slot is
-  never unfillable when its obligation does not apply to a plan.
+  never unfillable when its obligation does not apply to a plan. A principal the binding can never map a caller to
+  (not a key of `mapping`, or outside the namespace Identity Center names map into) is not a supplier either, so the
+  queue, drop codes and lending refuse it before any credentials (decided 2026-12-25).
 - **What is lent.** Temporary credentials only (`ASIA` key, session token, expiry); long-lived keys are refused. The
   expiry is the supplier's statement (STS does not tell another caller when a session ends), at most 36 hours away
   and at least `minRemaining`.
