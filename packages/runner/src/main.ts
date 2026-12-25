@@ -484,19 +484,29 @@ async function lambdaMain(): Promise<number> {
 
 async function main(): Promise<number> {
   if (needsHandOver(process.env))
-    handOver(process.env, {
-      mkdtemp: (prefix) => mkdtempSync(prefix),
-      writeFile: (path, data, mode) =>
-        writeFileSync(path, data, { mode, flag: "wx" }),
-      execve: (file, args, env) => {
-        if (!process.execve)
-          throw new Error("this Node has no process.execve (22.15 or later)");
-        return process.execve(file, args, env) as never;
-      },
-      execPath: process.execPath,
-      args: [...process.execArgv, ...process.argv.slice(1)],
-      tmp: "/tmp",
-    });
+    try {
+      handOver(process.env, {
+        mkdtemp: (prefix) => mkdtempSync(prefix),
+        writeFile: (path, data, mode) =>
+          writeFileSync(path, data, { mode, flag: "wx" }),
+        execve: (file, args, env) => {
+          if (!process.execve)
+            throw new Error("this Node has no process.execve (22.15 or later)");
+          return process.execve(file, args, env) as never;
+        },
+        execPath: process.execPath,
+        args: [...process.execArgv, ...process.argv.slice(1)],
+        tmp: "/tmp",
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`seifert-runner: ${message}\n`);
+      await initError(process.env[RUNTIME_API_ENV] as string, {
+        type: "Runtime.HandOverFailed",
+        message,
+      }).catch(() => undefined);
+      return 2;
+    }
   if (process.env[BASE_CREDENTIALS_FILE_ENV] !== undefined) return lambdaMain();
   return containerMain();
 }
