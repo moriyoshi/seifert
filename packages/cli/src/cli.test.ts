@@ -82,7 +82,7 @@ describe("seifert operator commands", () => {
     expect(t.err).toEqual([
       "seifert: the stack registry is invalid",
       "  stacks.prod-network.approval: is required: none, or an approval policy",
-      "  stacks.shared-dns.backstopMargin: 120s is below the 240s executor ecs needs to stop a run before the lease expires",
+      "  stacks.shared-dns.backstopMargin: 120s is below the 240s executor small needs to stop a run before the lease expires",
     ]);
   });
 
