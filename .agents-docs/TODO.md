@@ -24,7 +24,7 @@
 - Not verified (needs AWS, S6 milestone): that Step Functions stops ECS tasks on `States.Timeout` and abort; that
   `ecs:runTask.sync` accepts `ClientToken`, `Tags`, `StartedBy` and JSONata `TimeoutSeconds` as rendered; real KMS
   key policies with `${aws:PrincipalTag/seifert:job}` in deny conditions and the role named by ARN in a condition;
-  Fargate accepting the task definition (read-only root, `/tmp` volume, init process, no capabilities); STS
+  Fargate accepting the task definition (read-only root, `/tmp` volume, no init process, no capabilities); STS
   AssumeRole with the trust conditions of `ecs-runner` and `target-roles` (including `aws:RequestTag` equal to
   `${aws:PrincipalTag/...}` in an identity policy across accounts); IAM accepting a trust policy whose principal is a
   role in another account that must already exist; Lambda with the ESM handler bundle; the HTTP API; the registry
@@ -36,22 +36,20 @@
   (needs a parser dependency); token acquisition in the CLI (device-code flows, GitHub Actions' OIDC request); the
   standalone platform's docker-mode e2e (its archive and state servers listen on loopback only, which a container
   cannot reach); reading the lock of backends other than `s3` in the force-unlock job.
-- Decision needed (S9): CodeBuild needs a shell in the build image, which the runner image has none of (see
-  ARCHITECTURE.md "The CodeBuild executor (S9)" for the options; dropping CodeBuild is one). Until then the state
-  machine and the aws platform refuse a CodeBuild executor, and there is no `executor-codebuild` or
-  `codebuild-runner`. If it is built: establish its base credential delivery (container endpoint, host IMDS) and
-  `StopBuild`'s signal and grace (its `minBackstopMarginSec`).
-- Decision needed (S9): on ECS the task role's `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` is readable by configuration
-  through `/proc/<pid>/environ` (the runner's and the init process's), and a stack allowed `http` or `external`
-  could fetch the base credentials with it. Options: refuse those providers on ECS stacks; hand the URI over as on
-  Lambda (needs `initProcessEnabled` off and the runner reaping orphans as PID 1); accept it behind their security
-  obligation.
 - Not verified (needs AWS, S9): that real Lambda's init keeps the base credentials out of every readable
   `/proc/<pid>/environ` (the runner refuses to start otherwise: if it does, the Lambda executor cannot run); a
   container image function with `process.execve` in the runtime; the `lambda:invoke` Task with JSONata Arguments and
   `TimeoutSeconds` and its error names for a function error; `x-amzn-RequestId` of an `Event` invocation being the
   runtime's `Lambda-Runtime-Aws-Request-Id`; the job role trusting several base roles; VPC attachment with the
   inline ENI policy; Lambda setting the ECR repository policy for the image.
+- Decision needed (S9 follow-up): Node as the ECS container's PID 1 does not reap re-parented orphans (verified in the
+  image, `scripts/verify-ecs-handover.mjs` scenario `orphan`): a provider plugin left behind at a hard stop stays a
+  zombie until the task ends. Accept (one job per task), or exec `tini` after the handover, or a native
+  `waitpid(-1)` addon (ARCHITECTURE.md "Open questions").
+- Not verified (needs AWS, S9 follow-up): what real Fargate puts in the container's environment besides the relative
+  URI and the metadata variables, and that nothing else in the task's PID namespace holds them (the runner refuses
+  to start otherwise, so the ECS executor would not run); `process.execve` as PID 1 on Fargate; `StopTask`'s SIGTERM
+  reaching the runner as PID 1; base credentials refreshed from the container endpoint over a job of several hours.
 - Later (S9): several executors of the same adapter (the `ecs-runner` and `lambda-runner` resources are named after
   the deployment, so the aws platform takes one of each); `executor-ecs`'s `SEIFERT_ECS_RUNNER` binding is unused at
   run time (the `steps` function reads `SEIFERT_EXECUTORS`) and costs environment budget: drop it with the next ECS

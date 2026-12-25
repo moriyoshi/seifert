@@ -1131,3 +1131,95 @@ Found wrong or underspecified in ARCHITECTURE.md:
   API; and `status`/`find` assumed a backend view of runs, which Lambda has not.
 - The job role's fixed name and its trust in one task role tied the platform to one executor; nothing said which
   module owns a role several executors share.
+
+## 2026-12-25 — S9 follow-up: http and external refused, the ECS credential handover, CodeBuild dropped
+
+Decided by the user (2026-12-25) and built:
+
+- **`http` and `external` refused on every stack**, no obligation can allow them (`external` runs any program in the
+  image during plan, the runner's `node` included; `http` sends headers, so either could call the runner's loopback
+  credentials endpoint with the token Terraform can read from its own environment, or the ECS task role's endpoint).
+  `local` stays obligation-gated. The rule is by namespace and type on any host (`hashicorp`, `opentofu`, the legacy
+  `-`; types `http`, `external`: `isDeniedProvider`), so `registry.opentofu.org/hashicorp/http` or a private
+  registry's copy under the same names is refused too. Checked at registry validation
+  (`stacks.<name>.providers.allow.<i>.source`), in `seifert build`'s mirror sets (the deployment defaults plus every
+  stack), and in the runner (a job record's allow-list naming one, and the lock file, `init`'s selections and the
+  plan's providers, checked against the deny rule before the allow-list). The same capability under another
+  namespace cannot be enumerated; the allow-list is exact-source, so only a stack naming it by full source could add
+  one. There is no deployment-level allow-list setting: the "deployment-wide" list is `DEFAULT_PROVIDER_ALLOW_LIST`,
+  which holds neither.
+- **ECS hands its base credentials over as Lambda does.** `packages/runner/src/handover.ts` is the one
+  implementation (moved out of `lambda.ts`): the credential variables (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
+  `AWS_SESSION_TOKEN`, `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`, `..._FULL_URI`, `AWS_CONTAINER_AUTHORIZATION_TOKEN`)
+  go to a 0600 file (`{ handed, dropped }`), the metadata variables (`ECS_CONTAINER_METADATA_URI`, `..._V4`,
+  `ECS_AGENT_URI`) are removed and handed over only for the check, the process re-executes itself, the file is read
+  and unlinked, and the runner refuses to start (exit 2 on ECS, an init error on Lambda) while any readable
+  `/proc/<pid>/environ` holds one of the values. Token file variables (`AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`,
+  `AWS_WEB_IDENTITY_TOKEN_FILE`) are refused. A container hands over when any credential or metadata variable is
+  set (ECS; `executor-local` builds its environment from nothing, so it never does); Lambda always does. The handed
+  variables are the base session's environment, in memory only: the container credentials provider fetches the URI
+  again whenever its cached task role credentials near expiry, and the job session is re-assumed from it before each
+  hour (unit-tested: two refreshes, two requests to the same URI and token; the relative URI goes to
+  `169.254.170.2`).
+- **`ecs-runner`: `initProcessEnabled = false`** (and its `terraform test` asserts it and no `pid_mode`): an init
+  (docker-init) is PID 1 with the container's environment. The runner is PID 1. Its SIGTERM and SIGINT handlers are
+  now `process.on` (they were `once`: removing the last listener restores the default action, which PID 1 ignores),
+  so `StopTask`'s SIGTERM takes the graceful-stop path; the kernel delivers to a namespace's init only signals it
+  handles (`pid_namespaces(7)`). Before the handlers are installed (the first image and the re-exec, milliseconds)
+  a SIGTERM is ignored, so ECS's SIGKILL after `stopTimeout` is the stop then.
+- **CodeBuild dropped**, not deferred: `UNSUPPORTED_EXECUTORS` in `core/executor.ts` gives the reason ("CodeBuild is
+  not supported: it runs build commands with a shell in the build image, and the runner image has no shell"), used
+  by the aws platform and `orchestrator-sfn` at `executors.<key>`.
+- **Recorded as confirmed in ARCHITECTURE.md**: one job role shared by every executor, owned by `runner-job-role`;
+  at most one executor per adapter per deployment; Lambda jobs capped at 840 s; the Lambda runner refusing to run,
+  with no fallback, when its credentials stay readable.
+
+**Finding (needs the user's decision): Node as PID 1 cannot reap re-parented orphans.** The brief asked for the runner
+as PID 1 reaping orphans. libuv's SIGCHLD handling waits by PID for the children it spawned only
+(`waitpid(process->pid, ..., WNOHANG)` per process handle), Node 22 has no `waitpid(-1)`, `prctl` or FFI, and Node
+resets signal dispositions at start, so `SIGCHLD` cannot be left ignored for the kernel to auto-reap. Observed in the
+runner image (Node 22.22.0, libuv 1.51.0): a grandchild whose parent exited first is re-parented to PID 1 and stays a
+zombie (`Z`, ppid 1), both with a test script as PID 1 and with the runner itself (scenario `orphan` below). In a job,
+an orphan appears when Terraform dies before its plugins (the hard stop's SIGKILL to the group, a crash) or when
+something escapes Terraform's process group; a zombie holds only a PID entry, and each ECS task runs one job and ends
+with it, which clears them. Not built, for the user: accept that; or exec `tini` (Debian's static `tini-static`,
+which is what docker-init is) after the handover with the scrubbed environment, so a real reaper is PID 1 and runs
+the runner as its child (adds a binary to the image); or a native `waitpid(-1)` addon (a compiler in the image
+build). Killing the group's other members before Terraform at the hard stop (so Terraform reaps its plugins) would
+narrow the common case but not close it.
+
+Verified (fake values only, no cloud):
+
+- `node scripts/verify-ecs-handover.mjs seifert-runner:s9f` (new; two containers of the runner image, read-only root,
+  /tmp tmpfs, no capabilities, uid 65532, a shared loopback only), 3 of 3, exit 0:
+  - `pid1`: the runner (PID 1, `/nodejs/bin/node /opt/seifert/runner.mjs`) handed over, asked the fake agent for
+    the base credentials with the handed-over full URI and token (one request); while the agent held it, a
+    `docker exec` probe found 1 readable environ besides its own and none holding any value; PID 1's `SigCgt` has
+    SIGTERM and SIGINT; then the runner failed at the store (no network, "DynamoDB store request failed", exit 2)
+    without printing a value.
+  - `init` (`docker run --init`, docker-init as PID 1 as with `initProcessEnabled`): "refusing to start: the base
+    credentials are readable in /proc/<pid>/environ of process 1, so Terraform could read them", exit 2, no request.
+  - `orphan`: as `pid1`, and a re-parented orphan stays a zombie (ppid 1): the finding above.
+- `node scripts/verify-lambda-runtime.mjs seifert-runner:s9f` 2 of 2 and `node scripts/verify-runner-environ.mjs
+  seifert-runner:s9f` 4 of 4, as in S9, on the refactored code.
+- Image `seifert-runner:s9f` (local, arm64, sha256:f6331ca9cca747546568ed70a0eb3c0e4b6d20e5b1bac8bf82ca956f763e5744):
+  the S9 image context (its provider sets locked by `seifert build --lock-providers`, unchanged registry) with the
+  current bundle and Dockerfile, `docker build` with a temporary `DOCKER_CONFIG` under `.agents-workspace/tmp`.
+- `pnpm install --frozen-lockfile`, `pnpm typecheck`, `pnpm lint`, `pnpm test`, `pnpm build` all exit 0, twice:
+  82 files (79 passed, 3 skipped), 971 tests passed, 31 skipped, both runs (S9 ended at 965).
+  `SEIFERT_TEST_E2E=1 npx vitest run packages/platforms/standalone` 5 of 5.
+- Terraform 1.15.8, hashicorp/aws 6.75.0 (plugin cache under `.agents-workspace/tmp`): `terraform test` ecs-runner
+  6/6 on a copy of `infra/modules/aws`; `terraform fmt -check -recursive infra` clean; the example root regenerated
+  (`seifert build` then `seifert infra generate --vendor`, both executors) passes `terraform validate`.
+
+Not verified (no AWS; in TODO.md): what real Fargate puts in the environment and whether anything else in the
+task's PID namespace holds the URI (the runner refuses otherwise, so the ECS executor would not run), `execve` as PID
+1 on Fargate, `StopTask`'s SIGTERM reaching PID 1, refresh over a multi-hour job against the real agent.
+
+Found wrong or underspecified in ARCHITECTURE.md (fixed):
+
+- "The `http` provider is not allowed" contradicted "`local`, `http` and `external` can be added only together with
+  a required security obligation".
+- The ECS module text said "an init process reaps orphans and forwards signals"; with the handover there is none.
+- CodeBuild remained in the context, the components, the ports table, the layering diagram, the timeouts and the
+  milestones.
