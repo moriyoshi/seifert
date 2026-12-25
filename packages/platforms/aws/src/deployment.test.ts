@@ -196,8 +196,18 @@ describe("the aws platform", () => {
     };
     expect(validateDeployment(w)).toContainEqual({
       path: "executors.ecs",
+      message: expect.stringMatching(
+        /^CodeBuild is not supported: it runs build commands with a shell in the build image/,
+      ),
+    });
+    const x = clone();
+    x.executors = {
+      ecs: { ...ecs, manifest: { ...ecs.manifest, id: "executor-other" } },
+    };
+    expect(validateDeployment(x)).toContainEqual({
+      path: "executors.ecs",
       message:
-        "The aws platform composes executor-ecs or executor-lambda here, not executor-codebuild",
+        "The aws platform composes executor-ecs or executor-lambda here, not executor-other",
     });
   });
 

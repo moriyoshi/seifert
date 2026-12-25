@@ -16,6 +16,7 @@ import {
   parseDuration,
   REGISTRY_ARTIFACT,
   rawAuthSettings,
+  UNSUPPORTED_EXECUTORS,
   withoutReferences,
 } from "@moriyoshi/seifert-core";
 import { ECS_MIN_BACKSTOP_MARGIN_SEC } from "@moriyoshi/seifert-executor-ecs/deployment";
@@ -266,7 +267,9 @@ function slotIssues(deployment: DeploymentConfig): DeploymentValidationIssue[] {
   const issues: DeploymentValidationIssue[] = [];
   const check = (path: string, id: string, slot: string) => {
     const allowed = SUPPORTED[slot];
-    if (allowed && !allowed.includes(id))
+    if (Object.hasOwn(UNSUPPORTED_EXECUTORS, id))
+      issues.push({ path, message: UNSUPPORTED_EXECUTORS[id] as string });
+    else if (allowed && !allowed.includes(id))
       issues.push({
         path,
         message: `The aws platform composes ${allowed.join(" or ")} here, not ${id}`,

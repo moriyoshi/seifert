@@ -3,6 +3,7 @@ import {
   RUN_TIMED_OUT_ERROR,
   RUNNER_STOPPED_ERROR,
   STATE_MACHINE_RUN,
+  UNSUPPORTED_EXECUTORS,
   type WorkflowStep,
 } from "@moriyoshi/seifert-core";
 
@@ -24,9 +25,9 @@ export interface StateMachineExecutor {
 /**
  * The Task resource each executor's run uses. `ecs:runTask.sync` waits for the task to stop;
  * `lambda:invoke` (a synchronous `RequestResponse` invocation) ends when the invocation does.
- * CodeBuild (`codebuild:startBuild.sync`) is not supported: CodeBuild runs build commands with a
- * shell in the build image, which the runner image has none of (ARCHITECTURE.md, "The CodeBuild
- * executor (S9)").
+ * CodeBuild is not supported (`UNSUPPORTED_EXECUTORS`): CodeBuild runs build commands with a
+ * shell in the build image, which the runner image has none of (ARCHITECTURE.md, "Executors not
+ * supported").
  */
 export const EXECUTOR_RESOURCES: Readonly<Record<string, string>> = {
   "executor-ecs": "arn:aws:states:::ecs:runTask.sync",
@@ -53,7 +54,7 @@ export interface StateMachineIssue {
 
 /**
  * The executors the state machine cannot run, by setting path: those without an integration in
- * {@link EXECUTOR_RESOURCES} (CodeBuild: its builds need a shell in the image), and those whose
+ * {@link EXECUTOR_RESOURCES} (an unsupported one, such as CodeBuild, with its reason), and those whose
  * module rendered no arguments.
  */
 export function stateMachineIssues(
@@ -65,7 +66,12 @@ export function stateMachineIssues(
   for (const [key, executor] of Object.entries(executors)) {
     if (!/^[a-z][a-z0-9]*$/.test(key))
       issues.push({ path: `executors.${key}`, message: "not an executor key" });
-    if (!Object.hasOwn(EXECUTOR_RESOURCES, executor.id))
+    if (Object.hasOwn(UNSUPPORTED_EXECUTORS, executor.id))
+      issues.push({
+        path: `executors.${key}`,
+        message: UNSUPPORTED_EXECUTORS[executor.id] as string,
+      });
+    else if (!Object.hasOwn(EXECUTOR_RESOURCES, executor.id))
       issues.push({
         path: `executors.${key}`,
         message: `orchestrator-sfn runs ${Object.keys(EXECUTOR_RESOURCES).join(" and ")}, not ${executor.id}`,

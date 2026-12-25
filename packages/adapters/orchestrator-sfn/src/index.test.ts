@@ -255,8 +255,9 @@ describe("orchestrator-sfn", () => {
       },
       {
         path: "executors.long",
-        message:
-          "orchestrator-sfn runs executor-ecs and executor-lambda, not executor-codebuild",
+        message: expect.stringMatching(
+          /^CodeBuild is not supported: it runs build commands with a shell in the build image/,
+        ),
       },
     ]);
     expect(() =>

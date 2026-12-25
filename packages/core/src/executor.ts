@@ -8,8 +8,7 @@ import { RECORD_ID } from "./store.js";
  * how it is doing, and cancel it.
  *
  * - **What the runner gets.** The job ID and nothing else: the environment variable
- *   {@link RUNNER_JOB_ID_ENV} (an ECS container override, a CodeBuild environment override; the
- *   Lambda executor's invocation payload, {@link runnerInvocationSchema}). The runner loads its job from
+ *   {@link RUNNER_JOB_ID_ENV} (an ECS container override; the Lambda executor's invocation payload, {@link runnerInvocationSchema}). The runner loads its job from
  *   the store with its own session. Nothing secret travels in a start request: RunTask overrides
  *   are readable by anyone with `ecs:DescribeTasks`.
  * - **Idempotent start.** Starting the same job again returns the same run (ECS `clientToken`
@@ -27,6 +26,15 @@ import { RECORD_ID } from "./store.js";
  * parameters the ECS adapter's request builder produces; the port is what the standalone platform
  * starts runners with and what the step handlers use for status and cancel.
  */
+/**
+ * Executor adapters that are not supported, with the reason a deployment naming one is refused
+ * (decided 2026-12-25: CodeBuild is dropped, not deferred).
+ */
+export const UNSUPPORTED_EXECUTORS: Readonly<Record<string, string>> = {
+  "executor-codebuild":
+    "CodeBuild is not supported: it runs build commands with a shell in the build image, and the runner image has no shell (a defense the provisioner rules rely on)",
+};
+
 export interface Executor {
   start(job: ExecutorJob): Promise<ExecutorHandle>;
   status(handle: ExecutorHandle): Promise<ExecutorStatus>;
