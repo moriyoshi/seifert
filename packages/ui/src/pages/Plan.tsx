@@ -10,6 +10,7 @@ import type {
 } from "../api-types.ts";
 import { useNow, useResource } from "../hooks.tsx";
 import {
+  abstainedReviewers,
   decidableObligations,
   decisionBody,
   groupByModule,
@@ -368,6 +369,14 @@ export default function Plan(props: {
                           ? "met"
                           : "pending"
                         : `dropped (${o.dropped ?? ""})`}
+                      {o.applies &&
+                        !o.met &&
+                        abstainedReviewers(a, o.id).map((r) => (
+                          <div key={r} className="muted">
+                            {r} abstained and answers once per plan; only a
+                            re-plan asks again
+                          </div>
+                        ))}
                       {o.minWaitUntil && o.minWaitUntil > now && (
                         <div>
                           waits until <Time at={o.minWaitUntil} />

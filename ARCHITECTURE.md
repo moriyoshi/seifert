@@ -1483,8 +1483,10 @@ supported and is refused as an unknown policy key.)
   `Idempotency-Key` derives its ID from the principal, the plan and the key (a replay is 200, another request with
   the key 422). The API then resumes the gate's stored token (a used or unknown one is ignored).
   `GET /v1/plans/{planId}/approval` (`stack:read`) shows the plan's hashes, the evaluation (the obligation matrix
-  with changes, approvals, rejections, stage times) and the decisions. The CLI's `approve` reads that view first and
-  sends the hash and fingerprints it shows.
+  with changes, approvals, rejections, stage times), the decisions and `eligibleObligations`: the obligations the
+  caller may decide on (`plan:approve` on the stack and `eligibleForObligation`), so the dashboard offers a human only
+  those and never a managed reviewer's obligation. The CLI's `approve` reads that view first and sends the hash and
+  fingerprints it shows.
 - **Apply submission** additionally re-evaluates the plan at that time: an ARMED plan whose approvals have since
   passed `approvalTtl` is refused (`plan-not-approved`, 409).
 - **Carry-over links.** A plan or auto job may name `carryOverFrom` (a plan of the same stack). When its gate opens,

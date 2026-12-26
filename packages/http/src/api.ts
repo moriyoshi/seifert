@@ -19,7 +19,7 @@
  *   graceful stop and records the runner's outcome, which releases the lease.
  * - `POST /v1/stacks/{stack}/unlock` (`stack:unlock`): the force-unlock job.
  * - `GET /v1/plans/{planId}/approval` (`stack:read`): the plan's obligation matrix (the
- *   evaluator's result) and its decisions.
+ *   evaluator's result), its decisions, and the obligations the caller may decide on.
  * - `POST /v1/plans/{planId}/decisions` (`plan:approve`): approve, reject or withdraw obligations
  *   of a plan waiting for approval, bound to the plan hash and fingerprints the approver saw;
  *   eligibility, separation of duties and stage rules are the evaluator's (`decisionIssues`). The
@@ -65,6 +65,7 @@ import {
   credentialsContext,
   type DecisionRecord,
   decisionIssues,
+  eligibleForObligation,
   evaluateApproval,
   expiryIssue,
   type JobRecord,
@@ -788,6 +789,26 @@ export function createApiApp(options: ApiOptions): Hono {
     const decisions =
       evaluated?.decisions ?? (await store.listDecisions(plan.id));
     const current = planIsCurrent(plan, await store.getStackState(plan.stack));
+    // What the caller may decide on, so a client offers only those obligations.
+    const policy = stack.approval;
+    const eligible =
+      policy === "none"
+        ? undefined
+        : authorize(auth.access, plan.stack, "plan:approve")
+          ? policy.stages.flatMap((stage) =>
+              stage.obligations
+                .filter(
+                  (o) =>
+                    eligibleForObligation(
+                      policy,
+                      o,
+                      snapshotOf(auth),
+                      job.requester.canonicalId,
+                    ).ok,
+                )
+                .map((o) => o.id),
+            )
+          : [];
     return c.json({
       plan: {
         id: plan.id,
@@ -808,6 +829,7 @@ export function createApiApp(options: ApiOptions): Hono {
         ? { evaluation: evaluationView(evaluated.evaluation) }
         : {}),
       decisions: decisions.map(decisionView),
+      ...(eligible ? { eligibleObligations: eligible } : {}),
       credentials: await slotViews(plan, stack),
     });
   });

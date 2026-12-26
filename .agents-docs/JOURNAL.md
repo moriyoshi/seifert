@@ -1667,3 +1667,22 @@ the CLI isolation, refusing an over-long `timeoutSec`, the abstention rationale,
 in ARCHITECTURE.md. Verified before reporting: the gate (1087 passed, 36 skipped), the standalone e2e 8 of 8, and the
 opt-in real `claude` CLI test (one call, 10 of 10 in the file). The evaluation set has not been run against a real
 model.
+
+## 2026-12-26 — Browser pass over managed reviewers' verdicts in the dashboard
+
+A seeded standalone dashboard (temporary script under `.agents-workspace/tmp/dev-dashboard`, not committed) with the
+scripted reviewer evaluated against the repository's set, a `reviewed` stack (the reviewer approves) and a `risky`
+stack (a variable that reads like an instruction, so the reviewer abstains), clicked through as Carol in headless
+Chrome. Both verdicts render as an AI's, with rationale and findings. Found and fixed:
+
+- The Decide box ticked every applicable obligation, including `ai-review` (`require: { ai: 1, reviewers: [...] }`),
+  so a human's default Approve was refused with 403 (`not eligible for obligation ai-review`). The approval view now
+  carries `eligibleObligations` (the caller's `plan:approve` grant and `eligibleForObligation`, separation of duties
+  included) and the page offers only those. After the fix Carol's Approve names `owners` only and the plan arms.
+- An obligation left waiting by an abstention showed only "pending" until the gate expires. It now says the reviewer
+  abstained and answers once per plan, so only a re-plan asks again.
+- An abstention by the reviewer's own choice read "abstained (reviewer; never counts)"; the `reviewer` code is no
+  longer shown (Seifert's own reasons, such as `timeout`, still are).
+
+Verified: the gate (1088 passed, 36 skipped; lint's one warning is the existing one in `platforms/aws/deployment.ts`)
+and the browser pass again after the fix.

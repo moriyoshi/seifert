@@ -210,6 +210,8 @@ export interface Approval {
   job: JobView;
   evaluation?: Evaluation;
   decisions: DecisionView[];
+  /** The obligations the viewer may decide on (absent for `approval: none`). */
+  eligibleObligations?: string[];
   credentials: CredentialSlotView[];
 }
 export interface PlanDetail {

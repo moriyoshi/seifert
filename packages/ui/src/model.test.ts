@@ -1,7 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { requestInit } from "./api.ts";
-import type { Approval, ChangeView, JobView, Json } from "./api-types.ts";
+import type {
+  Approval,
+  ChangeView,
+  DecisionView,
+  JobView,
+  Json,
+} from "./api-types.ts";
 import {
+  abstainedReviewers,
   checksOf,
   countdown,
   decidableObligations,
@@ -109,6 +116,7 @@ const approval: Approval = {
     ],
   },
   decisions: [],
+  eligibleObligations: ["platform", "dba", "cab"],
   credentials: [],
 };
 
@@ -165,6 +173,13 @@ describe("the dashboard's view-model", () => {
   });
   it("binds a decision to the displayed hash and fingerprints, only for open applicable obligations", () => {
     expect(decidableObligations(approval)).toEqual(["platform"]);
+    // Only obligations the viewer may decide on (a reviewer's is not a human's).
+    expect(
+      decidableObligations({ ...approval, eligibleObligations: ["dba"] }),
+    ).toEqual([]);
+    expect(
+      decidableObligations({ ...approval, eligibleObligations: undefined }),
+    ).toEqual([]);
     expect(
       decidableObligations({ ...approval, job: { ...job, status: "ARMED" } }),
     ).toEqual([]);
@@ -277,8 +292,32 @@ describe("managed reviewers' verdicts (S11a)", () => {
       "AI reviewer planreview abstained (timeout; never counts), risk high",
     );
     expect(
+      reviewSummary(
+        verdict("abstain", {
+          findings: [],
+          risk: "low",
+          abstain: { reason: "reviewer" },
+        }),
+      ),
+    ).toBe("AI reviewer planreview abstained (never counts), risk low");
+    expect(
       reviewSummary({ ...verdict("approve"), review: undefined }),
     ).toBeUndefined();
+  });
+  it("names the reviewers whose abstention leaves an obligation waiting", () => {
+    const withDecisions = (d: DecisionView[]) => ({
+      ...approval,
+      decisions: d,
+    });
+    expect(
+      abstainedReviewers(withDecisions([verdict("abstain")]), "ai-review"),
+    ).toEqual(["reviewer:planreview"]);
+    expect(
+      abstainedReviewers(withDecisions([verdict("abstain")]), "owners"),
+    ).toEqual([]);
+    expect(
+      abstainedReviewers(withDecisions([verdict("reject")]), "ai-review"),
+    ).toEqual([]);
   });
   it("puts the request and the verdict on the job's timeline", () => {
     const gated = {

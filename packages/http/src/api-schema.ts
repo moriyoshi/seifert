@@ -287,6 +287,12 @@ export const approvalResponseSchema = z.strictObject({
   /** Absent for a stack with `approval: none`. */
   evaluation: evaluationViewSchema.optional(),
   decisions: z.array(decisionViewSchema),
+  /**
+   * The obligations the caller may decide on (`plan:approve` and the obligation's eligibility:
+   * separation of duties, actors, reviewers, grants), whether or not they apply to this plan.
+   * Absent for a stack with `approval: none`.
+   */
+  eligibleObligations: z.array(z.string()).optional(),
   /** The stack's credential slots and what each holds (none without slots). */
   credentials: z.array(credentialSlotViewSchema),
 });

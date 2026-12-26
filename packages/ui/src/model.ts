@@ -115,18 +115,42 @@ export function slotStatus(
   };
 }
 
-/** The obligations a decision can name: applicable ones of open stages (or accepting early). */
+/**
+ * The obligations a decision can name: applicable ones of open stages (or accepting early) that
+ * the viewer may decide on (a managed reviewer's obligation is not a human's to tick).
+ */
 export function decidableObligations(approval: Approval): string[] {
   const evaluation = approval.evaluation;
   if (!evaluation || approval.job.status !== "AWAITING_APPROVAL") return [];
+  const eligible = new Set(approval.eligibleObligations ?? []);
   return evaluation.stages
     .filter(
       (stage) =>
         stage.applies && (stage.openedAt !== undefined || stage.acceptEarly),
     )
     .flatMap((stage) =>
-      stage.obligations.filter((o) => o.applies).map((o) => o.id),
+      stage.obligations
+        .filter((o) => o.applies && eligible.has(o.id))
+        .map((o) => o.id),
     );
+}
+
+/**
+ * The managed reviewers that abstained on an unmet obligation: each gives one verdict per plan,
+ * so the obligation waits for nothing more from them (a re-plan asks again).
+ */
+export function abstainedReviewers(
+  approval: Approval,
+  obligation: string,
+): string[] {
+  return approval.decisions
+    .filter(
+      (d) =>
+        d.decision === "abstain" &&
+        d.review !== undefined &&
+        d.obligations.includes(obligation),
+    )
+    .map((d) => d.principal.canonicalId);
 }
 
 /** The decidable obligations the viewer has a standing approval on (what a withdrawal can name). */
@@ -192,7 +216,8 @@ export function reviewSummary(decision: DecisionView): string | undefined {
   if (!review) return undefined;
   const verdict =
     decision.decision === "abstain"
-      ? `abstained (${review.abstain?.reason ?? "reviewer"}; never counts)`
+      ? // `reviewer`: the reviewer chose to; any other reason is Seifert's and is named.
+        `abstained (${review.abstain && review.abstain.reason !== "reviewer" ? `${review.abstain.reason}; ` : ""}never counts)`
       : decision.decision === "approve"
         ? "approved"
         : decision.decision === "reject"

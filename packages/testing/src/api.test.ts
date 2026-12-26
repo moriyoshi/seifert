@@ -629,6 +629,21 @@ describe("the API", () => {
     );
     expect(reader.status).toBe(403);
     const approver = { repository_id: "555", ...human };
+    // The view names what the caller may decide on: never the requester's own plan.
+    expect(view.eligibleObligations).toEqual([]);
+    const eligibleFor = async (claims: Record<string, unknown>) =>
+      approvalResponseSchema.parse(
+        (
+          await a.call(
+            "GET",
+            `/v1/plans/${planId}/approval`,
+            undefined,
+            {},
+            claims,
+          )
+        ).body,
+      ).eligibleObligations;
+    expect(await eligibleFor(approver)).toEqual(["platform"]);
     const wrong = await a.call(
       "POST",
       `/v1/plans/${planId}/decisions`,
