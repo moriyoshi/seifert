@@ -1,0 +1,112 @@
+---
+title: Safety checks
+description: The provider allow-list, the provisioner ban, and the checks the runner makes around init, plan and apply.
+---
+
+Safety checks run in the runner on every job. A failed check ends the job `PRECONDITION_FAILED`, and
+no approval can override it.
+
+## The order of checks
+
+**Before `init`:**
+
+- The plan or target role's caller identity is in the stack's account (and, with credential slots,
+  each slot's session is in the slot's account).
+- The pinned source matches the job, and the ref is allowed.
+- `.terraform.lock.hcl` is present, and every provider in it is on the allow-list within its version
+  range.
+- A remote backend is configured: local state is refused, because executors are ephemeral.
+- The stack is not `NEEDS_ATTENTION`; change windows and required job tags hold.
+
+**`init`** runs with `-lockfile=readonly` and installs providers only from the filesystem mirror in the
+runner image, never directly from a registry. The selected providers are checked against the
+allow-list again afterwards.
+
+**After `plan`:** the stack's plan limits (`maxDestroy`, `maxReplace`, `maxChanges`, deny rules,
+allowed modules, `expectNoChanges`), the provisioner rules below, and a known plan JSON
+`format_version`.
+
+**Before `apply`:** the saved plan file's SHA-256 must match the plan record, the plan-phase checks run
+again (so a policy tightened since still applies), and the plan must not be stale.
+
+A request may tighten preconditions, never loosen them.
+
+## Provider allow-list
+
+- Entries are exact source addresses with optional version constraints; there are no wildcards.
+- The deployment default is `registry.terraform.io/hashicorp/aws`, `hashicorp/random`,
+  `hashicorp/time`, `hashicorp/tls` and the built-in `terraform.io/builtin/terraform`.
+- A stack adds others in `providers.allow`:
+
+  ```json
+  "providers": {
+    "allow": [
+      { "source": "registry.terraform.io/hashicorp/archive", "versions": "~> 2.7" },
+      { "source": "registry.terraform.io/hashicorp/local", "requireObligation": "security" }
+    ]
+  }
+  ```
+
+  `requireObligation` makes every plan that uses the provider require that obligation, which must
+  exist in the stack's approval policy. `hashicorp/local` can read local files, so it may be added
+  only together with a required obligation.
+- **`http` and `external` are refused on every stack, with no exception.** `external` runs any program
+  in the image during `plan`, and `http` sends requests of the configuration's choice, so either could
+  reach the runner's credentials endpoints. The rule is by namespace and type on any host
+  (`hashicorp/http`, `hashicorp/external`, OpenTofu's forks and the legacy `-/...` addresses). It is
+  checked when the registry is validated, when the runner image's mirror is built, and again by the
+  runner.
+- A provider outside the list always fails the job, naming the provider and the module that requires
+  it.
+
+The runner image's provider mirror is built (`seifert build`) from the union of every stack's
+allow-list, so a stack's lock file must name versions the mirror holds.
+
+## Provisioners
+
+All provisioners (`local-exec`, `remote-exec`, `file`) are prohibited by default. Seifert finds them in
+the configuration recorded in the plan JSON, which covers every module, local and remote, and reads
+each provisioner's `when` from the source (the plan JSON does not carry it). If the source cannot be
+read with confidence, every provisioner counts as possibly both creation-time and destroy-time, and
+the job carries a `source-scan` warning.
+
+Each stack picks a mode in `provisioners.mode`. A request may switch `exclude` to `reject`, never the
+reverse.
+
+- **`exclude`** (default): Seifert plans once for analysis, finds the instances whose planned action
+  would trigger a prohibited provisioner (create or replace for a creation-time one, delete or replace
+  for a destroy-time one), adds everything that depends on them, and re-plans with `-target` for every
+  other changing instance. That targeted plan is the one reviewed, approved and applied. If everything
+  was excluded, the job ends `NO_APPLICABLE_CHANGES`. The excluded changes are shown in the job, the
+  plan view, the approval matrix and the CLI output, and the stack keeps a standing warning about
+  pending excluded changes.
+- **`reject`**: any triggering provisioner fails the plan with `PRECONDITION_FAILED`.
+
+An administrator may allow exact exceptions, by configuration address and provisioner type, optionally
+requiring an obligation:
+
+```json
+"provisioners": {
+  "mode": "exclude",
+  "allow": [{ "address": "aws_instance.bastion", "types": ["remote-exec"], "requireObligation": "security" }]
+}
+```
+
+Resources removed through a `removed` block do not appear in the plan JSON; a delete of an
+unconfigured resource that the source shows carries a destroy-time provisioner is refused in either
+mode, and without a usable source scan every such delete is refused.
+
+As defense in depth, the runner image has no shell, so a default `local-exec` fails even if a check had
+a bug.
+
+## Credentials stay out of Terraform's reach
+
+- The runner serves credentials to Terraform on a loopback endpoint and passes only that endpoint and
+  a token in Terraform's environment, never raw keys. Terraform's environment is built from an
+  allow-list.
+- The runner's own base credentials are handed over and checked absent from every process environment
+  Terraform could read before any job work; the runner refuses to start otherwise.
+- Output and artifacts are scanned for credential patterns and for every secret value the runner
+  served; a match stops the job.
+- Every session the runner assumes carries the requester's (or approver's) canonical ID as
+  `SourceIdentity` and Seifert's session tags, so CloudTrail ties each change to a person or workload.

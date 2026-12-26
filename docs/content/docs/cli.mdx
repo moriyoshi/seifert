@@ -1,0 +1,212 @@
+---
+title: CLI reference
+description: Every seifert command and flag.
+---
+
+The `seifert` CLI has three groups of commands: **operator** commands over a deployment file and its
+registry, **standalone** commands that run the local platform, and **client** commands that call a
+running deployment's API. From a checkout, run it as `node packages/cli/dist/bin.js` after
+`pnpm build`.
+
+Exit codes: `0` success, `1` refused or failed, `2` usage error (the usage text is printed). Client
+commands print the API's JSON answer on standard output.
+
+## Operator commands
+
+`--deployment` is a TypeScript or JavaScript module whose default export is the deployment config.
+`--registry` is a JSON file or a module whose default export is the stack registry.
+
+### `seifert validate`
+
+```
+seifert validate --deployment <file> [--registry <file>]
+```
+
+Validates the deployment and, with `--registry`, compiles the registry against it (including the AI
+reviewers' evaluation records). Prints the registry's SHA-256 and stack count.
+
+### `seifert build`
+
+```
+seifert build --deployment <file> --registry <file> --out <dir> [--lock-providers <terraform>]
+```
+
+Writes the control plane's Lambda bundles (`<out>/functions/<id>.zip`; the dashboard's carries the
+built SPA) and the runner image context (the Dockerfile, the runner bundle and one provider set per
+allowed provider). `--lock-providers <terraform>` locks each provider set for `linux_amd64` and
+`linux_arm64` with that Terraform binary.
+
+### `seifert infra generate`
+
+```
+seifert infra generate --deployment <file> --registry <file> --out <dir> [--functions <dir>] [--vendor]
+```
+
+Writes the Terraform root that provisions the deployment, and the compiled `registry.json`.
+`--functions` is where `seifert build` put the ZIPs (`<out>/functions` by default). `--vendor` copies
+the HCL modules next to the root instead of referring to them by relative path.
+
+### `seifert reviewer eval`
+
+```
+seifert reviewer eval --deployment <file> --reviewer <name> [--cases <dir>] [--out <file>]
+                      [--signer-key-id <kms key> | --signer-jwk <file>] [--listen <host:port>] [--callback-url <url>]
+                      [--function-arn <arn> --verdict-keys <file>]   (a hosted reference reviewer, deployed)
+                      [--local [--backend anthropic|bedrock|claude-cli] [--claude-command <path>] [--max-budget-usd <n>]]
+                      [--concurrency <n>]
+```
+
+Runs the evaluation set (`evals/reviewer/cases` unless `--cases`) against the managed reviewer
+`<name>` and writes its evaluation record to `--out`. See
+[AI reviewers](/concepts/ai-reviewers#the-evaluation-gate).
+
+| Flag | Meaning |
+|---|---|
+| `--signer-key-id`, `--signer-jwk` | Sign the requests (for `auth: signature`) with a KMS key or a private JWK file. |
+| `--listen <host:port>` | Where the CLI receives the signed verdicts. |
+| `--callback-url <url>` | The verdict URL the reviewer is told, when it reaches the receiver under another name. |
+| `--function-arn`, `--verdict-keys` | Evaluate a deployed hosted reference reviewer: its function and its public verdict keys (from `terraform output`). |
+| `--local` | Run the selection's reference reviewer in the CLI's process. `--backend` overrides the backend; `claude-cli` (with `--claude-command` and `--max-budget-usd`) makes a test-only record that never counts. |
+| `--concurrency <n>` | Reviews at once (8 by default). |
+
+### `seifert reviewer serve`
+
+```
+seifert reviewer serve --deployment <file> --reviewer <name> --verdict-jwk <file> [--listen <host:port>]
+                       [--request-jwks <file> | --hmac-key-env <NAME>] [--backend claude-cli] [--claude-command <path>]
+```
+
+Runs the reference reviewer configured for `<name>` as a development HTTP server for `reviewer-http`
+(on `127.0.0.1:8787` by default). `--verdict-jwk` is the private key it signs verdicts with;
+Exactly one of `--request-jwks` (a JWKS file of the deployment signer's public keys, for
+`auth: signature`; the standalone platform serves them at `GET /v1/keys`) and `--hmac-key-env` (an
+environment variable holding the shared key, for `auth: hmac`) verifies Seifert's requests.
+`--backend claude-cli` is for tests only.
+
+## Standalone commands
+
+### `seifert standalone serve`
+
+```
+seifert standalone serve --deployment <file> --registry <file> [--eval-set <dir>] [--terraform-version <v>]
+```
+
+Starts the standalone platform from a standalone deployment and its registry: the API, the in-process
+workflow, the local runner, the archive and state services and, with the `dashboard` role, the
+dashboard. Prints where each listens (and a sign-in link per development user) and runs until SIGINT
+or SIGTERM. `--terraform-version` names the Terraform version when no process-mode executor names a
+binary to ask; `--eval-set` points at another evaluation set for managed reviewers.
+
+### `seifert standalone token`
+
+```
+seifert standalone token --deployment <file> [--sub <id>] [--human] [--claim name=value]... [--ttl 1h]
+```
+
+Mints a JWT from the deployment's local issuer (`localIssuer(...)`) and prints it, for
+`SEIFERT_TOKEN`. `--sub` is `dev` unless given (the canonical ID is `local:<sub>`); `--human` adds
+`actor_type: human`, which the issuer's default rule makes a human; `--claim` adds string claims for
+grants to match (not `iss`, `aud`, `sub`, `iat`, `exp` or `nbf`); `--ttl` is the lifetime (1 hour by
+default, at most the issuer's `maxLifetimeSec`, a day).
+
+## Client commands
+
+Every client command takes the API and a token:
+
+| Option | Environment | Meaning |
+|---|---|---|
+| `--url <api>` | `SEIFERT_URL` | The API's base URL: https, or plain http to loopback. |
+| `--token <jws>` | `SEIFERT_TOKEN` | A Bearer token. |
+| `--token-file <file>` | `SEIFERT_TOKEN_FILE` | A file holding the token. |
+
+The CLI does not acquire tokens itself: get one from your CI (see
+[GitHub Actions](/github-actions)), your identity provider, or `seifert standalone token`.
+
+### `seifert plan`
+
+```
+seifert plan <stack> [--ref <ref>] [--sha <sha>] [--version-id <id>] [--var name=json]... [--timeout 30m]
+             [--carry-over-from <planId>] [--tag key=value]... [--idempotency-key <key>]
+```
+
+Submits a plan job (`plan:create`) and prints it; `job.planId` is the plan's ID.
+
+| Flag | Meaning |
+|---|---|
+| `--ref <ref>` | GitHub sources: a fully qualified ref (`refs/heads/<branch>`, `refs/tags/<tag>`). |
+| `--sha <sha>` | GitHub sources: a commit that is the ref's head or an ancestor of it. |
+| `--version-id <id>` | S3 sources: the archive's version (the current one by default). |
+| `--var name=json` | A declared variable, its value as JSON (`--var count=3`, `--var message='"hi"'`). |
+| `--timeout <duration>` | Ask for a shorter timeout than the stack's `maxTimeout`. |
+| `--carry-over-from <planId>` | Carry eligible approvals over from an earlier plan of the stack. |
+| `--tag key=value` | A job tag (at most 16), for example a change ticket. |
+| `--idempotency-key <key>` | A retry with the same key and request returns the same job. |
+
+### `seifert apply`
+
+```
+seifert apply <stack> --plan <planId> [--timeout 30m] [--tag key=value]... [--idempotency-key <key>]
+```
+
+Submits an apply of an armed plan (`apply:create`). The apply uses the plan's pinned source.
+
+### `seifert status`
+
+```
+seifert status <jobId>
+```
+
+Prints the job (`job.status`, `job.outcome`, ...) and the runner's records (`stack:read`).
+
+### `seifert cancel`
+
+```
+seifert cancel <jobId> [--reason <text>]
+```
+
+Cancels a job (`job:cancel`). A job that holds no lease is cancelled at once; a running one is asked to
+stop gracefully.
+
+### `seifert unlock`
+
+```
+seifert unlock <stack> [--reason <text>]
+```
+
+Clears `NEEDS_ATTENTION` by queueing a force-unlock job (`stack:unlock`).
+
+### `seifert approval`
+
+```
+seifert approval <planId>
+```
+
+Prints the plan's approval view: its hashes, the obligation matrix, the decisions, the credential
+slots, and `eligibleObligations`, the obligations you may decide on.
+
+### `seifert approve`, `seifert reject`, `seifert withdraw`
+
+```
+seifert approve <planId> [--obligation <id>]... [--comment <text>] [--idempotency-key <key>]
+                [--with-credentials [--slot <id>]... [--profile <aws profile>]]
+seifert reject <planId> [--obligation <id>]... [--comment <text>]
+seifert withdraw <planId> --obligation <id>... [--comment <text>]
+```
+
+Records a decision (`plan:approve`). The CLI reads the approval view first and sends the plan hash and
+the fingerprints it shows. `--obligation` names the obligations to decide on; without it, `approve`
+and `reject` decide on every applicable obligation not yet met in the stages that are open (or accept
+early). `withdraw` needs at least one `--obligation`. `approve --with-credentials` also lends your AWS credentials (as `seifert lend`).
+
+### `seifert lend`
+
+```
+seifert lend <planId> [--slot <id>]... [--profile <aws profile>]
+seifert lend --drop-code <code> [--profile <aws profile>]
+```
+
+Lends your temporary AWS credentials to a plan's credential slots (`credentials:supply`): the named
+slots, else the plan's one unfilled slot. With `--drop-code`, redeems a code from the dashboard
+instead; it takes no plan, `--slot` or token, because the code names them and is the authentication.
+Credentials come from the environment, else the profile's IAM Identity Center sign-in or its
+`credential_process`. See [Lending credentials](/concepts/credentials).

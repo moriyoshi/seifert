@@ -1,0 +1,175 @@
+---
+title: Authentication and authorization
+description: Issuers, principals and canonical IDs, actors, grants and scopes, and the dashboard behind an identity-aware proxy.
+---
+
+Seifert has two entry points with separate authentication:
+
+- **The API** accepts only `Authorization: Bearer <JWT>`, verified against the deployment's
+  `issuers`. There are no opaque API tokens, and the API refuses proxy assertions.
+- **The dashboard** accepts only assertions from the identity-aware proxy in front of it
+  (`proxyAuth`), and refuses Bearer tokens.
+
+## Issuers
+
+`issuers` lists the JWT issuers the API trusts (at most 20, distinct). A token is verified by the one
+entry whose `issuer` equals its `iss`, with that entry's keys and rules only; an unknown `iss` is a
+401.
+
+| Setting | Meaning |
+|---|---|
+| `preset` | `github-actions` or `gitlab` fill in the defaults for those CI issuers. (`seifert`, for tokens Seifert signs itself, is reserved for later.) |
+| `issuer` | The exact `iss` (HTTPS; plain HTTP only for loopback). Filled in by `github-actions`. |
+| `audience` | Required: the audience the token must carry. |
+| `jwksUri` or `jwks` | Where the keys are; OpenID discovery from the issuer by default. |
+| `algorithms` | RS256, ES256 or PS256; never `none` or `HS*`. |
+| `maxLifetimeSec`, `clockSkewSec` (60 by default), `notBefore` | Lifetime and clock rules. |
+| `grants` | What the issuer's tokens may do (below). |
+| `actors` | Rules assigning an actor type (below). |
+| `canonicalId` | How the principal's canonical ID is derived (below). |
+
+Keys are cached for the key response's max-age (5 minutes to 24 hours); an unknown `kid` refetches at
+most once, and a failed fetch fails closed.
+
+### GitHub Actions
+
+```ts
+issuers: [
+  {
+    preset: "github-actions",
+    audience: "https://seifert.example.com",
+    grants: [
+      { claim: "repository_id", value: "123456789", stacks: ["prod-network"], scopes: ["plan:create"] },
+      {
+        claim: "repository_id",
+        value: "123456789",
+        all: [{ claim: "ref", value: "refs/heads/main" }],
+        stacks: ["prod-network"],
+        scopes: ["apply:create"],
+      },
+    ],
+  },
+],
+```
+
+The preset trusts `https://token.actions.githubusercontent.com` with RS256, derives the canonical ID
+`gha:repo/<repository_id>`, and makes every token a `workload`. Match grants on immutable claims
+(`repository_id`, `repository_owner_id`), not on names that can be renamed and taken over. See
+[Using it from GitHub Actions](/github-actions).
+
+### The local issuer (standalone)
+
+`localIssuer({ stateDirectory, grants, audience?, actors? })` from
+`@moriyoshi/seifert-platform-standalone` trusts tokens minted by `seifert standalone token` with an
+ES256 key kept in `<stateDirectory>/local-issuer.jwk` (made on first use). Its canonical IDs are
+`local:<sub>`; a token is a human's when it carries `actor_type: human` (`--human`) and a workload's
+otherwise. Its audience is `seifert-local` unless you name another, and tokens live at most a day.
+Other platforms refuse it.
+
+```ts
+issuers: [
+  localIssuer({
+    stateDirectory: state,
+    grants: [
+      { claim: "iss", value: LOCAL_DEV_ISSUER, stacks: ["demo"], scopes: ["plan:create", "apply:create", "job:cancel"] },
+      { claim: "actor_type", value: "human", stacks: ["demo"], scopes: ["plan:approve"] },
+    ],
+  }),
+],
+```
+
+## Principals
+
+A verified token or proxy assertion becomes a **principal**: its source, subject, **canonical ID**,
+**actor** and claims. The rules are per source (each issuer entry and `proxyAuth` has its own
+`grants`, `actors` and `canonicalId`), so one issuer's claims can never satisfy rules written for
+another.
+
+**`canonicalId`** is one of:
+
+- `{ type: "email", claim?, verified? }`: `email:<address>`, normalized and lowercased, only for a
+  verified address.
+- `{ type: "claim", claim, prefix }`: `<prefix><value>`. The prefix is a lowercase namespace and a
+  colon (`gha:repo/`), and may not be `email:` or `reviewer:`.
+
+Defaults: `github-actions` `gha:repo/<repository_id>`, `gitlab` `gitlab:project/<project_id>`, and the
+email rule for the `google-iap`, `cloudflare-access` and `pomerium` proxies. Every other source must
+configure one. A missing claim is a 401; nothing falls back to `sub`. Derive the same canonical ID for a person in every source (for
+example by verified email), so separation of duties, which compares canonical IDs, holds across the CLI
+and the dashboard.
+
+**`actor`** is `human`, `ai`, `workload` or `unknown`, from the source's `actors` rules: grant-style
+claim matches, each naming an actor, **first match wins**, no match is `unknown`. CI presets default
+to `workload`. Only `human` and `ai` principals count towards obligations; an `unknown` principal
+cannot approve at all.
+
+## Grants and scopes
+
+A grant matches claims and gives scopes on stacks:
+
+```ts
+{ claim: "groups", value: "platform-admins", stacks: ["*all"], scopes: ["stack:read", "job:cancel", "stack:unlock"] }
+```
+
+- `claim` is a key or a path of at most 5 segments; `value` is a string, number or boolean, matched
+  exactly and type-strict, with no wildcards. An array claim matches when it contains the value.
+  `all` adds further conditions. `email` matches case-insensitively and only when verified.
+- `stacks` lists exact stack names; `*all` means every stack.
+- A principal that matches no grant is refused (403). Matching grants are unioned per stack: one
+  grant's scopes never spill onto another grant's stacks.
+- An unknown stack is a 403 too, so stack names do not leak.
+
+| Scope | Allows | Implies |
+|---|---|---|
+| `stack:read` | Stack status, jobs, plans (masked), approval matrices, audit | |
+| `plan:create` | Submit plan jobs | `stack:read` |
+| `apply:create` | Submit applies of approved plans, and `auto` jobs | `stack:read` |
+| `plan:review` | Read the full review bundle, including AI verdicts | `stack:read` |
+| `plan:approve` | Approve, reject or withdraw (eligibility per obligation is checked separately) | `plan:review` |
+| `credentials:supply` | Fill credential slots (eligibility per slot is checked separately) | |
+| `job:cancel` | Cancel a job | `stack:read` |
+| `stack:unlock` | Clear `NEEDS_ATTENTION` and run a force-unlock job | never implied |
+| `stack:admin` | Administrative actions | never implied |
+
+A stack may set `requireSourceShaClaim`: an apply's pinned commit must then equal the token's `sha`
+claim, so a workflow can only apply the commit it is running on.
+
+## The dashboard behind an identity-aware proxy
+
+`proxyAuth` describes the proxy that signs users in and asserts who they are in a signed header. The
+dashboard verifies the assertion itself, so nothing is reachable without passing the proxy.
+
+| Preset | Notes |
+|---|---|
+| `aws-alb` | ALB OIDC authentication (`x-amzn-oidc-data`, ES256). `signer` is the load balancer ARN. |
+| `aws-verified-access` | AWS Verified Access in front of an internal ALB (`dashboard.alb.auth: "forward-only"`). Not yet verified against a real instance. |
+| `google-iap`, `cloudflare-access`, `pomerium` | Their proxies, with the email rule as the canonical ID. |
+| `generic` | Any proxy: configure the header, keys, issuer and audience. |
+| `dev` | The standalone platform's development proxy only (`/_dev/login?user=<name>`); the aws platform refuses it. |
+
+The aws example:
+
+```ts
+proxyAuth: {
+  preset: "aws-alb",
+  signer: "arn:aws:elasticloadbalancing:ap-northeast-1:111111111111:loadbalancer/app/seifert/0123456789abcdef",
+  canonicalId: { type: "email" },
+  actors: [{ claim: "email_verified", value: true, actor: "human" }],
+  recentAuth: { source: "proxy-session", maxAgeSec: 900 },
+  grants: [
+    { claim: "groups", value: "platform", stacks: ["*all"], scopes: ["plan:approve", "credentials:supply", "job:cancel"] },
+    { claim: "email", value: "oncall@example.com", stacks: ["*all"], scopes: ["stack:read", "stack:unlock"] },
+  ],
+  directory: { type: "static", members: { "email:alice@example.com": ["platform"] } },
+},
+```
+
+- **Recent sign-in.** Approve, reject, unlock and cancel in the dashboard need a sign-in no older than
+  `recentAuth.maxAgeSec` (900 by default, 60 s to a day), read from the `auth_time` or `iat` claim
+  (`source: "claims"`, the default). With `aws-alb`, whose assertions do not say when the user signed
+  in, `source: "proxy-session"` bounds the ALB's own session instead. The API applies no such rule:
+  keep `maxLifetimeSec` short for human issuers.
+- **Groups from a directory.** When the proxy's assertion carries no groups, `directory` can add them.
+  Only a `static` map from canonical ID to values is built today; values are only ever added.
+- Dashboard writes need the header `X-Seifert-Csrf: 1` and a JSON body; credentialed CORS is never
+  enabled, and the pages are served with a strict Content Security Policy.
