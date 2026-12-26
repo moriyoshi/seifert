@@ -34,9 +34,7 @@
           "JitterStrategy": "FULL"
         },
         {
-          "ErrorEquals": [
-            "States.ALL"
-          ],
+          "ErrorEquals": ["States.ALL"],
           "IntervalSeconds": 2,
           "MaxAttempts": 3,
           "BackoffRate": 2,
@@ -45,9 +43,7 @@
       ],
       "Catch": [
         {
-          "ErrorEquals": [
-            "States.ALL"
-          ],
+          "ErrorEquals": ["States.ALL"],
           "Next": "Finalize",
           "Output": "{% $merge([$states.input, {'next': 'finalize', 'failure': {'error': $states.errorOutput.Error, 'cause': $states.errorOutput.Cause}}]) %}"
         }
@@ -130,9 +126,7 @@
           "JitterStrategy": "FULL"
         },
         {
-          "ErrorEquals": [
-            "States.ALL"
-          ],
+          "ErrorEquals": ["States.ALL"],
           "IntervalSeconds": 2,
           "MaxAttempts": 3,
           "BackoffRate": 2,
@@ -141,9 +135,7 @@
       ],
       "Catch": [
         {
-          "ErrorEquals": [
-            "States.ALL"
-          ],
+          "ErrorEquals": ["States.ALL"],
           "Next": "Finalize",
           "Output": "{% $merge([$states.input, {'next': 'finalize', 'failure': {'error': $states.errorOutput.Error, 'cause': $states.errorOutput.Cause}}]) %}"
         }
@@ -181,9 +173,7 @@
           "JitterStrategy": "FULL"
         },
         {
-          "ErrorEquals": [
-            "States.ALL"
-          ],
+          "ErrorEquals": ["States.ALL"],
           "IntervalSeconds": 2,
           "MaxAttempts": 3,
           "BackoffRate": 2,
@@ -192,9 +182,7 @@
       ],
       "Catch": [
         {
-          "ErrorEquals": [
-            "States.ALL"
-          ],
+          "ErrorEquals": ["States.ALL"],
           "Next": "Finalize",
           "Output": "{% $merge([$states.input, {'next': 'finalize', 'failure': {'error': $states.errorOutput.Error, 'cause': $states.errorOutput.Cause}}]) %}"
         }
@@ -236,12 +224,8 @@
                 "EnableExecuteCommand": false,
                 "NetworkConfiguration": {
                   "AwsvpcConfiguration": {
-                    "Subnets": [
-                      "subnet-0123456789abcdef0"
-                    ],
-                    "SecurityGroups": [
-                      "sg-0123456789abcdef0"
-                    ],
+                    "Subnets": ["subnet-0123456789abcdef0"],
+                    "SecurityGroups": ["sg-0123456789abcdef0"],
                     "AssignPublicIp": "DISABLED"
                   }
                 },
@@ -288,15 +272,11 @@
               "TimeoutSeconds": "{% $states.input.run.timeoutSeconds %}",
               "Catch": [
                 {
-                  "ErrorEquals": [
-                    "States.Timeout"
-                  ],
+                  "ErrorEquals": ["States.Timeout"],
                   "Next": "RunTimedOut_ecs"
                 },
                 {
-                  "ErrorEquals": [
-                    "States.ALL"
-                  ],
+                  "ErrorEquals": ["States.ALL"],
                   "Next": "RunFailed_ecs",
                   "Output": "{% $states.errorOutput %}"
                 }
@@ -352,9 +332,7 @@
                   "JitterStrategy": "FULL"
                 },
                 {
-                  "ErrorEquals": [
-                    "States.ALL"
-                  ],
+                  "ErrorEquals": ["States.ALL"],
                   "IntervalSeconds": 2,
                   "MaxAttempts": 3,
                   "BackoffRate": 2,
@@ -363,9 +341,7 @@
               ],
               "Catch": [
                 {
-                  "ErrorEquals": [
-                    "States.ALL"
-                  ],
+                  "ErrorEquals": ["States.ALL"],
                   "Next": "WatchWait_ecs",
                   "Output": "{% $states.input %}"
                 }
@@ -377,9 +353,7 @@
       ],
       "Catch": [
         {
-          "ErrorEquals": [
-            "States.ALL"
-          ],
+          "ErrorEquals": ["States.ALL"],
           "Next": "Finalize",
           "Output": "{% $merge([$states.input, {'next': 'finalize', 'failure': {'error': $states.errorOutput.Error, 'cause': $states.errorOutput.Cause}}]) %}"
         }
@@ -410,15 +384,11 @@
               "TimeoutSeconds": "{% $states.input.run.timeoutSeconds %}",
               "Catch": [
                 {
-                  "ErrorEquals": [
-                    "States.Timeout"
-                  ],
+                  "ErrorEquals": ["States.Timeout"],
                   "Next": "RunTimedOut_small"
                 },
                 {
-                  "ErrorEquals": [
-                    "States.ALL"
-                  ],
+                  "ErrorEquals": ["States.ALL"],
                   "Next": "RunFailed_small",
                   "Output": "{% $states.errorOutput %}"
                 }
@@ -474,9 +444,7 @@
                   "JitterStrategy": "FULL"
                 },
                 {
-                  "ErrorEquals": [
-                    "States.ALL"
-                  ],
+                  "ErrorEquals": ["States.ALL"],
                   "IntervalSeconds": 2,
                   "MaxAttempts": 3,
                   "BackoffRate": 2,
@@ -485,9 +453,7 @@
               ],
               "Catch": [
                 {
-                  "ErrorEquals": [
-                    "States.ALL"
-                  ],
+                  "ErrorEquals": ["States.ALL"],
                   "Next": "WatchWait_small",
                   "Output": "{% $states.input %}"
                 }
@@ -499,9 +465,7 @@
       ],
       "Catch": [
         {
-          "ErrorEquals": [
-            "States.ALL"
-          ],
+          "ErrorEquals": ["States.ALL"],
           "Next": "Finalize",
           "Output": "{% $merge([$states.input, {'next': 'finalize', 'failure': {'error': $states.errorOutput.Error, 'cause': $states.errorOutput.Cause}}]) %}"
         }
@@ -521,9 +485,7 @@
       "Output": "{% $states.result.Payload %}",
       "Retry": [
         {
-          "ErrorEquals": [
-            "States.ALL"
-          ],
+          "ErrorEquals": ["States.ALL"],
           "IntervalSeconds": 5,
           "MaxAttempts": 10,
           "BackoffRate": 2,
@@ -533,9 +495,7 @@
       ],
       "Catch": [
         {
-          "ErrorEquals": [
-            "States.ALL"
-          ],
+          "ErrorEquals": ["States.ALL"],
           "Next": "FinalizeFailed",
           "Output": "{% $states.input %}"
         }
@@ -573,9 +533,7 @@
           "JitterStrategy": "FULL"
         },
         {
-          "ErrorEquals": [
-            "States.ALL"
-          ],
+          "ErrorEquals": ["States.ALL"],
           "IntervalSeconds": 2,
           "MaxAttempts": 3,
           "BackoffRate": 2,
@@ -584,9 +542,7 @@
       ],
       "Catch": [
         {
-          "ErrorEquals": [
-            "States.ALL"
-          ],
+          "ErrorEquals": ["States.ALL"],
           "Next": "Finalize",
           "Output": "{% $merge([$states.input, {'next': 'finalize', 'failure': {'error': $states.errorOutput.Error, 'cause': $states.errorOutput.Cause}}]) %}"
         }
@@ -623,16 +579,12 @@
       ],
       "Catch": [
         {
-          "ErrorEquals": [
-            "States.Timeout"
-          ],
+          "ErrorEquals": ["States.Timeout"],
           "Next": "Gate",
           "Output": "{% $merge([$states.input, {'next': 'gate'}]) %}"
         },
         {
-          "ErrorEquals": [
-            "States.ALL"
-          ],
+          "ErrorEquals": ["States.ALL"],
           "Next": "Finalize",
           "Output": "{% $merge([$states.input, {'next': 'finalize', 'failure': {'error': $states.errorOutput.Error, 'cause': $states.errorOutput.Cause}}]) %}"
         }
@@ -668,9 +620,7 @@
       ],
       "Catch": [
         {
-          "ErrorEquals": [
-            "States.ALL"
-          ],
+          "ErrorEquals": ["States.ALL"],
           "Next": "Gate",
           "Output": "{% $merge([$sift($states.input, function($v, $k) { $k != 'review' }), {'next': 'gate'}]) %}"
         }
@@ -690,9 +640,7 @@
       "Output": "{% $states.result.Payload %}",
       "Retry": [
         {
-          "ErrorEquals": [
-            "States.ALL"
-          ],
+          "ErrorEquals": ["States.ALL"],
           "IntervalSeconds": 5,
           "MaxAttempts": 12,
           "BackoffRate": 2,
@@ -702,9 +650,7 @@
       ],
       "Catch": [
         {
-          "ErrorEquals": [
-            "States.ALL"
-          ],
+          "ErrorEquals": ["States.ALL"],
           "Next": "Route",
           "Output": "{% $merge([$sift($states.input, function($v, $k) { $k != 'outbox' and $k != 'after' }), {'next': $exists($states.input.after) ? $states.input.after : 'done'}]) %}"
         }
