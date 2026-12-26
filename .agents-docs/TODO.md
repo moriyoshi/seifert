@@ -28,7 +28,9 @@
   asynchronous payload limit (assumed 256 KB); KMS signing of review requests by the steps role (`signer steps
   sign`); the HTTP API passing a verdict POST without an Authorization header to the api function; `SEIFERT_API_URL`
   from a real HTTP API.
-- winterbaume (v0.2.12): `HeadObject` omits `x-amz-meta-*` (filed as moriyoshi/winterbaume#96), so one Blob contract
+- winterbaume (v0.2.12): STS mints access key IDs with lowercase letters (`ASIAwgHK...`), which Seifert's lent
+  credential check refuses (`^ASIA[A-Z0-9]{12,124}$`), so the opt-in lent-credentials case of
+  `winterbaume.emulated.test.ts` fails there until it is fixed (a report is drafted, not filed). Also: `HeadObject` omits `x-amz-meta-*` (filed as moriyoshi/winterbaume#96), so one Blob contract
   case fails there; re-run `contract.emulated.test.ts` of `blob-s3` once it is fixed. Later on winterbaume: lent credential slots
   through the real runner, `notifier-eventbridge`'s contract
   (needs a rule and a target to read deliveries back), Step Functions once its executions run (what Seifert needs: moriyoshi/winterbaume#97, `.agents-docs/handoff-winterbaume-stepfunctions.md`), container image

@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { gzipSync } from "node:zlib";
 import { create as auditS3 } from "@moriyoshi/seifert-audit-s3";
+import { assumeRole } from "@moriyoshi/seifert-aws-signing";
 import { create as s3Blob } from "@moriyoshi/seifert-blob-s3";
 import {
   AuditExporter,
@@ -11,6 +12,7 @@ import {
   parseAuthSettings,
   randomIds,
   Scheduler,
+  type StackEntryInput,
   type Store,
   systemClock,
 } from "@moriyoshi/seifert-core";
@@ -36,6 +38,7 @@ import {
 } from "@moriyoshi/seifert-testing";
 import { create as kmsVault } from "@moriyoshi/seifert-vault-kms";
 import { describe, expect, it } from "vitest";
+import { stsCredentialVerifier } from "./runtime.js";
 
 /**
  * Opt-in: `SEIFERT_TEST_WINTERBAUME=http://127.0.0.1:<port>` runs the control plane on the aws
@@ -158,6 +161,8 @@ interface WorldOptions {
   }) => Executor;
   /** The stack's target account (winterbaume's own for a real runner's identity check). */
   accountId?: string;
+  /** The stack's credential slots (`credentials.slots` of its registry entry). */
+  slots?: NonNullable<NonNullable<StackEntryInput["credentials"]>["slots"]>;
 }
 
 async function world(options: WorldOptions = {}) {
@@ -234,6 +239,7 @@ async function world(options: WorldOptions = {}) {
           },
         ],
       },
+      ...(options.slots ? { credentials: { slots: options.slots } } : {}),
     }),
   });
   const stacks = (name: string) => registry.get(name);
@@ -340,7 +346,7 @@ async function world(options: WorldOptions = {}) {
                 claim: "sub",
                 value: "alice",
                 stacks: ["net"],
-                scopes: ["plan:approve", "stack:read"],
+                scopes: ["plan:approve", "stack:read", "credentials:supply"],
               },
             ],
           },
@@ -356,6 +362,8 @@ async function world(options: WorldOptions = {}) {
     orchestrator,
     clock,
     vault,
+    // Lent credentials are checked against the emulator's STS (caller identity, trial AssumeRole).
+    verifier: stsCredentialVerifier({ endpoint: e }),
   });
   const call = async (
     method: string,
@@ -655,10 +663,14 @@ output "message" {
   },
 );
 
-/** Plan through the API, approve as a human, apply; the applied job's view (or a failure). */
+/**
+ * Plan through the API, approve as a human, apply; the applied job's view (or a failure). With
+ * `lend`, the plan then waits in AWAITING_CREDENTIALS until `lend` has supplied its slots.
+ */
 async function planApprovedApplied(
   w: Awaited<ReturnType<typeof world>>,
   lines: string[],
+  lend?: (planId: string, alice: string) => Promise<void>,
 ) {
   const ci = await w.key.token("ci");
   const alice = await w.key.token("alice", { actor_type: "human" });
@@ -704,6 +716,10 @@ async function planApprovedApplied(
     },
   );
   expect(approved.status, JSON.stringify(approved.body)).toBe(201);
+  if (lend) {
+    await until(plan.body.job.id, ["AWAITING_CREDENTIALS"]);
+    await lend(planId, alice);
+  }
   await until(plan.body.job.id, ["ARMED"]);
   const apply = await w.call("POST", "/v1/stacks/net/jobs", ci, {
     kind: "apply",
@@ -728,23 +744,15 @@ async function planApprovedApplied(
  */
 const AWS_PROVIDER_LOCK = process.env.SEIFERT_TEST_AWS_PROVIDER_LOCK;
 
-describe.skipIf(!endpoint || !RUNNER_IMAGE || !AWS_PROVIDER_LOCK)(
-  "the real runner with the AWS provider against winterbaume",
-  () => {
-    it("creates an S3 bucket with the AWS provider, on the credentials the runner serves Terraform", async () => {
-      const lines: string[] = [];
-      const fromRunner = (endpoint as string).replace(
-        "127.0.0.1",
-        "host.docker.internal",
-      );
-      const made = uniqueName("seifert-made");
-      const lock = await readFile(AWS_PROVIDER_LOCK as string, "utf8");
-      const w = await world({
-        accountId: EMULATOR_ACCOUNT,
-        executor: ({ settings }) => dockerExecutor(settings, lines),
-        archive: (bucket) =>
-          tarGz({
-            "main.tf": `terraform {
+/** A stack with the AWS provider pointed at the emulator, its state in the emulator's S3. */
+function awsProviderStack(
+  bucket: string,
+  fromRunner: string,
+  made: string,
+  lock: string,
+): Uint8Array {
+  return tarGz({
+    "main.tf": `terraform {
   required_providers {
     aws = { source = "hashicorp/aws" }
   }
@@ -778,26 +786,103 @@ output "bucket" {
   value = aws_s3_bucket.made.bucket
 }
 `,
-            ".terraform.lock.hcl": lock,
-          }),
+    ".terraform.lock.hcl": lock,
+  });
+}
+
+/** The bucket exists in the emulator (an object can be written to it) and the state names it. */
+async function expectBucket(made: string, stateBucket: string) {
+  await putObject(
+    endpoint as string,
+    made,
+    "probe",
+    new TextEncoder().encode("x"),
+  );
+  const state = JSON.parse(
+    (await getObject(
+      endpoint as string,
+      stateBucket,
+      "net/terraform.tfstate",
+    )) as string,
+  );
+  expect(state.outputs.bucket.value).toBe(made);
+}
+
+describe.skipIf(!endpoint || !RUNNER_IMAGE || !AWS_PROVIDER_LOCK)(
+  "the real runner with the AWS provider against winterbaume",
+  () => {
+    const fromRunner = () =>
+      (endpoint as string).replace("127.0.0.1", "host.docker.internal");
+
+    it("creates an S3 bucket with the AWS provider, on the credentials the runner serves Terraform", async () => {
+      const lines: string[] = [];
+      const made = uniqueName("seifert-made");
+      const lock = await readFile(AWS_PROVIDER_LOCK as string, "utf8");
+      const w = await world({
+        accountId: EMULATOR_ACCOUNT,
+        executor: ({ settings }) => dockerExecutor(settings, lines),
+        archive: (bucket) => awsProviderStack(bucket, fromRunner(), made, lock),
       });
       const { gated } = await planApprovedApplied(w, lines);
       expect(gated.runner.reports.plan?.status).toBe("PLANNED");
-      // The bucket exists in the emulator: an object can be written to it.
-      await putObject(
-        endpoint as string,
-        made,
-        "probe",
-        new TextEncoder().encode("x"),
+      await expectBucket(made, w.stateBucket);
+    }, 600_000);
+
+    it("applies with an approver's lent credentials, which the provider takes from the slot's endpoint", async () => {
+      const lines: string[] = [];
+      // Alice's own short-lived session in the emulator's account (what an SSO login would give).
+      const lent = await assumeRole(
+        { region: WINTERBAUME_REGION, endpoint: endpoint as string },
+        async () => winterbaumeCredentials(),
+        {
+          roleArn: `arn:aws:iam::${EMULATOR_ACCOUNT}:role/Approver`,
+          sessionName: "alice",
+          tags: {},
+        },
       );
-      const state = JSON.parse(
-        (await getObject(
-          endpoint as string,
-          w.stateBucket,
-          "net/terraform.tfstate",
-        )) as string,
-      );
-      expect(state.outputs.bucket.value).toBe(made);
+      const made = uniqueName("seifert-lent");
+      const lock = await readFile(AWS_PROVIDER_LOCK as string, "utf8");
+      const w = await world({
+        accountId: EMULATOR_ACCOUNT,
+        executor: ({ settings }) => dockerExecutor(settings, lines),
+        archive: (bucket) => awsProviderStack(bucket, fromRunner(), made, lock),
+        slots: [
+          {
+            id: "prod",
+            accountId: EMULATOR_ACCOUNT,
+            mode: "direct",
+            suppliedBy: { obligations: ["owners"] },
+            principalBinding: {
+              type: "mapping",
+              principals: {
+                "test:alice": [
+                  `arn:aws:sts::${EMULATOR_ACCOUNT}:assumed-role/Approver/alice`,
+                ],
+              },
+            },
+          },
+        ],
+      });
+      await planApprovedApplied(w, lines, async (planId, alice) => {
+        const supplied = await w.call(
+          "POST",
+          `/v1/plans/${planId}/credentials`,
+          alice,
+          {
+            slot: "prod",
+            credentials: {
+              accessKeyId: lent.accessKeyId,
+              secretAccessKey: lent.secretAccessKey,
+              sessionToken: lent.sessionToken,
+              expiration: lent.expiration.toISOString(),
+            },
+          },
+        );
+        expect(supplied.status, JSON.stringify(supplied.body)).toBe(201);
+      });
+      await expectBucket(made, w.stateBucket);
+      // The runner's output never carries the lent secret.
+      expect(lines.join("\n")).not.toContain(lent.secretAccessKey);
     }, 600_000);
   },
 );

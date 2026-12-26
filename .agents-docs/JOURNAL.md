@@ -1848,3 +1848,13 @@ A third opt-in case in `winterbaume.emulated.test.ts` (`SEIFERT_TEST_AWS_PROVIDE
 first run: the provider, from the mirror in the image, read the credentials the runner serves Terraform for the
 target session and created the bucket in winterbaume (an object written into it afterwards; the state's output
 names it). About 27 s, most of it the provider's start. All three cases: 3 of 3, two runs. Gate: 1099 passed.
+
+## 2026-12-27 — Lent credentials through the real runner on winterbaume: blocked by winterbaume's key IDs
+
+Added the fourth opt-in case: a stack with a direct-mode slot (`suppliedBy: owners`, a mapping binding to the
+approver's assumed-role ARN), an approver's own STS session from winterbaume lent through
+`POST /v1/plans/{planId}/credentials` after the approval (the API's verifier `stsCredentialVerifier` at the
+emulator), then the apply with the AWS provider taking them from the slot's IMDS endpoint. It cannot pass on
+winterbaume v0.2.12: its STS mints access key IDs with lowercase letters (six of six, e.g. `ASIAlZeMDQ9TiGZgQFmx`),
+and the API rightly refuses anything but `^ASIA[A-Z0-9]{12,124}$` (400 at `credentials.accessKeyId`). Not loosened.
+A report is drafted for winterbaume; the case stays and fails there until it is fixed. The other three cases pass.
