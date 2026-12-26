@@ -1800,3 +1800,15 @@ pinned archive version, the job and target roles were assumed through winterbaum
 the plan reached AWAITING_APPROVAL with the runner's PLANNED report, the approval armed it, the apply SUCCEEDED and
 the stack's state object in winterbaume's S3 carries the output `from the real runner`. The gate: 1095 passed, 58
 skipped; `pnpm install --frozen-lockfile --offline` exits 0.
+
+## 2026-12-26 — ARCHITECTURE.md corrections found while writing the user docs
+
+The docs subagent listed seven places where ARCHITECTURE.md disagreed with itself or the code; all fixed:
+staleness now says when a waiting plan job shows `STALE` (at its gate's next run, at most 6 hours; a stale plan
+takes nothing from the apply's commit on); withdrawal ends when the plan is armed; the policy example no longer
+sets the refused `replanOnStale: true`; `local` needs `requireObligation` naming any of the stack's obligations,
+applied to plans whose lock file has it (`providerObligations`), not a "security" one; the CLI takes a token it is
+given (acquisition is Later; `standalone token` for the local issuer); `--eval-set` is named where the registry
+compile reads the evaluation set; the dashboard text now says pasting credentials and WebAuthn are Later, gives
+the 900 s recent sign-in default instead of "N minutes", and that findings are listed under the verdict, not yet
+tied to change addresses.

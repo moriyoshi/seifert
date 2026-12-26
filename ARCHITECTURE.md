@@ -75,8 +75,9 @@ packages/
   runner/          the job program: deadline supervisor, terraform driver, credentials endpoint, env scrubbing
   testing/         port contract suites + fakes (vitest)
   reference-reviewer/  the reference LLM reviewer (S11b): a Node program on the reviewer side of the protocol
-  cli/             `seifert` CLI: API client (plan/apply/approve/...), token acquisition, and the operator
-                   commands (validate, build, infra generate) over the deployment config
+  cli/             `seifert` CLI: API client (plan/apply/approve/...) with a token it is given (acquiring one is
+                   Later; `standalone token` mints one for the standalone local issuer), and the operator
+                   commands (validate, build, infra generate, reviewer, standalone) over the deployment config
   infra-gen/       deployment config -> Terraform root (main.tf.json + tfvars.json)   [forked]
   aws-signing/     fetch-based SigV4 (Web-standard)                                  [forked]
   ui/              dashboard SPA (Vite + React)
@@ -717,7 +718,10 @@ Facts of the layout (S4, `packages/adapters/store-dynamodb`, `core/store.ts`):
   state carries an apply generation that every successful apply bumps in its own transaction; a plan records the
   generation it was computed at and is current only while they match. So staleness takes effect atomically (also
   for a `parallel` plan that overlapped an apply); marking the plans and their jobs `STALE` afterwards is a sweep
-  that is safe to repeat. An apply checks its plan is current at submission and again at acquisition.
+  that is safe to repeat. An apply checks its plan is current at submission and again at acquisition. From the
+  apply's commit on, a stale plan takes no decision, credentials or apply (409), whatever its job's status says. A
+  plan job waiting at its gate shows `STALE` only when its gate next runs: at its next decision or wake, at most 6
+  hours later (the sweep does not resume waiting gates; TODO).
 - **Lost locks.** If a runner may have died while holding the Terraform state lock (hard timeout), the stack becomes
   `NEEDS_ATTENTION`. New applies are blocked until someone with `stack:unlock` clears it; clearing runs a force-unlock job
   with the lock ID the runner recorded. Applies are refused at submission and wait at acquisition; plans still run.
@@ -880,7 +884,8 @@ still applies; the plan must not be `STALE`.
 - Exact source addresses with optional version ranges; no wildcards.
 - The deployment default is `registry.terraform.io/hashicorp/aws`, `hashicorp/random`, `hashicorp/time`,
   `hashicorp/tls`, plus the built-in `terraform.io/builtin/terraform`. A stack adds others itself (`archive`, `null`
-  and so on). `local` can be added only together with a required security obligation.
+  and so on). `local` (it can read local files) can be added only with `requireObligation` naming one of the
+  stack's obligations, which then applies to every plan whose lock file has the provider.
 - **`http` and `external` are refused on every stack, with no exception** (decided 2026-12-25; no obligation can
   allow them). `external` runs any program in the image during `plan` (the runner's own `node` included), and `http`
   sends requests with headers of the configuration's choice, so either could call the runner's loopback credentials
@@ -1125,7 +1130,7 @@ approval:
   timeout: 48h
   approvalTtl: 7d
   separationOfDuties: true          # requester (and optionally commit/PR author) cannot approve
-  replanOnStale: true
+  replanOnStale: false              # true (re-plan a plan made stale, carrying approvals) is refused until built
   stages:
     - name: automated-review
       obligations:
@@ -1161,7 +1166,8 @@ approval:
 - **Stages** open in order; obligations inside a stage run in parallel. Notifications go out when a stage opens. With
   `acceptEarly`, approvals given before a stage opens are held and count once it opens. Each stage may set its own
   timeout and a `minWait`.
-- **Withdrawal** is possible until the apply starts.
+- **Withdrawal** is possible while the plan waits for approval (AWAITING_APPROVAL) and ends when the plan is armed;
+  withdrawing from an armed plan (disarm) is Later.
 - **The evaluator** in `core` is a pure function of the plan, the policy and the decisions. It is table-tested and
   property-tested.
 
@@ -1326,8 +1332,8 @@ As first built in S11a and still in force:
   (fake system text and a fake envelope), a variable value (a fake verdict) and an attribute value (fake system
   text on an otherwise harmless change).
 - **Enforcement.** The operator commits the record as the reviewer selection's `evaluation` (a JSON import). The
-  registry compile (the CLI's `validate`, `build` and `infra generate`, and the standalone platform's start, which
-  takes the set's digest) refuses, at `reviewers.<name>.config.evaluation`, a reviewer an obligation names whose
+  registry compile (the CLI's `validate`, `build` and `infra generate`, and `seifert standalone serve`, all reading
+  the set from `evals/reviewer/cases` or `--eval-set <dir>`; the standalone platform's start takes its digest) refuses, at `reviewers.<name>.config.evaluation`, a reviewer an obligation names whose
   record is missing, malformed, failing, or stale: the `evalSet` digest (the cases, the bundle format and the
   evaluation policy) or the configuration digest (the adapter and the selection config without the record,
   references by kind and name) differs, or the set cannot be read. The aws runtime checks only the names again. No
@@ -1570,8 +1576,8 @@ credentials:
   can encrypt but never decrypt. Records carry a TTL at the credential's expiry and are deleted on completion, rejection,
   withdrawal, staleness or cancellation.
 - **Supplying credentials:** the CLI (`seifert approve --with-credentials`) through the AWS SDK credential chain, or a
-  dashboard drop code that the CLI redeems, so secrets never pass through the browser. Pasting into the dashboard is
-  opt-in per stack.
+  dashboard drop code that the CLI redeems, so secrets never pass through the browser. Pasting into the dashboard
+  (opt-in per stack) is Later.
 - **Plans** use the stack's standing read-only role by default. Read slots filled by the requester are an option for
   sensitive accounts.
 - **Later:** session policies derived from the plan (a coarse deny of untouched services) as a further reduction.
@@ -1661,15 +1667,15 @@ and `wiring.ts`, the CLI's `approve --with-credentials` and `lend`, `aws-signing
   - Writes need `X-Seifert-Csrf: 1` and a JSON content type. Credentialed CORS is never enabled.
   - Approve and reject requests carry the plan hash and obligation fingerprints the page displayed, and are refused if
     they no longer match.
-  - Approve, reject, unlock and cancel need recent authentication (`auth_time` or `iat` within N minutes). WebAuthn
-    confirmation is optional for destructive tiers.
+  - Approve, reject, unlock and cancel need a recent sign-in (`proxyAuth.recentAuth`, 900 s by default; see
+    "Recent sign-in" below). WebAuthn confirmation for destructive tiers is Later.
   - Strict CSP, no third-party scripts, `frame-ancestors 'none'`.
 - **Views.**
   - Stacks: lease holder, queue, standing warnings.
   - Job detail: timeline, logs, checks, excluded changes.
   - Plan viewer: changes grouped by module and by obligation, sensitive values masked.
-  - Approvals: the obligation matrix, AI verdicts with findings tied to addresses, credential slots with expiry
-    countdowns.
+  - Approvals: the obligation matrix, AI verdicts with their findings (listed under the verdict; tying them to the
+    change list's addresses is Later), credential slots with expiry countdowns and drop codes for the CLI.
   - My queue, audit, and admin actions.
   - Configuration is read-only and shows the effective policy for a plan.
 
