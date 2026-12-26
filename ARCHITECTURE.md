@@ -1296,7 +1296,9 @@ confirmed by the user on 2026-12-26, relayed with the S11b brief, see the decide
   the pinned archive from S3, assumes the job and target roles through winterbaume's STS, passes the caller
   identity check (winterbaume's account), plans and applies with the image's Terraform, whose S3 backend writes
   the state to winterbaume with the credentials the runner serves it; plan files, records and reports go through
-  the same DynamoDB table and blob bucket the control plane reads.
+  the same DynamoDB table and blob bucket the control plane reads. With `SEIFERT_TEST_AWS_PROVIDER_LOCK` (the
+  image's hashicorp/aws lock file) a stack using the AWS provider (its `endpoints` naming the emulator) creates an
+  S3 bucket there, on the credentials the runner serves Terraform.
 As first built in S11a and still in force:
 
 - **Principals*.** `reviewers.<name>` in the deployment (a keyed slot like `executors`, at most 10, names by the

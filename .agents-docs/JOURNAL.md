@@ -1839,3 +1839,12 @@ request sent); alice's `status` and `approve 69a2 : reviewed in chat` recorded h
 `job.finished` appeared as messages; the stack's state holds the output. An earlier pass used the stage message's
 Approve button. Tests: the room's handler (events and people merged, CSRF and size rules, the event's source not
 passed on), the proxy's sign-in redirect, and the validation.
+
+## 2026-12-27 — The AWS provider through the real runner on winterbaume
+
+A third opt-in case in `winterbaume.emulated.test.ts` (`SEIFERT_TEST_AWS_PROVIDER_LOCK`: the image's hashicorp/aws
+6.75.0 lock file, so the stack locks what the mirror holds): a stack whose `aws` provider names the emulator in
+`endpoints` (S3 and STS, path-style) plans and, after a human approval, applies an `aws_s3_bucket`. It passed at the
+first run: the provider, from the mirror in the image, read the credentials the runner serves Terraform for the
+target session and created the bucket in winterbaume (an object written into it afterwards; the state's output
+names it). About 27 s, most of it the provider's start. All three cases: 3 of 3, two runs. Gate: 1099 passed.

@@ -29,8 +29,7 @@
   sign`); the HTTP API passing a verdict POST without an Authorization header to the api function; `SEIFERT_API_URL`
   from a real HTTP API.
 - winterbaume (v0.2.12): `HeadObject` omits `x-amz-meta-*` (filed as moriyoshi/winterbaume#96), so one Blob contract
-  case fails there; re-run `contract.emulated.test.ts` of `blob-s3` once it is fixed. Later on winterbaume: stacks
-  with the AWS provider (the stack would name the emulator in its provider `endpoints`), lent credential slots
+  case fails there; re-run `contract.emulated.test.ts` of `blob-s3` once it is fixed. Later on winterbaume: lent credential slots
   through the real runner, `notifier-eventbridge`'s contract
   (needs a rule and a target to read deliveries back), Step Functions once its executions run (what Seifert needs: moriyoshi/winterbaume#97, `.agents-docs/handoff-winterbaume-stepfunctions.md`), container image
   Lambda functions.

@@ -654,3 +654,150 @@ output "message" {
     }, 600_000);
   },
 );
+
+/** Plan through the API, approve as a human, apply; the applied job's view (or a failure). */
+async function planApprovedApplied(
+  w: Awaited<ReturnType<typeof world>>,
+  lines: string[],
+) {
+  const ci = await w.key.token("ci");
+  const alice = await w.key.token("alice", { actor_type: "human" });
+  const until = async (jobId: string, statuses: string[]) => {
+    const end = Date.now() + 240_000;
+    for (;;) {
+      const shown = await w.call("GET", `/v1/jobs/${jobId}`, ci);
+      if (statuses.includes(shown.body.job?.status)) return shown.body;
+      if (Date.now() > end)
+        throw new Error(
+          `job ${jobId} stuck: ${JSON.stringify(shown.body)}\n${lines.join("\n")}`,
+        );
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+  };
+  const plan = await w.call("POST", "/v1/stacks/net/jobs", ci, {
+    kind: "plan",
+  });
+  expect(plan.status, JSON.stringify(plan.body)).toBe(201);
+  const gated = await until(plan.body.job.id, [
+    "AWAITING_APPROVAL",
+    "FAILED",
+    "PRECONDITION_FAILED",
+    "TIMED_OUT",
+  ]);
+  expect(
+    gated.job.status,
+    `${JSON.stringify(gated)}\n${lines.join("\n")}`,
+  ).toBe("AWAITING_APPROVAL");
+  const planId = gated.job.planId as string;
+  const shown = await w.call("GET", `/v1/plans/${planId}/approval`, alice);
+  const approved = await w.call(
+    "POST",
+    `/v1/plans/${planId}/decisions`,
+    alice,
+    {
+      decision: "approve",
+      obligations: ["owners"],
+      planSha256: shown.body.plan.sha256,
+      fingerprints: {
+        owners: shown.body.plan.obligationFingerprints.owners ?? null,
+      },
+    },
+  );
+  expect(approved.status, JSON.stringify(approved.body)).toBe(201);
+  await until(plan.body.job.id, ["ARMED"]);
+  const apply = await w.call("POST", "/v1/stacks/net/jobs", ci, {
+    kind: "apply",
+    planId,
+  });
+  expect(apply.status, JSON.stringify(apply.body)).toBe(201);
+  const applied = await until(apply.body.job.id, [
+    "SUCCEEDED",
+    "FAILED",
+    "TIMED_OUT",
+  ]);
+  expect(
+    applied.job.status,
+    `${JSON.stringify(applied)}\n${lines.join("\n")}`,
+  ).toBe("SUCCEEDED");
+  return { gated, applied };
+}
+
+/**
+ * Also opt-in: `SEIFERT_TEST_AWS_PROVIDER_LOCK` names a `.terraform.lock.hcl` for hashicorp/aws
+ * that the runner image's provider mirror holds (the image's own provider set's lock file).
+ */
+const AWS_PROVIDER_LOCK = process.env.SEIFERT_TEST_AWS_PROVIDER_LOCK;
+
+describe.skipIf(!endpoint || !RUNNER_IMAGE || !AWS_PROVIDER_LOCK)(
+  "the real runner with the AWS provider against winterbaume",
+  () => {
+    it("creates an S3 bucket with the AWS provider, on the credentials the runner serves Terraform", async () => {
+      const lines: string[] = [];
+      const fromRunner = (endpoint as string).replace(
+        "127.0.0.1",
+        "host.docker.internal",
+      );
+      const made = uniqueName("seifert-made");
+      const lock = await readFile(AWS_PROVIDER_LOCK as string, "utf8");
+      const w = await world({
+        accountId: EMULATOR_ACCOUNT,
+        executor: ({ settings }) => dockerExecutor(settings, lines),
+        archive: (bucket) =>
+          tarGz({
+            "main.tf": `terraform {
+  required_providers {
+    aws = { source = "hashicorp/aws" }
+  }
+  backend "s3" {
+    bucket                      = "${bucket}"
+    key                         = "net/terraform.tfstate"
+    region                      = "${WINTERBAUME_REGION}"
+    endpoints                   = { s3 = "${fromRunner}" }
+    use_path_style              = true
+    use_lockfile                = true
+    skip_credentials_validation = true
+    skip_requesting_account_id  = true
+    skip_region_validation      = true
+  }
+}
+provider "aws" {
+  region                      = "${WINTERBAUME_REGION}"
+  s3_use_path_style           = true
+  skip_credentials_validation = true
+  skip_requesting_account_id  = true
+  skip_region_validation      = true
+  endpoints {
+    s3  = "${fromRunner}"
+    sts = "${fromRunner}"
+  }
+}
+resource "aws_s3_bucket" "made" {
+  bucket = "${made}"
+}
+output "bucket" {
+  value = aws_s3_bucket.made.bucket
+}
+`,
+            ".terraform.lock.hcl": lock,
+          }),
+      });
+      const { gated } = await planApprovedApplied(w, lines);
+      expect(gated.runner.reports.plan?.status).toBe("PLANNED");
+      // The bucket exists in the emulator: an object can be written to it.
+      await putObject(
+        endpoint as string,
+        made,
+        "probe",
+        new TextEncoder().encode("x"),
+      );
+      const state = JSON.parse(
+        (await getObject(
+          endpoint as string,
+          w.stateBucket,
+          "net/terraform.tfstate",
+        )) as string,
+      );
+      expect(state.outputs.bucket.value).toBe(made);
+    }, 600_000);
+  },
+);
