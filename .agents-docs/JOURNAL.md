@@ -1857,7 +1857,7 @@ approver's assumed-role ARN), an approver's own STS session from winterbaume len
 emulator), then the apply with the AWS provider taking them from the slot's IMDS endpoint. It cannot pass on
 winterbaume v0.2.12: its STS mints access key IDs with lowercase letters (six of six, e.g. `ASIAlZeMDQ9TiGZgQFmx`),
 and the API rightly refuses anything but `^ASIA[A-Z0-9]{12,124}$` (400 at `credentials.accessKeyId`). Not loosened.
-A report is drafted for winterbaume; the case stays and fails there until it is fixed. The other three cases pass.
+Filed as moriyoshi/winterbaume#98; the case stays and fails there until it is fixed. The other three cases pass.
 
 ## 2026-12-27 — User docs fact-checked against the code
 
