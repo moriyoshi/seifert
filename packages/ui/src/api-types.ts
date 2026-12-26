@@ -153,6 +153,8 @@ export interface Evaluation {
   tier: string;
   destructive: boolean;
   humanRequired: boolean;
+  /** An obligation the managed reviewers' verdicts left impossible (the plan ended). */
+  unmeetable?: { obligation: string; reviewers: string[] };
   expiresAt?: number;
   stages: {
     name: string;

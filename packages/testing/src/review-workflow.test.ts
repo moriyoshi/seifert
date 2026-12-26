@@ -327,10 +327,14 @@ describe("managed reviewers in the workflow (S11a)", () => {
       },
     });
     await approveAsBob(w, job.planId as string);
+    // The reviewer has answered once and cannot approve: the gate ends at once.
     await w.workflow.gate({ jobId: job.id, next: "gate" });
-    expect(((await w.store.getJob(job.id)) as JobRecord).status).toBe(
-      "AWAITING_APPROVAL",
-    );
+    const ended = (await w.store.getJob(job.id)) as JobRecord;
+    expect(ended.status).toBe("REJECTED");
+    expect(ended.outcome).toMatchObject({
+      reason: "unmeetable",
+      message: expect.stringContaining("reviewer:planreview"),
+    });
     expect(
       await deliver(await signedVerdictFor(reviewer.key, claims, APPROVE)),
     ).toEqual({
@@ -392,6 +396,10 @@ describe("managed reviewers in the workflow (S11a)", () => {
     expect(await w.store.listDecisions(job.planId as string)).toMatchObject([
       { decision: "abstain", review: { abstain: { reason: "no-verdict" } } },
     ]);
+    // Its one verdict is used up, so the plan ends then, not at the approval timeout.
+    expect(((await w.store.getJob(job.id)) as JobRecord).outcome?.reason).toBe(
+      "unmeetable",
+    );
   });
 
   it("ends the plan on the reviewer's rejection under rejectPolicy end", async () => {

@@ -21,6 +21,10 @@
  * - **Destructive plans** need at least one counted human approval, whatever the policy says.
  * - **Rejection** from an eligible approver of an applicable obligation ends the plan (`REJECTED`)
  *   unless the obligation sets `rejectPolicy: count`.
+ * - **Unmeetable**: a managed reviewer gives one verdict per plan, so once those named by an
+ *   applicable obligation have answered (an abstention included) and its `ai` count cannot be
+ *   reached, the plan ends at once (`REJECTED`) rather than wait for the timeout. Humans, `any`
+ *   counts and external AI principals can always still come.
  * - **Expiry**: the policy's `timeout` from the gate's opening and a stage's `timeout` from its
  *   opening (`APPROVAL_EXPIRED`); `minWait` holds back a stage or an obligation that is otherwise
  *   met. `wakeAt` is the next time the result may change without a new decision.
@@ -36,7 +40,11 @@ import {
 } from "./approval-policy.js";
 import { claimAt, conditionsMatch } from "./claims.js";
 import { type ChangeSummary, riskTier } from "./plan-analysis.js";
-import { reviewerCanonicalId } from "./reviewer.js";
+import {
+  MANAGED_REVIEWER_NAMESPACE,
+  managedReviewerName,
+  reviewerCanonicalId,
+} from "./reviewer.js";
 import type { DecisionRecord, PrincipalSnapshot } from "./store.js";
 
 /** What the evaluator reads of a plan record. */
@@ -99,6 +107,7 @@ export type ApprovalState =
   | "pending"
   | "met"
   | "rejected"
+  | "unmeetable"
   | "expired"
   | "blocked";
 
@@ -112,6 +121,8 @@ export interface ApprovalEvaluation {
   /** Destructive and otherwise met, but no human approval counts. */
   humanRequired: boolean;
   rejectedBy?: { decisionId: string; canonicalId: string; obligation: string };
+  /** An applicable obligation its managed reviewers' verdicts leave impossible, and who answered. */
+  unmeetable?: { obligation: string; reviewers: string[] };
   expiredBy?: string;
   /** Required obligations the policy does not define (the plan can never be approved). */
   unknownRequired?: string[];
@@ -309,6 +320,51 @@ function nodeMet(
   return { met, counted: accepted };
 }
 
+/**
+ * Whether a node can still be met. Humans, `any` counts and external AI principals may always
+ * come; a managed reviewer answers once per plan, so an `ai` count can reach at most the AI
+ * approvals that count now plus the named managed reviewers yet to answer. Grants and
+ * `distinctBy` are assumed to admit those (it errs towards waiting).
+ */
+function nodeMeetable(
+  node: RequireNode,
+  approvers: readonly PrincipalSnapshot[],
+  answered: ReadonlySet<string>,
+  inherited: readonly ObligationGrant[],
+): boolean {
+  const grants = [...inherited, ...(node.grants ?? [])];
+  if (node.all_of)
+    return node.all_of.every((c) =>
+      nodeMeetable(c, approvers, answered, grants),
+    );
+  if (node.any_of)
+    return node.any_of.some((c) =>
+      nodeMeetable(c, approvers, answered, grants),
+    );
+  if (node.ai === undefined) return true;
+  const named = node.reviewers ?? [];
+  if (named.some((r) => managedReviewerName(r) === undefined)) return true;
+  const counting = approvers.filter(
+    (p) => p.actor === "ai" && leafAccepts(node, p, grants),
+  );
+  const waiting = new Set(
+    named.map(reviewerCanonicalId).filter((id) => !answered.has(id)),
+  );
+  return tally(counting, node.distinctBy) + waiting.size >= node.ai;
+}
+
+/** The managed reviewers a node names, as canonical IDs. */
+function managedReviewersOf(node: RequireNode): string[] {
+  return [
+    ...(node.reviewers ?? [])
+      .filter((r) => managedReviewerName(r) !== undefined)
+      .map(reviewerCanonicalId),
+    ...[...(node.all_of ?? []), ...(node.any_of ?? [])].flatMap(
+      managedReviewersOf,
+    ),
+  ];
+}
+
 interface Live {
   decision: DecisionRecord;
   givenAt: number;
@@ -379,6 +435,17 @@ export function evaluateApproval(input: EvaluationInput): ApprovalEvaluation {
   const { tier, destructive } = planTier(policy, plan.summary);
   const ttl = approvalDurationMs(policy.approvalTtl);
   const { approvals, rejections } = liveDecisions(plan, input.decisions);
+  // Managed reviewers that gave this plan their one verdict (a carried decision is another plan's).
+  const answered = new Set(
+    input.decisions
+      .filter(
+        (d) =>
+          d.planId === plan.id &&
+          !d.carriedFrom &&
+          d.principal.canonicalId.startsWith(MANAGED_REVIEWER_NAMESPACE),
+      )
+      .map((d) => d.principal.canonicalId),
+  );
   const wakes: number[] = [];
   const all = policyObligations(policy);
 
@@ -432,6 +499,7 @@ export function evaluateApproval(input: EvaluationInput): ApprovalEvaluation {
       }
 
   let rejectedBy: ApprovalEvaluation["rejectedBy"];
+  let unmeetable: ApprovalEvaluation["unmeetable"];
   const stages: StageStatus[] = [];
   const countedHumans = new Set<string>();
   let previousMet = gate !== undefined;
@@ -500,6 +568,26 @@ export function evaluateApproval(input: EvaluationInput): ApprovalEvaluation {
         approvers.map((l) => l.decision.principal),
         [],
       );
+      if (
+        applicable &&
+        gate !== undefined &&
+        !result.met &&
+        !unmeetable &&
+        !nodeMeetable(
+          obligation.require,
+          approvers.map((l) => l.decision.principal),
+          answered,
+          [],
+        )
+      ) {
+        const counted = new Set(result.counted.map((p) => p.canonicalId));
+        unmeetable = {
+          obligation: obligation.id,
+          reviewers: [
+            ...new Set(managedReviewersOf(obligation.require)),
+          ].filter((id) => answered.has(id) && !counted.has(id)),
+        };
+      }
       status.approvals = [
         ...new Set(result.counted.map((p) => p.canonicalId)),
       ].map((id) => {
@@ -583,6 +671,7 @@ export function evaluateApproval(input: EvaluationInput): ApprovalEvaluation {
   let state: ApprovalState;
   if (unknownRequired.length) state = "blocked";
   else if (rejectedBy) state = "rejected";
+  else if (unmeetable) state = "unmeetable";
   else if (allMet && !humanRequired) state = "met";
   else if (expiresAt !== undefined && now >= expiresAt) {
     state = "expired";
@@ -599,6 +688,7 @@ export function evaluateApproval(input: EvaluationInput): ApprovalEvaluation {
     ...(openNext && state === "pending" ? { openNext } : {}),
     humanRequired,
     ...(rejectedBy ? { rejectedBy } : {}),
+    ...(state === "unmeetable" && unmeetable ? { unmeetable } : {}),
     ...(state === "expired" && expiredBy ? { expiredBy } : {}),
     ...(unknownRequired.length ? { unknownRequired } : {}),
     ...(expiresAt === undefined ? {} : { expiresAt }),

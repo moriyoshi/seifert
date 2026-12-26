@@ -12,6 +12,7 @@ import {
   evaluateApproval,
 } from "./approvals.js";
 import { conditionsMatch } from "./claims.js";
+import { reviewerPrincipal } from "./reviewer.js";
 import type { DecisionRecord, PrincipalSnapshot } from "./store.js";
 
 const H = 3_600_000;
@@ -488,6 +489,124 @@ describe("evaluateApproval", () => {
         ],
       }).state,
     ).toBe("pending");
+  });
+
+  it("ends at once when the managed reviewers' verdicts leave an obligation unmeetable", () => {
+    const a = reviewerPrincipal("alpha");
+    const b = reviewerPrincipal("beta");
+    const reviewed = (require: object) =>
+      policyOf({
+        stages: [
+          {
+            name: "owners",
+            obligations: [
+              { id: "ai", scope: "all", require },
+              { id: "platform", scope: "all", require: { human: 1 } },
+            ],
+          },
+        ],
+      });
+    const one = reviewed({ ai: 1, reviewers: ["alpha"] });
+    expect(
+      evaluate({ policy: one, decisions: [decide(a, ["ai"], 1, "abstain")] }),
+    ).toMatchObject({
+      state: "unmeetable",
+      unmeetable: { obligation: "ai", reviewers: ["reviewer:alpha"] },
+    });
+    // Before the gate opens nothing ends; and an unanswered reviewer may still approve.
+    expect(
+      evaluate({
+        policy: one,
+        gate: undefined,
+        decisions: [decide(a, ["ai"], 1, "abstain")],
+      }).state,
+    ).toBe("pending");
+    expect(evaluate({ policy: one }).state).toBe("pending");
+    // One of two named reviewers abstaining leaves the other; both answering without approving does not.
+    const either = reviewed({ ai: 1, reviewers: ["alpha", "beta"] });
+    expect(
+      evaluate({ policy: either, decisions: [decide(a, ["ai"], 1, "abstain")] })
+        .state,
+    ).toBe("pending");
+    expect(
+      evaluate({
+        policy: either,
+        decisions: [
+          decide(a, ["ai"], 1, "abstain"),
+          decide(b, ["ai"], 2, "abstain"),
+        ],
+      }).unmeetable?.reviewers,
+    ).toEqual(["reviewer:alpha", "reviewer:beta"]);
+    // Two needed: one approval and one abstention cannot reach it.
+    const both = reviewed({ ai: 2, reviewers: ["alpha", "beta"] });
+    expect(
+      evaluate({
+        policy: both,
+        decisions: [
+          decide(a, ["ai"], 1, "approve"),
+          decide(b, ["ai"], 2, "abstain"),
+        ],
+      }).unmeetable,
+    ).toEqual({ obligation: "ai", reviewers: ["reviewer:beta"] });
+    // A rejection counted (rejectPolicy: count) uses up the reviewer's verdict too.
+    const counting = policyOf({
+      stages: [
+        {
+          name: "owners",
+          obligations: [
+            {
+              id: "ai",
+              scope: "all",
+              rejectPolicy: "count",
+              require: { ai: 1, reviewers: ["alpha"] },
+            },
+            { id: "platform", scope: "all", require: { human: 1 } },
+          ],
+        },
+      ],
+    });
+    expect(
+      evaluate({
+        policy: counting,
+        decisions: [decide(a, ["ai"], 1, "reject")],
+      }).state,
+    ).toBe("unmeetable");
+    // Humans, `any` counts and external AI principals can still come.
+    for (const require of [
+      { any: 1, reviewers: ["alpha"] },
+      { any_of: [{ ai: 1, reviewers: ["alpha"] }, { human: 1 }] },
+      { ai: 1, reviewers: ["alpha", "agent:r"] },
+    ])
+      expect(
+        evaluate({
+          policy: reviewed(require),
+          decisions: [decide(a, ["ai"], 1, "abstain")],
+        }).state,
+      ).toBe("pending");
+    // all_of needs every part: an unmeetable one ends it.
+    expect(
+      evaluate({
+        policy: reviewed({
+          all_of: [{ ai: 1, reviewers: ["alpha"] }, { human: 1 }],
+        }),
+        decisions: [decide(a, ["ai"], 1, "abstain")],
+      }).state,
+    ).toBe("unmeetable");
+    // A rejection that ends the plan is reported as one.
+    expect(
+      evaluate({
+        policy: one,
+        decisions: [decide(a, ["ai"], 1, "reject")],
+      }).state,
+    ).toBe("rejected");
+    // A verdict carried from an earlier plan does not use up this plan's.
+    const carried = {
+      ...decide(a, ["ai"], 1, "abstain"),
+      carriedFrom: { planId: "p0", decisionId: "d0", givenAt: 1 },
+    };
+    expect(evaluate({ policy: one, decisions: [carried] }).state).toBe(
+      "pending",
+    );
   });
 
   it("ignores decisions bound to another plan hash or fingerprint", () => {

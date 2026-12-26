@@ -1422,6 +1422,15 @@ export class JobWorkflow {
             message: `rejected by ${evaluation.rejectedBy?.canonicalId} for obligation ${evaluation.rejectedBy?.obligation}`,
           },
         };
+      case "unmeetable":
+        return {
+          event: { type: "approval.rejected" },
+          type: "gate.rejected",
+          outcome: {
+            reason: "unmeetable",
+            message: `obligation ${evaluation.unmeetable?.obligation} can no longer be met: ${evaluation.unmeetable?.reviewers.join(", ")} answered without approving, once per plan (a re-plan asks again)`,
+          },
+        };
       case "expired":
         return {
           event: { type: "approval.expired" },

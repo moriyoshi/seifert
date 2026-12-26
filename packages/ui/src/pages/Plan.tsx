@@ -336,10 +336,18 @@ export default function Plan(props: {
             {a.evaluation.humanRequired ? ", a human approval is required" : ""}
             )
           </h2>
-          {a.evaluation.expiresAt && (
-            <p>
-              The gate expires <Time at={a.evaluation.expiresAt} />.
+          {a.evaluation.unmeetable ? (
+            <p className="warn">
+              Ended: {a.evaluation.unmeetable.obligation} can no longer be met (
+              {a.evaluation.unmeetable.reviewers.join(", ")} answered without
+              approving). Re-plan to ask again.
             </p>
+          ) : (
+            a.evaluation.expiresAt && (
+              <p>
+                The gate expires <Time at={a.evaluation.expiresAt} />.
+              </p>
+            )
           )}
           <table>
             <thead>

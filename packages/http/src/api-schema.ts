@@ -239,7 +239,14 @@ const obligationStatusSchema = z.strictObject({
 
 /** The evaluator's result as the API shows it (`ApprovalEvaluation`). */
 export const evaluationViewSchema = z.strictObject({
-  state: z.enum(["pending", "met", "rejected", "expired", "blocked"]),
+  state: z.enum([
+    "pending",
+    "met",
+    "rejected",
+    "unmeetable",
+    "expired",
+    "blocked",
+  ]),
   tier: z.string(),
   destructive: z.boolean(),
   humanRequired: z.boolean(),
@@ -250,6 +257,9 @@ export const evaluationViewSchema = z.strictObject({
       canonicalId: z.string(),
       obligation: z.string(),
     })
+    .optional(),
+  unmeetable: z
+    .strictObject({ obligation: z.string(), reviewers: z.array(z.string()) })
     .optional(),
   expiredBy: z.string().optional(),
   unknownRequired: z.array(z.string()).optional(),

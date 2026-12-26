@@ -1146,7 +1146,13 @@ approval:
 - **Quorum.** Counts by actor type (`human`, `ai`, `any`), `all_of` / `any_of`, `distinctBy: <claim>`, `exclusive`
   (one principal cannot count towards two obligations). Eligibility uses the grant matcher.
 - **Defaults.** An AI can never be the only approver of a destructive tier. A rejection from an eligible approver
-  ends the plan as `REJECTED`, unless the obligation sets `rejectPolicy: count`.
+  ends the plan as `REJECTED`, unless the obligation sets `rejectPolicy: count`. A plan whose managed reviewers have
+  answered so that an applicable obligation can no longer be met ends at once as `REJECTED` (evaluation state
+  `unmeetable`, outcome reason `unmeetable`): each answers once per plan, so an `ai` count can reach at most the AI
+  approvals counting now plus the named managed reviewers yet to answer. An abstention (any reason, `no-verdict`
+  included) or a counted rejection uses a reviewer up; humans, `any` counts and external AI principals can always still
+  come, so a node they could fill never ends the plan. Grants and `distinctBy` are assumed to admit a reviewer yet to
+  answer; a verdict carried from an earlier plan is that plan's.
 - **Stages** open in order; obligations inside a stage run in parallel. Notifications go out when a stage opens. With
   `acceptEarly`, approvals given before a stage opens are held and count once it opens. Each stage may set its own
   timeout and a `minWait`.
@@ -1929,6 +1935,9 @@ to destroy its table, its KMS keys and the audit bucket.
   policy per reviewer with `caseQuorum` `floor(runs / 2) + 1` by default; `SEIFERT_ECS_RUNNER` dropped; at most 10
   reviewers, principals `reviewer:<name>`, and the example's placeholder verdict key (replaced in S11b by the hosted
   reviewer's KMS key).
+- (Decided by the user 2026-12-26) When a required managed reviewer abstains, the gate ends at once (`REJECTED`,
+  `unmeetable`) instead of waiting for the approval timeout. "Required" is read as the obligation becoming unmeetable:
+  with `ai: 1, reviewers: [a, b]`, `a` abstaining still leaves `b`.
 
 ## Open questions
 

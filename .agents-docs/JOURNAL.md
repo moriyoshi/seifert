@@ -1686,3 +1686,18 @@ Chrome. Both verdicts render as an AI's, with rationale and findings. Found and 
 
 Verified: the gate (1088 passed, 36 skipped; lint's one warning is the existing one in `platforms/aws/deployment.ts`)
 and the browser pass again after the fix.
+
+## 2026-12-26 — A managed reviewer's abstention ends the gate when it leaves an obligation unmeetable
+
+The user decided that the gate ends at once when a required reviewer abstains, instead of waiting for the approval
+timeout. The evaluator gains the state `unmeetable` (after `blocked` and `rejected`, before `met`): once the gate is
+open, an applicable unmet obligation whose `ai` count cannot be reached by the AI approvals counting now plus the
+named managed reviewers that have not answered this plan ends it. The gate turns it into `approval.rejected`
+(`REJECTED`, outcome reason `unmeetable`, the message naming the obligation and the reviewers). Only managed
+reviewers are used up (one verdict per plan); humans, `any` counts and external AI principals keep a node meetable,
+grants and `distinctBy` are assumed to admit a reviewer yet to answer (it errs towards waiting), and a carried
+decision does not use up this plan's verdict. `no-verdict` abstentions end the plan right after the gate records them.
+The plan page states the ending.
+
+Verified: the gate (1089 passed, 36 skipped), the standalone e2e 8 of 8 with Terraform, and the seeded dashboard in
+headless Chrome (the abstaining plan is `REJECTED` within a second and the page explains why).
