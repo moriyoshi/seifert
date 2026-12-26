@@ -1,0 +1,164 @@
+---
+title: Approvals
+description: Approval policies, stages, obligations, quorum, separation of duties, tiers, timeouts, rejection and carry-over.
+---
+
+Approvals are a server-side gate between `PLANNED` and an apply. The principles:
+
+- An approval covers one exact plan: the hash of its plan file, its source version and the checks it
+  passed.
+- Approvals add to the safety checks; no approver can override a failed check.
+- Which obligations apply, and the plan's risk tier, are computed deterministically from the plan.
+  An AI verdict never decides which obligations apply.
+- Decisions are append-only.
+
+## A policy
+
+A stack's `approval` is either `"none"` or a policy:
+
+```yaml
+approval:
+  timeout: 48h                 # the whole gate, from its opening (48h by default)
+  approvalTtl: 7d              # an approval counts for this long (7d by default)
+  separationOfDuties: true     # the requester cannot approve (true by default)
+  carryOverRequiresSameSha: false
+  stages:
+    - name: automated-review
+      obligations:
+        - { id: ai-review, scope: all, require: { ai: 1, reviewers: [planreview] }, carryOver: false }
+    - name: owners
+      acceptEarly: true
+      obligations:
+        - { id: platform, scope: all, require: { human: 1, grants: [{ claim: groups, value: platform }] } }
+        - id: security
+          scope: { types: [aws_iam_role, aws_iam_policy, aws_kms_key, aws_security_group] }
+          require: { human: 1, grants: [{ claim: groups, value: security }] }
+        - id: dba
+          scope: { types: [aws_db_instance, aws_rds_cluster], actions: [update, replace, delete] }
+          require: { human: 2, distinctBy: team, grants: [{ claim: groups, value: dba }] }
+    - name: change-advisory
+      when: { tier: destructive }
+      obligations:
+        - { id: cab, scope: all, require: { human: 2, grants: [{ claim: groups, value: cab }] }, minWait: 1h }
+```
+
+(The registry is JSON or a module; the policy is shown as YAML for brevity.)
+
+The schema is strict: an unknown key is refused at its path. `replanOnStale: true` is refused (not
+built yet).
+
+## Obligations
+
+An **obligation** is one approval requirement. It has:
+
+- `id`
+- `scope`: `all`, or the changes it covers by `types`, `addresses`, `modules`, `actions` and
+  `providers`. An obligation whose scope matches no change in a plan does not apply to it (unless the
+  plan requires it by id, for example through a provider's `requireObligation`). Approvers see which
+  changes each obligation covers.
+- `require`: the quorum (below).
+- `carryOver` (true by default), `rejectPolicy` (`end` by default, or `count`) and `minWait`.
+
+A policy has at most 10 stages and 32 obligations.
+
+## Quorum
+
+A `require` node either counts approvals or combines children:
+
+- Counts: `human`, `ai` and `any` (1 to 20 each); all the counts given must hold.
+- `all_of` / `any_of`: up to 10 children, up to 3 levels deep.
+- `grants`: claim conditions an approver must match (optionally of one `issuer`), on top of the
+  `plan:approve` scope from their own grants. They are ANDed down the tree.
+- `distinctBy`: a claim path the approvers must differ in (an approver without the claim does not
+  count).
+- `reviewers`: the AI principals that may count, on a node that counts `ai` or `any`. An `ai` count
+  without `reviewers` is refused.
+- `exclusive` (top node only): a principal who approved another obligation of the plan does not count
+  towards this one.
+
+Quorum counts distinct principals, by canonical ID. Only `human` and `ai` principals ever count:
+`workload` principals (CI tokens, for example) and `unknown` ones never do. A policy in which no
+obligation can count a human is refused.
+
+## Separation of duties
+
+With `separationOfDuties` (the default), the plan job's requester never counts towards its own plan.
+The requester is the submitting token's canonical ID. When the API's issuer and the dashboard's proxy
+derive the same canonical ID for a person (for example both by verified email), this holds across
+channels. Commit and pull request
+authors are not considered.
+
+## Tiers and destructive plans
+
+`tiers` is a first-match list of risk tiers, each a `name` and an optional `when` (`maxChanges`,
+`maxCreate`, `maxUpdate`, `maxDestroy`, `maxReplace`, `typesNotIn`, `typesOnlyIn`); the last tier has
+no `when`. By default a plan that destroys nothing is `standard` and any other plan `destructive`. A
+stage with `when.tier` applies only to plans of those tiers.
+
+A plan is **destructive** when its tier is `destructive`, when it deletes or replaces anything, or when
+its summary cannot be read. A destructive plan needs at least one counted human approval among the
+obligations that apply, whatever the policy says: an AI can never be the only approver of a
+destructive plan.
+
+## Stages and timing
+
+Stages open in order; the obligations inside a stage are decided in parallel. A stage that has no
+applicable obligation is skipped. Notifications go out when a stage opens.
+
+- `acceptEarly`: approvals given before the stage opens are held and count once it opens. Without
+  it, a decision on an obligation of a stage that is not open yet is refused.
+- `timeout` (per stage, from its opening) and the policy's `timeout` (from the gate's opening): past
+  either, the plan ends `APPROVAL_EXPIRED`.
+- `minWait` (per stage or per obligation): the stage is not met before this long after it opened.
+- `approvalTtl`: an approval stops counting this long after it was first given.
+
+## The outcome
+
+The gate re-evaluates on every decision and on every deadline:
+
+1. **Rejected.** A rejection from an eligible approver of an applicable obligation with
+   `rejectPolicy: end` ends the plan `REJECTED`. With `rejectPolicy: count`, the rejection is recorded
+   and simply does not count as an approval.
+2. **Unmeetable.** A plan whose managed AI reviewers have answered so that an applicable obligation
+   can no longer be met ends at once `REJECTED`, with the reason `unmeetable`. Each managed reviewer
+   answers once per plan, so an `ai` count can reach at most the AI approvals counting now plus the
+   named managed reviewers yet to answer. An abstention (of any reason, including no verdict before the
+   deadline) or a counted rejection uses a reviewer up. Humans, `any` counts and external AI agents can
+   always still come, so a requirement they could fill never ends the plan this way. For example, with
+   `ai: 1, reviewers: [a, b]`, `a` abstaining still leaves `b`; if `b` then abstains too, the plan ends.
+3. **Met.** Every applicable stage is open and met, the `minWait`s have passed and the human rule for
+   destructive plans holds. The plan is armed (or waits for credentials, see
+   [Lending credentials](/concepts/credentials)).
+4. **Expired.** A timeout passed first.
+
+A plan that went stale while waiting ends `STALE`.
+
+## Deciding
+
+Approvers decide with the CLI (`seifert approve`, `reject`, `withdraw`) or the dashboard. Deciding
+needs the `plan:approve` scope on the stack, and then eligibility for each obligation (its grants, the
+approver's actor, separation of duties, a quorum node the approver can count at).
+
+Every decision carries the plan hash and the fingerprints of the obligations it names, as shown to
+the approver; Seifert refuses it if they no longer match the plan. The CLI reads the approval view
+first and sends what it shows; the dashboard sends what the page displayed.
+
+Decisions are refused when the plan job is not `AWAITING_APPROVAL`, so **withdrawal is possible only
+until the plan is armed**. The latest decision of a principal on an obligation wins: a withdrawal or a
+rejection ends that principal's approval.
+
+## Carry-over
+
+Applying one change makes other pending plans stale. To avoid collecting every approval again, a new
+plan may name the plan it replaces (`seifert plan --carry-over-from <planId>`). When the new plan's
+gate opens, each live approval of the earlier plan carries over to an obligation when:
+
+- the obligation allows carry-over (`carryOver`, true by default),
+- it applies to the new plan, and
+- its **fingerprint** is the same in both plans (and, with `carryOverRequiresSameSha`, the source
+  version is the same too).
+
+A fingerprint is an HMAC, with a per-deployment key, over the normalized changes in the obligation's
+scope, sensitive values included, so a plan that differs only in a secret gets a new fingerprint.
+Carried approvals keep their original time for `approvalTtl`. Seifert never picks the earlier plan
+itself, and lent credentials never carry over.

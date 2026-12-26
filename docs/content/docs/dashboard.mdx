@@ -1,0 +1,84 @@
+---
+title: The dashboard
+description: What each dashboard page shows, and the actions it offers.
+---
+
+The dashboard is Seifert's human interface. It runs the same handlers as the API over the same
+services, behind an identity-aware proxy (see
+[Authentication](/authentication#the-dashboard-behind-an-identity-aware-proxy)). Every page shows only
+the stacks the signed-in principal has `stack:read` on, and offers only the actions its scopes and
+eligibility allow.
+
+The header shows who you are signed in as (your canonical ID and actor type), and warns when a
+sensitive action would need a fresh sign-in.
+
+## Stacks
+
+The list of stacks you can read. For each: its executor, whether it needs approval, its number of
+credential slots, the lease holder (or free), the number of queued jobs and of valid plans, and
+warnings (needs attention, excluded changes pending).
+
+## A stack
+
+- **State**: the lease holder and when the lease expires, the last applied commit, pending excluded
+  changes, and, when the stack needs attention, the reason, since when, the job that left it so and an
+  **Unlock** button (it needs `stack:unlock`) that queues the force-unlock job.
+- **Queue**: the queued and running jobs with their statuses.
+- **Current plans**: the stack's valid plans, each linking to its plan page.
+- **Configuration (read only)**: the stack's registry entry.
+- A link to the stack's **Audit** page.
+
+## My queue
+
+What is waiting on you, across the stacks you can read:
+
+- **Waiting for my decision**: current plans with an obligation you may decide on now.
+- **Credential slots I can fill**: plans with a slot you are eligible to supply.
+- **My queued jobs**: jobs you submitted that have not finished.
+
+## A job
+
+- The job's kind, status, stack, plan and commit, and a **Cancel** button while it has not finished
+  (it needs `job:cancel`).
+- **Timeline**: the job's events in order, including, for managed AI reviews, when each review was
+  requested, its deadline, when the reviewer took the request, and each verdict.
+- Per phase (plan, apply): the runner's **Checks**, the **Excluded changes**, and the Terraform log
+  (redacted, written when the run ends, loaded in pages).
+- **Warnings** from the run.
+
+## A plan
+
+- The plan's status, its stack and job, when it was made (and whether it is stale), and a summary of
+  its changes.
+- **Approvals**: the gate's state and the plan's tier (and whether a human approval is required), when
+  the gate expires, and the **obligation matrix**: per stage and obligation, the changes it covers and
+  the approvals and rejections. An obligation that does not apply to the plan is shown as dropped, with
+  the reason. When the managed reviewers' answers left an obligation impossible to meet, the page says
+  which, and that a re-plan asks again.
+- **Decide**: the obligations you may decide on (never a managed reviewer's) to tick, an optional
+  comment, **Approve** and **Reject**, and **Withdraw my approval** for an approval you gave. The decision carries the plan hash and
+  fingerprints the page shows; if the plan changed meanwhile, it is refused.
+- **Decisions**: every decision in order, with its comment. A managed AI reviewer's verdict is marked
+  as an AI's and shows its decision, risk, rationale and findings.
+- **Credential slots**: each slot's mode and account, whether it is filled (and by whom) with an
+  expiry countdown. If you may supply a slot, **Lend with the CLI** issues a **drop code** and shows
+  the command to run
+  (`seifert lend --drop-code <code>`); see [Lending credentials](/concepts/credentials#drop-codes-from-the-dashboard).
+- **Changes**: the plan's resource changes with before and after values, sensitive values masked,
+  unknown values marked, in pages.
+- **Effective policy (read only)**: the approval policy and slots now, the obligation scopes the plan
+  was fingerprinted with, and the preconditions, providers and provisioners the run saw.
+
+## Audit
+
+A stack's audit trail, in pages: who did what (submissions, decisions, cancellations,
+unlocks, credential supplies) and when. It names principals by canonical ID and never shows their raw
+claims.
+
+## Security notes
+
+- Approve, reject, unlock and cancel need a recent sign-in (15 minutes by default); withdrawing does
+  not.
+- Lent credentials never pass through the browser: the dashboard issues drop codes only.
+- Writes need the `X-Seifert-Csrf: 1` header and a JSON body; there is no CORS, and pages are served
+  with a strict Content Security Policy and no third-party scripts.

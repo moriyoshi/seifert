@@ -1,0 +1,177 @@
+---
+title: Using it from GitHub Actions
+description: Request an OIDC token with Seifert's audience and call seifert plan and seifert apply from a workflow.
+---
+
+A GitHub Actions workflow authenticates to Seifert with its own OIDC token: no secret is stored in the
+repository. Seifert verifies the token against the deployment's `github-actions` issuer and authorizes
+it with that issuer's grants.
+
+## On the Seifert side
+
+1. The deployment trusts GitHub Actions with the audience your workflows will request, and grants
+   plan and apply on the stacks:
+
+   ```ts
+   issuers: [
+     {
+       preset: "github-actions",
+       audience: "https://seifert.example.com",
+       grants: [
+         { claim: "repository_id", value: "123456789", stacks: ["prod-network"], scopes: ["plan:create"] },
+         {
+           claim: "repository_id",
+           value: "123456789",
+           all: [{ claim: "ref", value: "refs/heads/main" }],
+           stacks: ["prod-network"],
+           scopes: ["apply:create"],
+         },
+       ],
+     },
+   ],
+   ```
+
+   Here any workflow of repository `123456789` may plan, and only a workflow running on `main` may
+   apply. Grants can also require `environment`, `job_workflow_ref` and other claims of the token. Use
+   the repository's numeric ID, not its name.
+
+2. The stack's source is the same repository (`source.type` naming a `source-github-app` source, with
+   `repoId`), and the stack may set `requireSourceShaClaim: true`, so an apply is accepted only from a
+   workflow running on the commit that was planned.
+
+Tokens from GitHub Actions are always `workload` principals (canonical ID `gha:repo/<repository_id>`).
+A workflow can plan and apply, but it never counts as an approver: approvals come from people (and
+AI reviewers) through the dashboard or the CLI.
+
+## Getting the CLI
+
+The `seifert` CLI is not published as a package yet. Build it from a checkout of the Seifert source
+(Node `^22.18.0 || >=23.6.0` and pnpm) and run `node packages/cli/dist/bin.js`, as below.
+
+## Requesting the token
+
+The job needs `permissions: id-token: write`. GitHub then sets `ACTIONS_ID_TOKEN_REQUEST_URL` and
+`ACTIONS_ID_TOKEN_REQUEST_TOKEN`, and the token is requested with the deployment's audience. The CLI
+does not request it itself; pass it in `SEIFERT_TOKEN`:
+
+```sh
+SEIFERT_TOKEN="$(curl -sSf \
+  -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+  "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://seifert.example.com" | jq -r .value)"
+echo "::add-mask::$SEIFERT_TOKEN"
+echo "SEIFERT_TOKEN=$SEIFERT_TOKEN" >> "$GITHUB_ENV"
+```
+
+The audience must equal the issuer entry's `audience` exactly. The token is short-lived, so
+request it in the job that uses it.
+
+## A plan workflow
+
+```yaml
+name: seifert-plan
+on:
+  push:
+    branches: [main]
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    env:
+      SEIFERT_URL: https://api.seifert.example.com   # your deployment's API (its HTTP API endpoint)
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: your-org/seifert   # where you keep the Seifert source
+          path: seifert
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build the CLI
+        working-directory: seifert
+        run: pnpm install --frozen-lockfile && pnpm build
+      - name: Get a Seifert token
+        run: |
+          SEIFERT_TOKEN="$(curl -sSf \
+            -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://seifert.example.com" | jq -r .value)"
+          echo "::add-mask::$SEIFERT_TOKEN"
+          echo "SEIFERT_TOKEN=$SEIFERT_TOKEN" >> "$GITHUB_ENV"
+      - name: Plan
+        run: |
+          seifert() { node seifert/packages/cli/dist/bin.js "$@"; }
+          job="$(seifert plan prod-network --ref "$GITHUB_REF" --sha "$GITHUB_SHA" \
+            --idempotency-key "$GITHUB_RUN_ID")"
+          job_id="$(jq -r .job.id <<<"$job")"
+          echo "plan $(jq -r .job.planId <<<"$job"), job $job_id"
+          while :; do
+            status="$(seifert status "$job_id" | jq -r .job.status)"
+            case "$status" in
+              QUEUED|WAITING_LEASE|STARTING|RUNNING) sleep 15 ;;
+              *) break ;;
+            esac
+          done
+          echo "status: $status"
+          case "$status" in
+            PLANNED|AWAITING_APPROVAL|AWAITING_CREDENTIALS|ARMED|NO_APPLICABLE_CHANGES) ;;
+            *) exit 1 ;;
+          esac
+```
+
+Notes:
+
+- For a GitHub source the ref must be fully qualified: `refs/heads/<branch>` or `refs/tags/<tag>`. A
+  `--sha` must be the ref's head or an ancestor of it. On `pull_request` events `GITHUB_REF` is
+  `refs/pull/<n>/merge`, which is not accepted: pass `--ref "refs/heads/$GITHUB_HEAD_REF"` and
+  `--sha "${{ github.event.pull_request.head.sha }}"`. Branches of forks are not in the registered
+  repository and cannot be planned.
+- `seifert plan` returns as soon as the job is queued, printing the job as JSON. The plan ID is in
+  `job.planId` from the start; follow the job with `seifert status <jobId>`.
+- `--idempotency-key` makes a retried step return the same job instead of queueing another.
+- Variables and tags: `--var name=<json>` (only variables the stack declares) and `--tag key=value`
+  (for example a change ticket the stack's `requiredJobTags` asks for).
+- The CLI exits 0 on success, 1 when Seifert refuses the request or it fails, and 2 on a usage error.
+
+## Applying
+
+Once the plan is approved (and any credential slots are filled), the plan job is `ARMED`. A workflow
+with `apply:create` applies it:
+
+```yaml
+name: seifert-apply
+on:
+  workflow_dispatch:
+    inputs:
+      plan_id:
+        description: The approved plan
+        required: true
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      SEIFERT_URL: https://api.seifert.example.com
+    steps:
+      # ... build the CLI and get a token as in the plan workflow ...
+      - name: Apply
+        run: |
+          node seifert/packages/cli/dist/bin.js apply prod-network \
+            --plan "${{ inputs.plan_id }}" --idempotency-key "$GITHUB_RUN_ID"
+```
+
+- An apply takes the plan's pinned source; it does not name a ref or a SHA.
+- With `requireSourceShaClaim`, the token's `sha` claim (the commit the workflow runs on) must equal
+  the plan's commit. Dispatch the apply workflow on that commit: if `main` has moved on since the plan,
+  the apply is refused, and you plan again.
+- An apply of a plan that is not armed, or whose approvals have expired, is refused
+  (`plan-not-approved`).
+- Poll `seifert status` on the apply job as for the plan; it ends `SUCCEEDED` or with a failure status.

@@ -1,0 +1,133 @@
+---
+title: Quickstart (local)
+description: Run the standalone platform with the dashboard, plan a demo stack, approve it and apply it.
+---
+
+The standalone platform runs all of Seifert in one Node process on your machine: the API, the
+in-process workflow, the runner as a child process, a local archive server the runner pulls stacks
+from, a Terraform `http` state backend, and the dashboard behind a development sign-in proxy. It
+needs no cloud account.
+
+The example deployment is `deployments/standalone-example/deployment.ts`, with its stack registry
+`deployments/standalone-example/stacks.json`. It registers one stack, `demo`, whose Terraform
+configuration (`deployments/standalone-example/stacks/demo`) creates a single `terraform_data`
+resource and keeps its state in the standalone process's own backend.
+
+## Prerequisites
+
+- Node `^22.18.0 || >=23.6.0` and pnpm.
+- `terraform` 1.15.0 or later on your `PATH` (or set `SEIFERT_TERRAFORM` to the binary).
+- `openssl`, to make a vault key.
+- A clone of the Seifert repository. Run every command below from its root.
+
+## 1. Build
+
+```sh
+pnpm install
+pnpm build && pnpm --filter @moriyoshi/seifert-runner bundle
+```
+
+## 2. Start the standalone platform
+
+```sh
+export SEIFERT_VAULT_KEY="$(openssl rand -base64 32)"
+node packages/cli/dist/bin.js standalone serve \
+  --deployment deployments/standalone-example/deployment.ts \
+  --registry deployments/standalone-example/stacks.json
+```
+
+Keep `SEIFERT_VAULT_KEY`: the local vault derives its keys from it, and it decrypts the secrets the
+deployment stores. The command prints where each part listens and runs until you stop it (Ctrl-C):
+
+| Port | What |
+|---|---|
+| `127.0.0.1:8080` | The API |
+| `127.0.0.1:8081` | The dashboard |
+| `127.0.0.1:8082` | The archive server and the Terraform state backend (`/_state/<stack>`) |
+
+State lives under `.seifert/standalone` in the working directory (the SQLite store, blobs, the
+archives, the local issuer's key). `SEIFERT_STATE_DIR`, `SEIFERT_RUNNER`, `SEIFERT_TERRAFORM`,
+`SEIFERT_API_PORT`, `SEIFERT_DASHBOARD_PORT` and `SEIFERT_SERVICES_PORT` override the example's
+defaults.
+
+## 3. Put the demo stack in place
+
+A stack's source on the standalone platform is a `.tar.gz` archive on the local archive server. The
+registry entry for `demo` names bucket `local-stacks` and key `stacks/demo/stack.tar.gz`, which is
+this file under the state directory. In a second terminal:
+
+```sh
+mkdir -p .seifert/standalone/archives/local-stacks/stacks/demo
+COPYFILE_DISABLE=1 tar -czf .seifert/standalone/archives/local-stacks/stacks/demo/stack.tar.gz \
+  -C deployments/standalone-example/stacks/demo .
+```
+
+On macOS, `COPYFILE_DISABLE=1` keeps `tar` from adding `._*` files, which Terraform would read as
+configuration.
+
+## 4. Get a token and plan
+
+API requests carry a JWT. The example trusts a **local issuer** whose key is kept in the state
+directory, and `seifert standalone token` mints tokens for it:
+
+```sh
+export SEIFERT_URL=http://127.0.0.1:8080
+export SEIFERT_TOKEN="$(node packages/cli/dist/bin.js standalone token \
+  --deployment deployments/standalone-example/deployment.ts --sub ci)"
+node packages/cli/dist/bin.js plan demo --var message='"hello"'
+```
+
+The token's principal is `local:ci`, a workload: the example's grants let any local-issuer token plan,
+apply and cancel on `demo`. `--var` takes a JSON value, so a string is quoted twice. The command
+prints the new job as JSON; note `job.id` and `job.planId`. Follow the job with:
+
+```sh
+node packages/cli/dist/bin.js status <jobId>
+```
+
+The plan job goes `QUEUED`, `WAITING_LEASE`, `STARTING`, `RUNNING`, `PLANNED`, and then
+`AWAITING_APPROVAL`, because the `demo` stack's policy requires one human approval.
+
+## 5. Approve in the dashboard
+
+The example's development proxy knows two users:
+
+| User | Claims | Can |
+|---|---|---|
+| `alice` | `alice@example.com`, group `owners` | read, approve, cancel and unlock on `demo` |
+| `bob` | `bob@example.com`, no groups | read only |
+
+Open `http://127.0.0.1:8081/_dev/login?user=alice`. Go to **My queue** (or **Stacks**, then `demo`),
+open the plan, review its changes and the obligation matrix, and choose **Approve**. The plan job
+becomes `ARMED`.
+
+Approve, reject, unlock and cancel in the dashboard need a recent sign-in (15 minutes by default). If
+the header says to sign in again, open the `/_dev/login` link again.
+
+Try signing in as `bob` too: he sees the same pages but is offered no decision.
+
+## 6. Apply
+
+```sh
+node packages/cli/dist/bin.js apply demo --plan <planId>
+```
+
+The apply job runs `terraform apply` on exactly the approved plan. When it succeeds, the plan job
+becomes `SUCCEEDED` as well. `seifert status <jobId>` shows the outcome, and the dashboard's job page
+shows the timeline and the Terraform log.
+
+## What to try next
+
+- Reject a plan in the dashboard: the plan job ends `REJECTED`.
+- Mint a human token with `standalone token --sub carol --human` and approve from the CLI with
+  `seifert approve <planId>`. Separation of duties stops `local:ci` from approving its own plan.
+- Read the stack's **Audit** page.
+
+## Limits of the standalone platform
+
+- Stacks come from the local archive server only; GitHub sources are refused.
+- There is no cloud: the runner assumes no roles and makes no caller-identity check. Lent
+  credentials are refused unless the platform is given an STS-compatible endpoint
+  (`platform.config.sts.endpoint`), and its runner serves `direct` credential slots only.
+- Workflows live in the process's memory and do not survive a restart.
+- It has no audit archive.

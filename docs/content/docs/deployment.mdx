@@ -1,0 +1,169 @@
+---
+title: Deployment configuration
+description: The typed deployment file, the standalone and aws platforms, adapters, and generating the Terraform that provisions Seifert.
+---
+
+A **deployment** is one installation of Seifert. It is described by one typed TypeScript file whose
+default export is a `DeploymentConfig`. The same file wires the runtime (which adapter backs each port)
+and, on AWS, generates the Terraform root that provisions Seifert itself.
+
+Two example deployments are in the repository:
+
+- `deployments/standalone-example/deployment.ts`: everything in one local process (see the
+  [Quickstart](/quickstart)).
+- `deployments/aws-example/deployment.ts`: the control plane on AWS.
+
+Each comes with a stack registry (`stacks.json`) beside it.
+
+## Shape of the file
+
+```ts
+import type { DeploymentConfig } from "@moriyoshi/seifert-core";
+
+const deployment: DeploymentConfig = {
+  name: "seifert-example",
+  platform: awsPlatform({ roles: ["api", "steps", "runner", "dashboard"], split: [] }),
+  store: dynamoStore(),
+  orchestrator: sfnOrchestrator(),
+  executors: { ecs: ecsExecutor({ /* ... */ }) },
+  sources: { github: githubAppSource({ appId: 123456, installationId: 7654321 }) },
+  blob: s3Blob(),
+  vault: kmsVault(),
+  notifier: eventBridgeNotifier(),   // optional
+  audit: auditS3(),                  // optional
+  signer: awsKmsSigner(),            // optional; needed for reviewers with auth: "signature"
+  reviewers: { /* managed AI reviewers, optional */ },
+  backstopMargin: "10m",
+  issuers: [ /* who may call the API */ ],
+  proxyAuth: { /* who may use the dashboard */ },
+};
+export default deployment;
+```
+
+| Setting | What it holds |
+|---|---|
+| `name` | The deployment's name; AWS resources are named after it (`<name>-runner`, `<name>-runner-job`, ...). |
+| `platform` | `standalonePlatform(...)` or `awsPlatform(...)`, with the roles it runs. |
+| `store`, `orchestrator`, `blob`, `vault` | One adapter each. |
+| `executors` | Keyed executors; a stack's `executor` names a key. |
+| `sources` | Keyed sources; a stack's `source.type` names a key. |
+| `notifier`, `audit`, `signer` | Optional single adapters. |
+| `reviewers` | Keyed managed AI reviewers (at most 10). See [AI reviewers](/concepts/ai-reviewers). |
+| `backstopMargin` | The default lease margin past a job's hard deadline (at least `1m`, `10m` by default). It must cover every executor's minimum. |
+| `issuers` | The JWT issuers the API trusts, with their grants. See [Authentication](/authentication). |
+| `proxyAuth` | The identity-aware proxy in front of the dashboard, with its grants. |
+
+The aws example also sets `providers` (the Terraform AWS provider of the generated root), `outputs` and
+`variables` (for example a sensitive variable holding the dashboard's OIDC client secret).
+
+Validation is strict and fails closed: a combination an adapter or platform cannot support is refused
+with a message that names the setting's path, for example `executors.<key>`, `stacks.<name>.approval`
+or `reviewers.<name>.config.evaluation`. Check a deployment and its registry with:
+
+```sh
+seifert validate --deployment deployments/aws-example/deployment.ts \
+  --registry deployments/aws-example/stacks.json
+```
+
+## Adapters
+
+Each port has adapters; a platform composes only some of them.
+
+| Port | standalone | aws |
+|---|---|---|
+| Store | `store-sqlite` (`sqliteStore`) | `store-dynamodb` (`dynamoStore`) |
+| Orchestrator | `orchestrator-inprocess` (`inProcessOrchestrator`) | `orchestrator-sfn` (`sfnOrchestrator`) |
+| Executor | `executor-local` (`localExecutor`) | `executor-ecs` (`ecsExecutor`), `executor-lambda` (`lambdaExecutor`); at most one of each |
+| Source | `localArchiveSource` (the local archive server) | `source-github-app` (`githubAppSource`), `source-s3` (`s3Source`) |
+| Blob | `blob-fs` (`fsBlob`) | `blob-s3` (`s3Blob`) |
+| Vault | `vault-local` (`localVault`) | `vault-kms` (`kmsVault`) |
+| Notifier | `localEventsNotifier` (appends to `<state>/events.jsonl`) | `notifier-eventbridge` (`eventBridgeNotifier`), `notifier-github-pr` (`githubPrNotifier`) |
+| Audit archive | none | `audit-s3` (`auditS3`, S3 with Object Lock) |
+| Signer | `signer-secret` (`secretSigner`) | `signer-aws-kms` (`awsKmsSigner`) |
+| Reviewer | `reviewer-http` (`httpReviewer`) | `reviewer-lambda` (`lambdaReviewer`), `reviewer-http` |
+
+Each adapter package exports its selection function from `@moriyoshi/seifert-<adapter>/deployment`.
+Anything else in a slot is refused at that slot's path. AWS CodeBuild is not supported as an executor.
+
+## The standalone platform
+
+`standalonePlatform` from `@moriyoshi/seifert-platform-standalone` runs one Node process with the API
+on a loopback port, the in-process workflow, the runner as a child process (`localExecutor` with
+`mode: "process"`) or as `docker run` of the runner image (`mode: "docker"`), an S3-compatible archive
+server and a Terraform `http` state backend.
+
+| `platform.config` | Meaning |
+|---|---|
+| `roles` | Must include `api`, `steps` and `runner`; add `dashboard` to serve the dashboard. `reviewer` is refused. |
+| `stateDirectory` | An absolute path for the store, blobs, the vault key file, archives, state and run scratch. |
+| `port` | The API's loopback port (8080 by default). |
+| `servicesPort` | The archive and state server's loopback port. |
+| `dashboard` | `{ port, devUsers }`: the dashboard's loopback port (8081 by default) and, with `proxyAuth.preset: "dev"`, the users the development proxy signs in and the claims it asserts for each. |
+| `sts` | `{ endpoint }`: an STS-compatible endpoint for validating lent credentials; without it credential supplies are refused. |
+
+`localVault({ secret: env("SEIFERT_VAULT_KEY") })` reads its master secret (at least 32 bytes,
+base64) from the environment at start. `localIssuer(...)` adds a development issuer whose tokens
+`seifert standalone token` mints.
+
+GitHub sources, an audit archive and hosted reviewers are refused on the standalone platform. Start it
+with `seifert standalone serve`.
+
+## The aws platform
+
+`awsPlatform` from `@moriyoshi/seifert-platform-aws` deploys:
+
+- the `api`, `steps` and `dashboard` roles as Lambda functions named `<deployment>-<function id>`, the
+  api behind an HTTP API, the dashboard behind an existing ALB listener;
+- one Step Functions state machine that runs every job;
+- DynamoDB for the store, S3 for blobs and the registry, KMS for the vault;
+- runners on ECS Fargate and/or Lambda, from one runner image in ECR pinned by digest, all assuming
+  one shared job role (`<deployment>-runner-job`);
+- optionally EventBridge notifications, an Object Lock audit bucket, a KMS signer, and hosted reference
+  reviewers (the `reviewer` role).
+
+| `platform.config` | Meaning |
+|---|---|
+| `roles` | Which roles the deployment runs (`api`, `steps`, `runner`, `dashboard`, `reviewer`). |
+| `split` | Roles that get a function of their own; the other roles share one function. A hosted reviewer needs `reviewer` in both `roles` and `split`. |
+| `http` | Roles reached over HTTP (`api`, `dashboard`). |
+| `settings` | Per role `memoryMb`, `timeoutSec` (at most 900) and `architecture`. |
+| `runtime` | `nodejs22.x` (default) or `nodejs24.x`. |
+| `logRetentionDays` | CloudWatch Logs retention (30 by default). |
+| `dashboard.alb` | `listenerArn` (an existing HTTPS listener), `host`, `priority` and `auth`: `{ oidc: {...} }` with `clientSecretVariable` naming a sensitive variable, `{ cognito: {...} }`, or `"forward-only"` (for AWS Verified Access in front of an internal ALB you create). |
+| `apiThrottle` | The HTTP API's default route throttle (`burst`, `rate`). |
+
+Roles in the stack registry must sit at the path `/seifert/<deployment>/` in the stack's
+`target.accountId`; each target account installs the `target-roles` module, which creates the plan
+role, the target role and the slot roles there.
+
+<Callout type="warn" title="Not yet verified on AWS">
+The aws platform has been tested against the AWS documentation, unit tests and emulators, but it has
+not yet been deployed to real AWS. Among what is not yet verified: Step Functions stopping ECS tasks
+on timeout and abort, the ECS and Lambda runners on real Fargate and Lambda (including the runner's
+credential hand-over checks, which make it refuse to start if the platform exposes its base
+credentials), KMS key policies with session-tag conditions, cross-account role assumption with session
+tags, the HTTP API, the dashboard behind a real ALB with a real IdP, the `aws-verified-access` preset,
+the approval gate's task-token wait, EventBridge delivery, Object Lock audit writes, GitHub commit
+statuses, lent credentials with real IAM Identity Center sessions, and the hosted reference reviewer.
+</Callout>
+
+## Building and generating
+
+```sh
+# the Lambda bundles (functions/<id>.zip, the dashboard's with the SPA) and the runner image context
+seifert build --deployment deployment.ts --registry stacks.json --out build [--lock-providers <terraform>]
+
+# the Terraform root, with the compiled registry.json
+seifert infra generate --deployment deployment.ts --registry stacks.json --out infra/generated \
+  [--functions build/functions] [--vendor]
+```
+
+`seifert build` writes the runner image context: the Dockerfile, the runner bundle, and one provider
+set per allowed provider, locked for `linux_amd64` and `linux_arm64` with `--lock-providers <terraform
+binary>`. The image is distroless, with a pinned Terraform, the provider mirror and no shell.
+
+`seifert infra generate` writes the Terraform root that provisions the deployment from the
+hand-written modules in `infra/modules/aws/<component>`; `--vendor` copies the modules next to the root
+instead of referring to them by relative path. The first installation is a plain `terraform apply` of
+that root, which you run yourself. After that, a registry change is a change to Seifert's own
+deployment.

@@ -1,0 +1,145 @@
+---
+title: Stacks and the stack registry
+description: What a stack is, where it is defined, and what its registry entry holds.
+---
+
+A **stack** is a Terraform root module that Seifert manages. Stacks are defined server-side in the
+**stack registry**, never in requests: a request names a stack, and everything about where its source
+lives, which account it changes and which approvals it needs comes from the registry entry.
+
+A **deployment** is one installation of Seifert itself (see
+[Deployment configuration](/deployment)). Each deployment has one registry.
+
+## The registry file
+
+The registry is a document that maps stack names to entries. The CLI compiles and validates it
+together with the deployment (`seifert validate`, `seifert build`, `seifert infra generate`,
+`seifert standalone serve`, each with `--registry <file>`). It may be a JSON file or a TypeScript or
+JavaScript module whose default export is the registry; YAML is not supported by the CLI yet.
+
+On AWS the compiled registry is delivered by the generated Terraform as a content-addressed object,
+so a registry change is a change to Seifert's own deployment and goes through the same review as any
+other change. On the standalone platform `seifert standalone serve` reads it at start.
+
+Stack names are DNS labels: lowercase letters, digits and hyphens, at most 63 characters, starting
+and ending with a letter or digit.
+
+## A registry entry
+
+The example AWS registry (`deployments/aws-example/stacks.json`) has an entry like this one
+(shortened):
+
+```json
+{
+  "prod-network": {
+    "source": {
+      "type": "github",
+      "repoId": 123456789,
+      "repo": "org/infra",
+      "path": "envs/prod/network",
+      "scope": "envs/prod"
+    },
+    "terraform": { "version": "~> 1.15.0" },
+    "executor": "ecs",
+    "maxTimeout": "45m",
+    "queueTimeout": "10m",
+    "target": {
+      "accountId": "222222222222",
+      "region": "ap-northeast-1",
+      "roleArn": "arn:aws:iam::222222222222:role/seifert/seifert-example/target"
+    },
+    "planAccess": {
+      "roleArn": "arn:aws:iam::222222222222:role/seifert/seifert-example/plan"
+    },
+    "variables": {
+      "image_tag": { "type": "string", "pattern": "v\\d+\\.\\d+\\.\\d+" }
+    },
+    "approval": { "stages": [ "..." ] },
+    "requireSourceShaClaim": true
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `source` | Where the runner pulls the stack from (below). |
+| `terraform.version` | A version constraint the runner's Terraform must satisfy. |
+| `executor` | A key of the deployment's `executors`; its maximum runtime must cover `maxTimeout`. |
+| `maxTimeout` | The longest a job may run. A request may ask for less (`--timeout`), never more. |
+| `queueTimeout` | How long a job may wait for the stack's lease (`1h` by default); past it the job ends `TIMED_OUT`. |
+| `backstopMargin` | Optional. How long past a job's hard deadline the lease is kept, as a last resort (at least `1m`; the deployment's `backstopMargin`, `10m` by default, otherwise). |
+| `target` | The account, region and role an apply assumes. |
+| `planAccess.roleArn` | The read-only role a plan assumes. |
+| `variables` | The only Terraform input variables a request may set, with their types and limits. |
+| `providers.allow` | Providers this stack may use beyond the deployment default. See [Safety checks](/concepts/safety-checks). |
+| `provisioners` | `{ mode: exclude \| reject, allow: [...] }`. See [Safety checks](/concepts/safety-checks). |
+| `preconditions` | Extra checks: allowed refs, required job tags, change windows and plan limits. |
+| `approval` | Required: `"none"`, or an approval policy. See [Approvals](/concepts/approvals). |
+| `credentials.slots` | Access an approver must lend for applies. See [Lending credentials](/concepts/credentials). |
+| `plans` | `serialize` (default), `parallel` or `coalesce`. See [Jobs](/concepts/jobs). |
+| `requireSourceShaClaim` | For GitHub sources: an apply's pinned commit must equal the token's `sha` claim. |
+
+Durations are a whole number followed by `s`, `m`, `h` or `d` (`45m`, `48h`, `7d`).
+
+`approval` has no default: an entry without it is refused at `stacks.<name>.approval`. Stating
+`"none"` is a deliberate choice that applies need no approval.
+
+### Sources
+
+`source.type` names a key of the deployment's `sources`, and that source's adapter decides the kind.
+There are two kinds:
+
+- **GitHub** (`source-github-app`): `repoId` (the repository's immutable ID, which is the identity),
+  `repo` (`owner/name`, where the API is asked), `path` (the root module) and optional `scope`. A
+  request must name a fully qualified ref (`refs/heads/<branch>` or `refs/tags/<tag>`), and may name a
+  `sha` that is the ref's head or an ancestor of it. Seifert reads the repository through a GitHub App
+  installation token limited to that one repository and `contents: read`.
+- **S3 archive** (`source-s3`, and the standalone platform's local archive server): `bucket`, `key`
+  of one `.tar.gz` or `.tgz` object, `path` and optional `scope`. The bucket must have versioning
+  enabled, and the key must lie under one of the source's `locations`, at `<prefix><stack name>/`.
+  A request may name a `versionId`; otherwise the current version is used.
+
+`scope` is the part of the repository or archive the runner extracts, `path` by default. Set it to an
+ancestor of `path` when the root module calls local modules elsewhere in the repository.
+
+`preconditions.allowedRefs` and `requireSourceShaClaim` apply to GitHub sources only.
+
+`generator` (running a generator such as errtraq before planning) is disabled: every `generator` is
+refused when the registry is validated.
+
+### Variables
+
+Each declared variable has a `type` (`string`, `number` or `bool`) and optional `pattern` (matched in
+full), `enum`, `minimum`, `maximum` and `maxLength` (1024 by default). A request may set only declared
+variables; they are checked at submission and again by the runner.
+
+### Preconditions
+
+```json
+"preconditions": {
+  "allowedRefs": ["refs/heads/main"],
+  "requiredJobTags": ["ticket"],
+  "changeWindows": [
+    {
+      "timeZone": "Asia/Tokyo",
+      "phases": ["apply"],
+      "cover": "whole-job",
+      "allow": [{ "days": ["mon", "tue", "wed", "thu"], "start": "09:00", "end": "17:00" }],
+      "blackouts": [
+        { "start": "2026-12-28T00:00:00+09:00", "end": "2027-01-04T00:00:00+09:00", "reason": "year end" }
+      ]
+    }
+  ],
+  "plan": { "maxDestroy": 0, "maxChanges": 50, "deny": [{ "type": "aws_db_instance", "actions": ["delete"] }] }
+}
+```
+
+- `allowedRefs`: the Git refs a job may use (exact matches).
+- `requiredJobTags`: tag keys every job must carry (`seifert plan --tag ticket=CHG-123`).
+- `changeWindows`: every policy must allow the job. `cover: whole-job` (the default) requires the
+  whole time from the job's start to its hard deadline to be inside the windows; `start` checks the
+  start only. `phases` defaults to `[apply]`.
+- `plan`: `maxDestroy` (deletes plus replaces), `maxReplace`, `maxChanges`, `deny` rules by `type`,
+  `address` and `actions`, `allowedModules`, and `expectNoChanges` (a drift check).
+
+A failed precondition ends the job `PRECONDITION_FAILED`. No approval can override it.

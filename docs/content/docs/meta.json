@@ -1,0 +1,13 @@
+{
+  "title": "Seifert",
+  "pages": [
+    "index",
+    "quickstart",
+    "concepts",
+    "deployment",
+    "authentication",
+    "github-actions",
+    "dashboard",
+    "cli"
+  ]
+}

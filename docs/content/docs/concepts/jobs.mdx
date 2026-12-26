@@ -1,0 +1,101 @@
+---
+title: Jobs, plans and applies
+description: Job kinds, statuses, the stack queue and lease, staleness, timeouts and cancellation.
+---
+
+A **job** is one execution: a `plan`, an `apply`, or an `auto` job that plans, passes the approval
+gate and applies in one workflow. A **plan** is the saved result of a plan job: the plan file, its
+JSON rendering, its hashes and fingerprints. An apply names the plan it applies, and applies exactly
+that plan file.
+
+## Submitting
+
+- `plan` (scope `plan:create`): the API pins the source (a commit SHA or an S3 version ID), checks
+  the variables and tags against the registry, and queues the job. The job's plan ID is assigned at
+  submission and returned with the job.
+- `apply` (scope `apply:create`): names a plan (`--plan <planId>`). The plan must be armed (its
+  approvals met and, if the stack has credential slots, every slot filled) and still current. An apply
+  takes its plan's pinned source; it cannot name a ref, a SHA or a version.
+- `auto` (scope `apply:create`): plan, gate and apply in one job. The CLI does not submit `auto` jobs
+  today; the API (`POST /v1/stacks/{stack}/jobs`) does.
+
+A client may send an `Idempotency-Key` (`--idempotency-key`): a retry of the same request returns the
+same job, and the same key with a different request is refused (`idempotency-key-reused`).
+
+## Statuses
+
+```
+QUEUED → WAITING_LEASE → STARTING → RUNNING → PLANNED → AWAITING_APPROVAL → AWAITING_CREDENTIALS → ARMED → (apply job) → SUCCEEDED
+```
+
+Terminal statuses:
+
+| Status | Meaning |
+|---|---|
+| `SUCCEEDED` | The apply succeeded. A plan job becomes `SUCCEEDED` once the apply that applied it succeeds. |
+| `FAILED` | The run failed (Terraform error, a lost lease, a blocked approval policy, ...). |
+| `PRECONDITION_FAILED` | A safety check or precondition refused the job. |
+| `TIMED_OUT` | The job ran past its deadline, or waited for the lease past `queueTimeout`. |
+| `CANCELLED` | Cancelled by a user, or replaced by a newer plan in `coalesce` mode. |
+| `STALE` | Another apply changed the stack after this plan was made. |
+| `REJECTED` | An eligible approver rejected the plan, or the managed AI reviewers' verdicts left an obligation impossible to meet. |
+| `APPROVAL_EXPIRED` | The approval policy's or a stage's timeout passed. |
+| `CREDENTIALS_EXPIRED` | Lent credentials did not arrive in time, or expired before the apply could start. |
+| `NO_APPLICABLE_CHANGES` | Every change was excluded (see [Provisioners](/concepts/safety-checks#provisioners)). |
+
+A stack with `approval: "none"` and no credential slots arms its plans at once: `PLANNED` goes
+straight to `ARMED`.
+
+## The queue and the lease
+
+Each stack has a FIFO queue and a **lease**. Only the head of the queue may take the lease, and only
+the job holding it may change the stack. The lease expires at the job's hard deadline plus the backstop
+margin, so a dead runner cannot hold a stack forever.
+
+Plans are serialized by default. The stack's `plans` setting changes that:
+
+- `serialize` (default): plans take the lease like applies.
+- `parallel`: plans run outside the lease with `-lock=false`.
+- `coalesce`: a newer plan for the same commit replaces an older queued one, which ends `CANCELLED`.
+
+Applies always take the lease.
+
+## Staleness
+
+When an apply succeeds, every other pending plan of the stack becomes `STALE`, and its approvals
+stop counting (unless they carry over, see [Approvals](/concepts/approvals#carry-over)). An apply
+checks that its plan is current at submission and again when it takes the lease. Terraform's own
+stale-plan check stays as a second guard.
+
+## Timeouts
+
+A job's timeout is the least of the request's `--timeout`, the stack's `maxTimeout`, the executor's
+maximum and, for an apply with lent credentials, the credentials' remaining life less 5 minutes.
+
+Killing Terraform mid-apply can leave the state lock held, so the runner stops it in steps: an
+interrupt at the soft deadline (2 minutes before the end by default) lets Terraform finish in-flight
+operations, write state and release the lock; at the hard deadline the runner interrupts again and
+then kills it, and records whether the lock may still be held. The workflow's own timeout on the
+executor run and the lease's expiry are the backstops behind that.
+
+| Executor | Maximum runtime |
+|---|---|
+| ECS Fargate | no limit of its own |
+| AWS Lambda | 14 minutes (840 s): the function's 15 minutes less an exit grace |
+| Local (standalone) | its `maxTimeoutSec` setting |
+
+## Cancelling
+
+`seifert cancel <jobId>` (scope `job:cancel`) cancels a job. A job that does not hold the lease is
+cancelled at once. A running job is asked to stop: the runner takes its graceful-stop path (one
+interrupt to Terraform, then a hard stop after a grace), reports `CANCELLED`, and the lease is
+released.
+
+## Stacks that need attention
+
+If a runner may have died while holding the Terraform state lock (a hard timeout, or a lease that
+expired), the stack becomes `NEEDS_ATTENTION`. New applies are refused at submission and wait at the
+lease; plans still run. Someone with `stack:unlock` clears it with `seifert unlock <stack>` (or the
+dashboard's stack page): Seifert queues an `unlock` job at the head of the queue that runs
+`terraform force-unlock` with the lock ID the runner recorded (or, for an `s3` backend, the one the
+backend holds), and the stack is clear once it succeeds.
