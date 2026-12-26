@@ -123,15 +123,26 @@ function sourceOf(
 function awsBackends(settings: AwsRunnerSettings): RunnerBackends {
   const region = settings.SEIFERT_REGION;
   const credentials = (session: Session) => () => session.credentials();
+  const endpoint = emulatorEndpoint(settings);
   return {
     store: (session) =>
       dynamoStore(
-        { table: settings.SEIFERT_STORE_TABLE, region },
+        {
+          table: settings.SEIFERT_STORE_TABLE,
+          region,
+          ...(endpoint ? { endpoint } : {}),
+        },
         { credentials: credentials(session) },
       ),
     blob: (session) =>
       blobS3(
-        { bucket: settings.SEIFERT_BLOB_BUCKET, region },
+        {
+          bucket: settings.SEIFERT_BLOB_BUCKET,
+          region,
+          ...(endpoint
+            ? { endpoint: `${endpoint}/`, forcePathStyle: true }
+            : {}),
+        },
         { credentials: credentials(session) },
       ),
     vault: (session) =>
@@ -139,6 +150,7 @@ function awsBackends(settings: AwsRunnerSettings): RunnerBackends {
         {
           keyId: settings.SEIFERT_VAULT_KEY_ID,
           macKeyId: settings.SEIFERT_VAULT_MAC_KEY_ID,
+          ...(endpoint ? { endpoint } : {}),
         },
         { credentials: credentials(session) },
       ),
@@ -146,10 +158,20 @@ function awsBackends(settings: AwsRunnerSettings): RunnerBackends {
   };
 }
 
+/** `SEIFERT_AWS_ENDPOINT` without a trailing slash: an emulator every AWS call goes to. */
+function emulatorEndpoint(settings: AwsRunnerSettings): string | undefined {
+  return settings.SEIFERT_AWS_ENDPOINT?.replace(/\/+$/, "");
+}
+
 function awsSessions(
   settings: AwsRunnerSettings,
   environment: NodeJS.ProcessEnv,
 ): RunnerSessions {
+  const endpoint = emulatorEndpoint(settings);
+  const stsOf = (region: string) => ({
+    region,
+    ...(endpoint ? { endpoint } : {}),
+  });
   const tags = {
     "seifert:job": settings.SEIFERT_JOB_ID,
     "seifert:stack": settings.SEIFERT_STACK,
@@ -157,14 +179,14 @@ function awsSessions(
   };
   const sessionName = sessionNameOf(settings.SEIFERT_JOB_ID);
   const job = new AssumedRoleSession(
-    { region: settings.SEIFERT_REGION },
+    stsOf(settings.SEIFERT_REGION),
     baseSession(environment, settings.SEIFERT_REGION),
     { roleArn: settings.SEIFERT_JOB_ROLE_ARN, sessionName, tags },
   );
   return {
     job,
     target: ({ roleArn, region, sourceIdentityOf: requester }) => {
-      const sts = { region };
+      const sts = stsOf(region);
       const session = new AssumedRoleSession(sts, job, {
         roleArn,
         sessionName,
@@ -182,7 +204,7 @@ function awsSessions(
       region,
       sourceIdentityOf: approver,
     }) => {
-      const sts = { region };
+      const sts = stsOf(region);
       const parent = lentSession(credentials);
       if (mode === "assume" && !roleArn)
         throw new RunnerRefusal("an assume mode slot names its role");

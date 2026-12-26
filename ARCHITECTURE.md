@@ -979,7 +979,12 @@ exclusion, upload artifacts; or, for an apply: fetch, verify the plan hash, re-c
   `SEIFERT_LOCK_TIMEOUT_SEC` (300). Any other `SEIFERT_*` variable is refused. As a Lambda runtime (S9) the three
   per-run values come in each invocation's payload instead (the function's environment must not set them), and
   `SEIFERT_BASE_CREDENTIALS_FILE` is the runner's own handover between its two images (Lambda and ECS), never a
-  setting.
+  setting. `SEIFERT_AWS_ENDPOINT` (optional, an origin with no path or credentials) sends every AWS call of the aws
+  backends (STS, DynamoDB, S3 path-style, KMS) to an emulator instead; no platform sets it, only the opt-in
+  winterbaume test does.
+- **STS answers (`aws-signing`).** `AssumeRole` and `GetCallerIdentity` read STS's XML answer (errors by their
+  `<Code>`, as for S3), the format the SDKs read; a JSON answer is read too. (Until 2026-12-26 they asked for JSON
+  with `accept: application/json`, which winterbaume does not honour.)
 - **Inputs (S6b).** The runner reads only `JOB#<jobId>` and `RUN#<jobId>`, so the workflow copies onto the job what
   it needs (`JobRecord.run`: the stack's registry entry, an apply phase's plan record, the encrypted source token).
   Plan files go to `plans/<planId>/plan.bin` and `plan.json`, everything else to `jobs/<jobId>/<phase>-<name>`.
@@ -1277,8 +1282,14 @@ confirmed by the user on 2026-12-26, relayed with the S11b brief, see the decide
   runs the control plane over `store-dynamodb`, `blob-s3`, `source-s3` (versioned, pinned), `vault-kms` and
   `audit-s3` (Object Lock): two plans racing for one stack's lease, the gate, a human approval through the API, the
   apply and the audit export. The in-process orchestrator drives the `JobWorkflow` steps in place of Step Functions,
-  and the runner is the scripted one writing through the DynamoDB store (the real runner needs a job role and the
-  Lambda or ECS credential endpoints).
+  and the runner is the scripted one writing through the DynamoDB store. With `SEIFERT_TEST_RUNNER_IMAGE` (a runner
+  image built from the tree) the same file also runs the **real runner** in docker through `executor-local`, as ECS
+  would: the base credentials in the container's environment, the runner as PID 1 handing over to tini (no
+  `--init`, so the `/proc/<pid>/environ` check passes), `SEIFERT_AWS_ENDPOINT` at `host.docker.internal`. It pulls
+  the pinned archive from S3, assumes the job and target roles through winterbaume's STS, passes the caller
+  identity check (winterbaume's account), plans and applies with the image's Terraform, whose S3 backend writes
+  the state to winterbaume with the credentials the runner serves it; plan files, records and reports go through
+  the same DynamoDB table and blob bucket the control plane reads.
 As first built in S11a and still in force:
 
 - **Principals*.** `reviewers.<name>` in the deployment (a keyed slot like `executors`, at most 10, names by the

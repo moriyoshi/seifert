@@ -1776,3 +1776,27 @@ contracts and the integrated test, 49 of 50 (the #96 case); the integrated test 
 pinned at the bucket's version, the approver's decision armed the plan, the apply SUCCEEDED, the
 generation is 1 and the audit cursor advanced. The gate without the emulator: 1093 passed, 57 skipped; build and
 `pnpm install --frozen-lockfile --offline` exit 0.
+
+## 2026-12-26 — The real runner against winterbaume
+
+The runner's aws backends gained `SEIFERT_AWS_ENDPOINT` (an emulator origin for STS, DynamoDB, S3 path-style and
+KMS; no platform sets it). On macOS the runner cannot run with base credentials as a process (the handover's
+`/proc/<pid>/environ` check needs `/proc` and refuses without it, which is right), so the test runs the image in
+docker through `executor-local`, as ECS runs it: its spawn binding passes the two base credential variables by name
+(the executor passes `SEIFERT_*` settings only) and drops `--init` (with docker-init as PID 1 holding the
+credentials the check refuses, found in S9), so the runner is PID 1 and hands over to tini. winterbaume stays on
+loopback; the container reaches it as `host.docker.internal` (Colima).
+
+Found: winterbaume answers STS in XML whatever `accept` says, and `aws-signing`'s STS client asked for and accepted
+only JSON (`InvalidResponse`). Changed the client to STS's XML (`protocol: "s3"`, errors by `<Code>`), what the SDKs
+read; JSON is still accepted. This also takes the unverified `accept: application/json` path out of the real AWS
+flow. Not a winterbaume bug: XML is STS's default.
+
+Image `seifert-runner:wb` (local, arm64): the tini build context (locked provider sets) with the current bundle and
+Dockerfile. Verified: `SEIFERT_TEST_WINTERBAUME=http://127.0.0.1:4599 SEIFERT_TEST_RUNNER_IMAGE=seifert-runner:wb
+SEIFERT_TEST_DOCKER=/opt/homebrew/bin/docker DOCKER_CONFIG=<tmp> vitest run
+packages/platforms/aws/src/winterbaume.emulated.test.ts`: 2 of 2, three runs (about 3.4 s): the plan pulled the
+pinned archive version, the job and target roles were assumed through winterbaume's STS, the identity check passed,
+the plan reached AWAITING_APPROVAL with the runner's PLANNED report, the approval armed it, the apply SUCCEEDED and
+the stack's state object in winterbaume's S3 carries the output `from the real runner`. The gate: 1095 passed, 58
+skipped; `pnpm install --frozen-lockfile --offline` exits 0.

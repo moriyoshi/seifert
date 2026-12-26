@@ -212,6 +212,22 @@ describe("runner settings", () => {
     expect(parsed.issues.find((i) => i.path === "SEIFERT_*")?.message).toBe(
       "unknown settings SEIFERT_GENERATORS",
     );
+    // An emulator's origin only (the opt-in winterbaume test); no path, no credentials.
+    expect(
+      parseRunnerSettings({
+        ...valid,
+        SEIFERT_AWS_ENDPOINT: "http://host.docker.internal:4599",
+      }).ok,
+    ).toBe(true);
+    for (const bad of [
+      "http://host.docker.internal:4599/path",
+      "http://user:pw@127.0.0.1:4599",
+      "ftp://127.0.0.1:4599",
+    ])
+      expect(
+        parseRunnerSettings({ ...valid, SEIFERT_AWS_ENDPOINT: bad }).ok,
+        bad,
+      ).toBe(false);
     expect(parseRunnerSettings({ ...valid, SEIFERT_STACK: "Net" }).ok).toBe(
       false,
     );

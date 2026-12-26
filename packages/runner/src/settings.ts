@@ -80,6 +80,22 @@ export const awsRunnerSettingsSchema = z.strictObject({
   SEIFERT_BLOB_BUCKET: z.string().regex(/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/),
   SEIFERT_VAULT_KEY_ID: z.string().regex(KMS_ARN),
   SEIFERT_VAULT_MAC_KEY_ID: z.string().regex(KMS_ARN),
+  /**
+   * An AWS emulator's origin (winterbaume in the opt-in integration test): STS, DynamoDB, S3
+   * (path-style) and KMS are all asked there instead of AWS. No platform sets it.
+   */
+  SEIFERT_AWS_ENDPOINT: z
+    .url()
+    .refine((value) => {
+      const url = new URL(value);
+      return (
+        ["http:", "https:"].includes(url.protocol) &&
+        url.origin === value.replace(/\/$/, "") &&
+        !url.username &&
+        !url.password
+      );
+    }, "must be an origin (scheme, host and port) with no path or credentials")
+    .optional(),
 });
 
 /**

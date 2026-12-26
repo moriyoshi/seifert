@@ -44,6 +44,7 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
+    "@moriyoshi/seifert-executor-local": "workspace:*",
     "@moriyoshi/seifert-infra-gen": "workspace:*",
     "@moriyoshi/seifert-orchestrator-inprocess": "workspace:*",
     "@moriyoshi/seifert-testing": "workspace:*"

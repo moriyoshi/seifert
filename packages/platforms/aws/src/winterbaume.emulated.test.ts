@@ -1,15 +1,20 @@
+import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
+import { gzipSync } from "node:zlib";
 import { create as auditS3 } from "@moriyoshi/seifert-audit-s3";
 import { create as s3Blob } from "@moriyoshi/seifert-blob-s3";
 import {
   AuditExporter,
+  type Executor,
   JobWorkflow,
   type Orchestrator,
   parseAuthSettings,
   randomIds,
   Scheduler,
+  type Store,
   systemClock,
 } from "@moriyoshi/seifert-core";
+import { create as localExecutor } from "@moriyoshi/seifert-executor-local";
 import { createApiApp, createAuthenticator } from "@moriyoshi/seifert-http";
 import { create as inProcessOrchestrator } from "@moriyoshi/seifert-orchestrator-inprocess";
 import { create as s3Source } from "@moriyoshi/seifert-source-s3";
@@ -18,6 +23,7 @@ import {
   createBucket,
   createKmsKey,
   createTable,
+  getObject,
   putObject,
   registryOf,
   reportingRunner,
@@ -43,6 +49,16 @@ import { describe, expect, it } from "vitest";
  */
 const endpoint = winterbaumeEndpoint(process.env.SEIFERT_TEST_WINTERBAUME);
 const ISSUER = "http://127.0.0.1/seifert-winterbaume-test";
+/**
+ * Also opt-in: `SEIFERT_TEST_RUNNER_IMAGE` (a runner image built from this tree, e.g. by
+ * `seifert build` and `docker build`) runs the real runner in docker against the same emulator;
+ * `SEIFERT_TEST_DOCKER` names the docker CLI (`/usr/bin/docker` by default) and `DOCKER_CONFIG`
+ * is passed on to it.
+ */
+const RUNNER_IMAGE = process.env.SEIFERT_TEST_RUNNER_IMAGE;
+const DOCKER = process.env.SEIFERT_TEST_DOCKER ?? "/usr/bin/docker";
+/** winterbaume's account: the runner checks the target role's caller identity against it. */
+const EMULATOR_ACCOUNT = "123456789012";
 
 /** The table shape, read from the HCL module so the test cannot drift from what Terraform makes. */
 async function tableShape(): Promise<Record<string, unknown>> {
@@ -107,7 +123,44 @@ async function issuerKey() {
   };
 }
 
-async function world() {
+/** A one-file-at-a-time ustar archive, gzipped (what a stack's source object holds). */
+function tarGz(files: Record<string, string>): Uint8Array {
+  const blocks: Buffer[] = [];
+  for (const [name, text] of Object.entries(files)) {
+    const body = Buffer.from(text, "utf8");
+    const header = Buffer.alloc(512);
+    header.write(name, 0, 100);
+    header.write("0000644\0", 100);
+    header.write("0000000\0", 108);
+    header.write("0000000\0", 116);
+    header.write(`${body.length.toString(8).padStart(11, "0")}\0`, 124);
+    header.write("00000000000\0", 136);
+    header.write("        ", 148);
+    header.write("0", 156);
+    header.write("ustar\0", 257);
+    header.write("00", 263);
+    let sum = 0;
+    for (const byte of header) sum += byte;
+    header.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148);
+    blocks.push(header, body, Buffer.alloc((512 - (body.length % 512)) % 512));
+  }
+  blocks.push(Buffer.alloc(1024));
+  return new Uint8Array(gzipSync(Buffer.concat(blocks)));
+}
+
+interface WorldOptions {
+  /** The stack's source archive, given the bucket its state goes to. */
+  archive?: (stateBucket: string) => Uint8Array;
+  /** The executor, given what the real runner's settings need; the scripted runner otherwise. */
+  executor?: (context: {
+    store: Store;
+    settings: Record<string, string>;
+  }) => Executor;
+  /** The stack's target account (winterbaume's own for a real runner's identity check). */
+  accountId?: string;
+}
+
+async function world(options: WorldOptions = {}) {
   const e = endpoint as string;
   const aws = { credentials: winterbaumeCredentials };
   const table = uniqueName("seifert-store");
@@ -118,12 +171,15 @@ async function world() {
   await createBucket(e, blobBucket, { versioned: true });
   await createBucket(e, sourceBucket, { versioned: true });
   await createBucket(e, auditBucket, { objectLock: true });
+  const stateBucket = uniqueName("seifert-state");
+  await createBucket(e, stateBucket, { versioned: true });
   const archiveKey = "stacks/net/stack.tar.gz";
   const pinned = (await putObject(
     e,
     sourceBucket,
     archiveKey,
-    new Uint8Array([0x1f, 0x8b, 8, 0, 1, 2, 3]),
+    options.archive?.(stateBucket) ??
+      new Uint8Array([0x1f, 0x8b, 8, 0, 1, 2, 3]),
   )) as string;
   const store = dynamoStore(
     { table, region: WINTERBAUME_REGION, endpoint: e },
@@ -138,14 +194,9 @@ async function world() {
     },
     aws,
   );
-  const vault = kmsVault(
-    {
-      keyId: await createKmsKey(e, "SYMMETRIC_DEFAULT"),
-      macKeyId: await createKmsKey(e, "HMAC_256"),
-      endpoint: e,
-    },
-    aws,
-  );
+  const keyId = await createKmsKey(e, "SYMMETRIC_DEFAULT");
+  const macKeyId = await createKmsKey(e, "HMAC_256");
+  const vault = kmsVault({ keyId, macKeyId, endpoint: e }, aws);
   const sources = {
     s3: s3Source(
       {
@@ -160,6 +211,18 @@ async function world() {
   const registry = registryOf({
     net: stackEntry({
       source: { type: "s3", bucket: sourceBucket, key: archiveKey },
+      ...(options.accountId
+        ? {
+            target: {
+              accountId: options.accountId,
+              region: WINTERBAUME_REGION,
+              roleArn: `arn:aws:iam::${options.accountId}:role/seifert-target`,
+            },
+            planAccess: {
+              roleArn: `arn:aws:iam::${options.accountId}:role/seifert-plan`,
+            },
+          }
+        : {}),
       approval: {
         timeout: "1h",
         stages: [
@@ -182,10 +245,35 @@ async function world() {
     sources,
     credentialSlots: () => [],
   });
-  const executor = new ScriptedExecutor(
-    (jobId) => store.runnerJournal(jobId),
-    reportingRunner(),
-  );
+  // The real runner reaches the emulator from its container (`SEIFERT_AWS_ENDPOINT`).
+  const fromRunner = e.replace("127.0.0.1", "host.docker.internal");
+  const executor =
+    options.executor?.({
+      store,
+      settings: {
+        SEIFERT_REGION: WINTERBAUME_REGION,
+        SEIFERT_AWS_ENDPOINT: fromRunner,
+        SEIFERT_JOB_ROLE_ARN: `arn:aws:iam::${options.accountId ?? "123456789012"}:role/seifert-job`,
+        SEIFERT_STORE_TABLE: table,
+        SEIFERT_BLOB_BUCKET: blobBucket,
+        SEIFERT_VAULT_KEY_ID: keyId,
+        SEIFERT_VAULT_MAC_KEY_ID: macKeyId,
+        SEIFERT_SOURCES: JSON.stringify({
+          s3: {
+            adapter: "source-s3",
+            config: {
+              endpoint: fromRunner,
+              forcePathStyle: true,
+              locations: [{ bucket: sourceBucket, prefix: "stacks/" }],
+            },
+          },
+        }),
+      },
+    }) ??
+    new ScriptedExecutor(
+      (jobId) => store.runnerJournal(jobId),
+      reportingRunner(),
+    );
   const engine: { current?: Orchestrator } = {};
   const workflow = new JobWorkflow({
     store,
@@ -281,7 +369,7 @@ async function world() {
     // biome-ignore lint/suspicious/noExplicitAny: test answers are read loosely.
     return { status: response.status, body: (await response.json()) as any };
   };
-  return { store, call, key, pinned, executor };
+  return { store, call, key, pinned, executor, stateBucket };
 }
 
 describe.skipIf(!endpoint)(
@@ -354,5 +442,169 @@ describe.skipIf(!endpoint)(
       expect(state?.generation).toBe(1);
       expect(state?.auditCursor).toBeDefined();
     }, 120_000);
+  },
+);
+
+/**
+ * The executor-local docker mode as ECS would run the image: the base credentials as the
+ * container's environment (the executor passes `SEIFERT_*` settings only, so the spawn adds the
+ * two by name) and the runner as PID 1, without `--init`, so its handover makes tini PID 1 and
+ * the `/proc/<pid>/environ` check passes as on Fargate.
+ */
+function dockerExecutor(
+  settings: Record<string, string>,
+  lines: string[],
+): Executor {
+  const credentials = winterbaumeCredentials();
+  return localExecutor(
+    {
+      mode: "docker",
+      docker: DOCKER,
+      image: RUNNER_IMAGE as string,
+      maxTimeoutSec: 3600,
+      settings,
+      addHosts: ["host.docker.internal:host-gateway"],
+      killGraceMs: 10_000,
+    },
+    {
+      spawn: (command, args, options) => {
+        const image = args.at(-1) as string;
+        return spawn(
+          command,
+          [
+            ...args.slice(0, -1).filter((arg) => arg !== "--init"),
+            "-e",
+            "AWS_ACCESS_KEY_ID",
+            "-e",
+            "AWS_SECRET_ACCESS_KEY",
+            image,
+          ],
+          {
+            env: {
+              ...options.env,
+              AWS_ACCESS_KEY_ID: credentials.accessKeyId,
+              AWS_SECRET_ACCESS_KEY: credentials.secretAccessKey,
+              ...(process.env.DOCKER_CONFIG
+                ? { DOCKER_CONFIG: process.env.DOCKER_CONFIG }
+                : {}),
+            },
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
+      },
+      output: (jobId, line) => lines.push(`${jobId}: ${line}`),
+    },
+  );
+}
+
+describe.skipIf(!endpoint || !RUNNER_IMAGE)(
+  "the real runner against winterbaume",
+  () => {
+    it("pulls the pinned archive, plans and applies with Terraform, its state in the emulator's S3", async () => {
+      const lines: string[] = [];
+      const fromRunner = (endpoint as string).replace(
+        "127.0.0.1",
+        "host.docker.internal",
+      );
+      const { call, key, pinned, stateBucket } = await world({
+        accountId: EMULATOR_ACCOUNT,
+        executor: ({ settings }) => dockerExecutor(settings, lines),
+        archive: (bucket) =>
+          tarGz({
+            "main.tf": `terraform {
+  backend "s3" {
+    bucket                      = "${bucket}"
+    key                         = "net/terraform.tfstate"
+    region                      = "${WINTERBAUME_REGION}"
+    endpoints                   = { s3 = "${fromRunner}" }
+    use_path_style              = true
+    use_lockfile                = true
+    skip_credentials_validation = true
+    skip_requesting_account_id  = true
+    skip_region_validation      = true
+  }
+}
+resource "terraform_data" "demo" {
+  input = "from the real runner"
+}
+output "message" {
+  value = terraform_data.demo.output
+}
+`,
+            ".terraform.lock.hcl":
+              "# No providers to lock: terraform_data is built in.\n",
+          }),
+      });
+      const ci = await key.token("ci");
+      const alice = await key.token("alice", { actor_type: "human" });
+      const until = async (jobId: string, statuses: string[]) => {
+        const end = Date.now() + 240_000;
+        for (;;) {
+          const shown = await call("GET", `/v1/jobs/${jobId}`, ci);
+          if (statuses.includes(shown.body.job?.status)) return shown.body;
+          if (Date.now() > end)
+            throw new Error(
+              `job ${jobId} stuck: ${JSON.stringify(shown.body)}\n${lines.join("\n")}`,
+            );
+          await new Promise((resolve) => setTimeout(resolve, 250));
+        }
+      };
+      const plan = await call("POST", "/v1/stacks/net/jobs", ci, {
+        kind: "plan",
+      });
+      expect(plan.status, JSON.stringify(plan.body)).toBe(201);
+      const gated = await until(plan.body.job.id, [
+        "AWAITING_APPROVAL",
+        "FAILED",
+        "PRECONDITION_FAILED",
+        "TIMED_OUT",
+      ]);
+      expect(
+        gated.job.status,
+        `${JSON.stringify(gated)}\n${lines.join("\n")}`,
+      ).toBe("AWAITING_APPROVAL");
+      expect(gated.job.source).toMatchObject({ versionId: pinned });
+      expect(gated.runner.reports.plan?.status).toBe("PLANNED");
+      const planId = gated.job.planId as string;
+      const shown = await call("GET", `/v1/plans/${planId}/approval`, alice);
+      const approved = await call(
+        "POST",
+        `/v1/plans/${planId}/decisions`,
+        alice,
+        {
+          decision: "approve",
+          obligations: ["owners"],
+          planSha256: shown.body.plan.sha256,
+          fingerprints: {
+            owners: shown.body.plan.obligationFingerprints.owners ?? null,
+          },
+        },
+      );
+      expect(approved.status, JSON.stringify(approved.body)).toBe(201);
+      await until(plan.body.job.id, ["ARMED"]);
+      const apply = await call("POST", "/v1/stacks/net/jobs", ci, {
+        kind: "apply",
+        planId,
+      });
+      expect(apply.status, JSON.stringify(apply.body)).toBe(201);
+      const applied = await until(apply.body.job.id, [
+        "SUCCEEDED",
+        "FAILED",
+        "TIMED_OUT",
+      ]);
+      expect(
+        applied.job.status,
+        `${JSON.stringify(applied)}\n${lines.join("\n")}`,
+      ).toBe("SUCCEEDED");
+      // Terraform wrote the state through the S3 backend, with the credentials the runner served.
+      const state = JSON.parse(
+        (await getObject(
+          endpoint as string,
+          stateBucket,
+          "net/terraform.tfstate",
+        )) as string,
+      );
+      expect(state.outputs.message.value).toBe("from the real runner");
+    }, 600_000);
   },
 );
