@@ -37,7 +37,8 @@ seifert build --deployment <file> --registry <file> --out <dir> [--lock-provider
 Writes the control plane's Lambda bundles (`<out>/functions/<id>.zip`; the dashboard's carries the
 built SPA) and the runner image context (the Dockerfile, the runner bundle and one provider set per
 allowed provider). `--lock-providers <terraform>` locks each provider set for `linux_amd64` and
-`linux_arm64` with that Terraform binary.
+`linux_arm64` with that Terraform binary. Only the aws platform has bundles to build: on a standalone
+deployment it fails, use `seifert standalone serve` instead.
 
 ### `seifert infra generate`
 
@@ -139,7 +140,7 @@ Submits a plan job (`plan:create`) and prints it; `job.planId` is the plan's ID.
 | `--ref <ref>` | GitHub sources: a fully qualified ref (`refs/heads/<branch>`, `refs/tags/<tag>`). |
 | `--sha <sha>` | GitHub sources: a commit that is the ref's head or an ancestor of it. |
 | `--version-id <id>` | S3 sources: the archive's version (the current one by default). |
-| `--var name=json` | A declared variable, its value as JSON (`--var count=3`, `--var message='"hi"'`). |
+| `--var name=json` | A declared variable, its value as JSON (`--var count=3`, `--var message='"hi"'`); a value that is not JSON is sent as a plain string (`--var message=hi`). |
 | `--timeout <duration>` | Ask for a shorter timeout than the stack's `maxTimeout`. |
 | `--carry-over-from <planId>` | Carry eligible approvals over from an earlier plan of the stack. |
 | `--tag key=value` | A job tag (at most 16), for example a change ticket. |

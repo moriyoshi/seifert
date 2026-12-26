@@ -75,6 +75,15 @@ A stack's audit trail, in pages: who did what (submissions, decisions, cancellat
 unlocks, credential supplies) and when. It names principals by canonical ID and never shows their raw
 claims.
 
+## Development chat room (standalone only)
+
+With `dashboard: { chat: true }` (the standalone example sets it), the development proxy also serves
+a chat room at `/_dev/chat`; `seifert standalone serve` prints its address. Seifert posts there when a
+stage opens (with **Approve** and **Reject** buttons), when a decision is recorded and when a job
+ends, and you can type `approve`, `reject`, `withdraw`, `status` and `help`. It makes no decisions of
+its own: they go to the dashboard's API as the signed-in user, under the same rules. See the
+[quickstart](/quickstart).
+
 ## Security notes
 
 - Approve, reject, unlock and cancel need a recent sign-in (15 minutes by default); withdrawing does

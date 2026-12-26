@@ -59,14 +59,14 @@ An **obligation** is one approval requirement. It has:
 - `require`: the quorum (below).
 - `carryOver` (true by default), `rejectPolicy` (`end` by default, or `count`) and `minWait`.
 
-A policy has at most 10 stages and 32 obligations.
+A policy has at most 10 stages, each with at most 32 obligations.
 
 ## Quorum
 
 A `require` node either counts approvals or combines children:
 
 - Counts: `human`, `ai` and `any` (1 to 20 each); all the counts given must hold.
-- `all_of` / `any_of`: up to 10 children, up to 3 levels deep.
+- `all_of` / `any_of`: up to 10 children, nested at most 3 levels below the top node.
 - `grants`: claim conditions an approver must match (optionally of one `issuer`), on top of the
   `plan:approve` scope from their own grants. They are ANDed down the tree.
 - `distinctBy`: a claim path the approvers must differ in (an approver without the claim does not

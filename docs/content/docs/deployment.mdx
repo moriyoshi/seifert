@@ -89,16 +89,17 @@ Anything else in a slot is refused at that slot's path. AWS CodeBuild is not sup
 
 `standalonePlatform` from `@moriyoshi/seifert-platform-standalone` runs one Node process with the API
 on a loopback port, the in-process workflow, the runner as a child process (`localExecutor` with
-`mode: "process"`) or as `docker run` of the runner image (`mode: "docker"`), an S3-compatible archive
-server and a Terraform `http` state backend.
+`mode: "process"`), an S3-compatible archive server and a Terraform `http` state backend. A
+`mode: "docker"` (`docker run` of the runner image) exists but does not work end to end yet: the
+archive and state servers listen on loopback only, which a container cannot reach.
 
 | `platform.config` | Meaning |
 |---|---|
 | `roles` | Must include `api`, `steps` and `runner`; add `dashboard` to serve the dashboard. `reviewer` is refused. |
 | `stateDirectory` | An absolute path for the store, blobs, the vault key file, archives, state and run scratch. |
 | `port` | The API's loopback port (8080 by default). |
-| `servicesPort` | The archive and state server's loopback port. |
-| `dashboard` | `{ port, devUsers }`: the dashboard's loopback port (8081 by default) and, with `proxyAuth.preset: "dev"`, the users the development proxy signs in and the claims it asserts for each. |
+| `servicesPort` | The archive and state server's loopback port (0 by default: any free port; the example pins 8082 so a stack's backend can name it). |
+| `dashboard` | `{ port, devUsers, chat }`: the dashboard's loopback port (8081 by default); with `proxyAuth.preset: "dev"`, the users the development proxy signs in and the claims it asserts for each; and `chat: true` for a development chat room at `/_dev/chat` (Seifert's events as messages, approve and reject from there through the dashboard's API), which needs `devUsers` and `localEventsNotifier()`. |
 | `sts` | `{ endpoint }`: an STS-compatible endpoint for validating lent credentials; without it credential supplies are refused. |
 
 `localVault({ secret: env("SEIFERT_VAULT_KEY") })` reads its master secret (at least 32 bytes,
@@ -132,9 +133,10 @@ with `seifert standalone serve`.
 | `dashboard.alb` | `listenerArn` (an existing HTTPS listener), `host`, `priority` and `auth`: `{ oidc: {...} }` with `clientSecretVariable` naming a sensitive variable, `{ cognito: {...} }`, or `"forward-only"` (for AWS Verified Access in front of an internal ALB you create). |
 | `apiThrottle` | The HTTP API's default route throttle (`burst`, `rate`). |
 
-Roles in the stack registry must sit at the path `/seifert/<deployment>/` in the stack's
-`target.accountId`; each target account installs the `target-roles` module, which creates the plan
-role, the target role and the slot roles there.
+The plan and target roles in the stack registry must sit at the path `/seifert/<deployment>/` in
+the stack's `target.accountId`, and a slot's `planRoleArn` at the same path in the slot's account.
+Slot roles (an `assume` slot's `roleArn`) sit at `/seifert-slots/<deployment>/` and may not sit
+under `/seifert/`. Each target account installs the `target-roles` module, which creates these roles.
 
 <Callout type="warn" title="Not yet verified on AWS">
 The aws platform has been tested against the AWS documentation, unit tests and emulators, but it has

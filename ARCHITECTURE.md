@@ -836,7 +836,8 @@ Preconditions come from the stack config. A request may only tighten them; the m
 - The caller identity of the plan or target role is in the stack's account and region.
 - The source SHA matches the job (and the token's `sha` claim when required); the ref is allowed.
 - `.terraform.lock.hcl` is present. Every provider in it is on the allow-list, within its version range.
-- A remote backend is configured (local state is refused: executors are ephemeral). The stack is not `NEEDS_ATTENTION`.
+- A remote backend is configured (local state is refused: executors are ephemeral). (`NEEDS_ATTENTION` is the
+  scheduler's: applies to such a stack are refused at submission and wait at the lease; plans still run.)
 - Optional change windows (below) and required job tags. **Decided in S7:** a request may set `tags` (at most 16,
   keys `^[a-z][a-z0-9_.-]{0,63}$`, values 1 to 256 printable characters; a change ticket, say), which the job and
   its submission's audit event record; every key in the stack's (and the request's) `preconditions.requiredJobTags`

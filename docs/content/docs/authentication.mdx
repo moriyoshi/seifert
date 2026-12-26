@@ -53,7 +53,8 @@ issuers: [
 ```
 
 The preset trusts `https://token.actions.githubusercontent.com` with RS256, derives the canonical ID
-`gha:repo/<repository_id>`, and makes every token a `workload`. Match grants on immutable claims
+`gha:repo/<repository_id>`, and makes every token a `workload` by default (its `actors` rule; an
+explicit `actors` setting replaces it). Match grants on immutable claims
 (`repository_id`, `repository_owner_id`), not on names that can be renamed and taken over. See
 [Using it from GitHub Actions](/github-actions).
 
@@ -93,8 +94,8 @@ another.
   colon (`gha:repo/`), and may not be `email:` or `reviewer:`.
 
 Defaults: `github-actions` `gha:repo/<repository_id>`, `gitlab` `gitlab:project/<project_id>`, and the
-email rule for the `google-iap`, `cloudflare-access` and `pomerium` proxies. Every other source must
-configure one. A missing claim is a 401; nothing falls back to `sub`. Derive the same canonical ID for a person in every source (for
+email rule for the `google-iap`, `cloudflare-access` and `pomerium` proxies and the standalone `dev`
+proxy. Every other source must configure one. A missing claim is a 401; nothing falls back to `sub`. Derive the same canonical ID for a person in every source (for
 example by verified email), so separation of duties, which compares canonical IDs, holds across the CLI
 and the dashboard.
 
@@ -145,7 +146,7 @@ dashboard verifies the assertion itself, so nothing is reachable without passing
 | `aws-verified-access` | AWS Verified Access in front of an internal ALB (`dashboard.alb.auth: "forward-only"`). Not yet verified against a real instance. |
 | `google-iap`, `cloudflare-access`, `pomerium` | Their proxies, with the email rule as the canonical ID. |
 | `generic` | Any proxy: configure the header, keys, issuer and audience. |
-| `dev` | The standalone platform's development proxy only (`/_dev/login?user=<name>`); the aws platform refuses it. |
+| `dev` | The standalone platform's development proxy only (`/_dev/login?user=<name>`), with the email rule as the canonical ID; the aws platform refuses it. |
 
 The aws example:
 

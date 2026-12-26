@@ -43,8 +43,9 @@ Terminal statuses:
 | `CREDENTIALS_EXPIRED` | Lent credentials did not arrive in time, or expired before the apply could start. |
 | `NO_APPLICABLE_CHANGES` | Every change was excluded (see [Provisioners](/concepts/safety-checks#provisioners)). |
 
-A stack with `approval: "none"` and no credential slots arms its plans at once: `PLANNED` goes
-straight to `ARMED`.
+A stack with `approval: "none"` and no credential slots arms its plans at once: the job passes
+through `AWAITING_CREDENTIALS` without waiting and ends up `ARMED` (a poller may briefly see the
+step in between).
 
 ## The queue and the lease
 
@@ -62,8 +63,10 @@ Applies always take the lease.
 
 ## Staleness
 
-When an apply succeeds, every other pending plan of the stack becomes `STALE`, and its approvals
-stop counting (unless they carry over, see [Approvals](/concepts/approvals#carry-over)). An apply
+When an apply succeeds, every other pending plan of the stack becomes `STALE` at once for every
+purpose: it takes no further decision, credentials or apply. A plan job waiting at its approval gate
+shows the `STALE` status when its gate next runs (its next decision or wake, at most 6 hours later).
+Its approvals stop counting (unless they carry over, see [Approvals](/concepts/approvals#carry-over)). An apply
 checks that its plan is current at submission and again when it takes the lease. Terraform's own
 stale-plan check stays as a second guard.
 
@@ -80,7 +83,7 @@ executor run and the lease's expiry are the backstops behind that.
 
 | Executor | Maximum runtime |
 |---|---|
-| ECS Fargate | no limit of its own |
+| ECS Fargate | its `maxTimeoutSec` setting (24 hours by default, at most 7 days) |
 | AWS Lambda | 14 minutes (840 s): the function's 15 minutes less an exit grace |
 | Local (standalone) | its `maxTimeoutSec` setting |
 

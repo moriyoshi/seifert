@@ -39,7 +39,7 @@ principal with a canonical ID, which is what job records, decisions and the audi
 | **api** | Verifies tokens, authorizes the request against the registry, pins the source, writes the job and starts its workflow. It never runs Terraform. |
 | **Workflow** (Step Functions on AWS, in-process locally) | Owns each job's lifecycle: queueing, the stack lease, the executor run with its timeout, the approval gate, and releasing the lease on every exit path. |
 | **runner** | One program (and container image) that executors start. It loads its job, fetches the pinned source, runs the checks and Terraform, writes progress and artifacts, and exits. |
-| **Executors** | Where the runner runs: ECS Fargate or AWS Lambda on AWS, a local child process (or `docker run`) on the standalone platform. |
+| **Executors** | Where the runner runs: ECS Fargate or AWS Lambda on AWS, a local child process on the standalone platform. |
 | **dashboard** | The human interface, behind an identity-aware proxy: stacks, queues, jobs, plans with their approvals, credential slots and the audit trail. |
 
 Seifert is built as ports and adapters. One typed **deployment configuration** says which adapters a

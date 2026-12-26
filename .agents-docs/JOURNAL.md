@@ -1858,3 +1858,17 @@ emulator), then the apply with the AWS provider taking them from the slot's IMDS
 winterbaume v0.2.12: its STS mints access key IDs with lowercase letters (six of six, e.g. `ASIAlZeMDQ9TiGZgQFmx`),
 and the API rightly refuses anything but `^ASIA[A-Z0-9]{12,124}$` (400 at `credentials.accessKeyId`). Not loosened.
 A report is drafted for winterbaume; the case stays and fails there until it is fixed. The other three cases pass.
+
+## 2026-12-27 — User docs fact-checked against the code
+
+A subagent checked every docs page but the quickstart against the code (no edits); the main fixes, each verified
+in code before editing: obligations are at most 32 per stage, not per policy; ECS has `maxTimeoutSec` (24 h by
+default, at most 7 days); a refused apply is 409 `conflict` (the scheduler's `plan-not-approved` is internal); plan
+and target roles at `/seifert/<deployment>/`, slot roles at `/seifert-slots/<deployment>/`; `dashboard.chat`
+documented on the deployment and dashboard pages; the `dev` proxy defaults to the email canonical ID; an
+`approval: none` plan passes through AWAITING_CREDENTIALS; `NEEDS_ATTENTION` is the scheduler's, not a runner check
+(ARCHITECTURE.md had the same slip); the standalone docker mode marked as not working end to end; CI tokens are
+workloads by default (an explicit `actors` replaces the rule); also the 3-level nesting, `servicesPort`'s default,
+`seifert build` on standalone, `--var` with a plain string, staleness timing, verdict keys of a hosted reviewer, and
+a withdrawal deleting only the withdrawer's credentials. Left out: the deployment page does not list `protection`,
+`backend` and `requirements`. Pages already matched the recent changes it was asked about.

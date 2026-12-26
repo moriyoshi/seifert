@@ -16,7 +16,8 @@ no approval can override it.
 - `.terraform.lock.hcl` is present, and every provider in it is on the allow-list within its version
   range.
 - A remote backend is configured: local state is refused, because executors are ephemeral.
-- The stack is not `NEEDS_ATTENTION`; change windows and required job tags hold.
+- Change windows and required job tags hold. (Applies to a `NEEDS_ATTENTION` stack are refused at
+  submission and wait at the lease, before any runner starts; see [Jobs](/concepts/jobs).)
 
 **`init`** runs with `-lockfile=readonly` and installs providers only from the filesystem mirror in the
 runner image, never directly from a registry. The selected providers are checked against the

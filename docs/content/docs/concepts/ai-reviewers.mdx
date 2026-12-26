@@ -41,7 +41,7 @@ Two adapters reach a reviewer:
    the deployment's `signer`, whose public keys the API serves at `GET /v1/keys`) or `hmac` (a key
    shared with the reviewer).
 3. The reviewer delivers a **signed verdict** to the API within `timeoutSec` (5 to 3600 seconds,
-   3600 by default), signed with one of the keys in its `verdictKeys`. A verdict is
+   3600 by default), signed with one of its verdict keys (`verdictKeys`, or the KMS key of a hosted reference reviewer). A verdict is
    `{ decision: approve | reject | abstain, risk, rationale, findings[] }`.
 4. A reviewer that never answers is recorded as `abstain` (`no-verdict`) after its deadline. A verdict
    that is unsigned, signed by another key, for another plan, late or out of schema is also recorded as

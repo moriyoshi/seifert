@@ -39,7 +39,7 @@ it with that issuer's grants.
    `repoId`), and the stack may set `requireSourceShaClaim: true`, so an apply is accepted only from a
    workflow running on the commit that was planned.
 
-Tokens from GitHub Actions are always `workload` principals (canonical ID `gha:repo/<repository_id>`).
+Tokens from GitHub Actions are `workload` principals by default (the preset's `actors` rule; canonical ID `gha:repo/<repository_id>`).
 A workflow can plan and apply, but it never counts as an approver: approvals come from people (and
 AI reviewers) through the dashboard or the CLI.
 
@@ -172,6 +172,6 @@ jobs:
 - With `requireSourceShaClaim`, the token's `sha` claim (the commit the workflow runs on) must equal
   the plan's commit. Dispatch the apply workflow on that commit: if `main` has moved on since the plan,
   the apply is refused, and you plan again.
-- An apply of a plan that is not armed, or whose approvals have expired, is refused
-  (`plan-not-approved`).
+- An apply of a plan that is not armed, or whose approvals have expired, is refused with 409
+  `conflict` (the message says the plan is not armed, or that its approvals no longer hold).
 - Poll `seifert status` on the apply job as for the plan; it ends `SUCCEEDED` or with a failure status.
