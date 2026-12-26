@@ -45,6 +45,7 @@
   },
   "devDependencies": {
     "@moriyoshi/seifert-infra-gen": "workspace:*",
+    "@moriyoshi/seifert-orchestrator-inprocess": "workspace:*",
     "@moriyoshi/seifert-testing": "workspace:*"
   }
 }

@@ -28,6 +28,11 @@
   asynchronous payload limit (assumed 256 KB); KMS signing of review requests by the steps role (`signer steps
   sign`); the HTTP API passing a verdict POST without an Authorization header to the api function; `SEIFERT_API_URL`
   from a real HTTP API.
+- winterbaume (v0.2.12): `HeadObject` omits `x-amz-meta-*` (filed as moriyoshi/winterbaume#96), so one Blob contract
+  case fails there; re-run `contract.emulated.test.ts` of `blob-s3` once it is fixed. Later on winterbaume: the real
+  runner (an endpoint override and a credential source the emulator can serve), `notifier-eventbridge`'s contract
+  (needs a rule and a target to read deliveries back), Step Functions once its executions run, container image
+  Lambda functions.
 - Later: multipart uploads in `blob-s3` for objects over one `PutObject` (`maxObjectBytes`, 256 MiB by default);
   KMS throttling (`ThrottlingException`) is not in `aws-signing`'s retry codes for `kms` and `ecs`.
 - Later (S10): directory resolver adapters (Google Directory, Okta, Entra Graph, with a short cache) once the IdP is

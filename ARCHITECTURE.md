@@ -1271,6 +1271,14 @@ confirmed by the user on 2026-12-26, relayed with the S11b brief, see the decide
   of a real Node function that verified the request and the bundle digest, signed a verdict with its Ed25519 key and
   POSTed it to the callback (the host's loopback, with `--lambda-network`), and `reviewer-http`'s HMAC key read with
   `GetSecretValue`. Not covered there: Step Functions (executions do not run), the deployed api and steps functions.
+- **The aws adapters integrated on winterbaume** (opt-in, the same `SEIFERT_TEST_WINTERBAUME`): the Blob, Source,
+  Vault and AuditArchive contracts run against its S3 and KMS (`packages/adapters/<adapter>/src/contract.emulated.test.ts`;
+  the Store contract has its own `SEIFERT_DYNAMO_EMULATOR`), and `packages/platforms/aws/src/winterbaume.emulated.test.ts`
+  runs the control plane over `store-dynamodb`, `blob-s3`, `source-s3` (versioned, pinned), `vault-kms` and
+  `audit-s3` (Object Lock): two plans racing for one stack's lease, the gate, a human approval through the API, the
+  apply and the audit export. The in-process orchestrator drives the `JobWorkflow` steps in place of Step Functions,
+  and the runner is the scripted one writing through the DynamoDB store (the real runner needs a job role and the
+  Lambda or ECS credential endpoints).
 As first built in S11a and still in force:
 
 - **Principals*.** `reviewers.<name>` in the deployment (a keyed slot like `executors`, at most 10, names by the

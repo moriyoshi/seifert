@@ -1754,3 +1754,25 @@ aws platform refuses the issuer.
 Verified the whole loop with real Terraform and no test harness: `standalone serve`, the archive in place, a `ci`
 token, `seifert plan demo` to AWAITING_APPROVAL, alice's Approve in the dashboard (headless Chrome) to ARMED,
 `seifert apply` to SUCCEEDED, the output in the http backend's state. The gate: 1093 passed, 36 skipped.
+
+## 2026-12-26 — The aws adapters integrated against winterbaume
+
+The user chose the first of three levels: the aws adapters against winterbaume with the in-process orchestrator
+(Step Functions executions do not progress on winterbaume v0.2.12, IAM is not enforced, KMS `Sign` gives no ECDSA
+signature). Added `packages/testing/src/winterbaume.ts` (bucket, KMS key and table setup through `aws-signing`; the
+endpoint must be a loopback origin), emulated contract runs for `blob-s3`, `source-s3`, `vault-kms` and `audit-s3`,
+and `packages/platforms/aws/src/winterbaume.emulated.test.ts`, all skipped unless `SEIFERT_TEST_WINTERBAUME` is set.
+A real object version cannot change, so the Source fixture's `oversize` pads the emulator's GET answers.
+
+Probed first: S3 conditional `PutObject` (412 on the second `If-None-Match: *`), versioning and `versionId` reads,
+Object Lock buckets, KMS symmetric and HMAC_256 keys all work. Found: `HeadObject` omits user metadata that
+`GetObject` returns, so `blob-s3`'s `head` refuses the object (one Blob contract case); filed as
+moriyoshi/winterbaume#96 (the active gh account was refused with 403 "Blocked", the repository owner's account
+filed it).
+
+Results against winterbaume v0.2.12 (`--port 4599`, no Lambda flags needed): the DynamoDB Store contract, the four
+contracts and the integrated test, 49 of 50 (the #96 case); the integrated test passed three runs of three, about
+1.1 s each: both plans reached the gate one after the other (fencing token 3 after the apply), the archive was
+pinned at the bucket's version, the approver's decision armed the plan, the apply SUCCEEDED, the
+generation is 1 and the audit cursor advanced. The gate without the emulator: 1093 passed, 57 skipped; build and
+`pnpm install --frozen-lockfile --offline` exit 0.

@@ -8,6 +8,9 @@
   "exclude": ["src/**/*.test.ts"],
   "references": [
     {
+      "path": "../aws-signing"
+    },
+    {
       "path": "../core"
     }
   ]

@@ -11,4 +11,5 @@ export * from "./source-contract.js";
 export * from "./store-contract.js";
 export * from "./token-signer-contract.js";
 export * from "./vault-contract.js";
+export * from "./winterbaume.js";
 export * from "./workflow-world.js";

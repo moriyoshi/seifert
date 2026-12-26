@@ -690,6 +690,9 @@ importers:
       '@moriyoshi/seifert-infra-gen':
         specifier: workspace:*
         version: link:../../infra-gen
+      '@moriyoshi/seifert-orchestrator-inprocess':
+        specifier: workspace:*
+        version: link:../../adapters/orchestrator-inprocess
       '@moriyoshi/seifert-testing':
         specifier: workspace:*
         version: link:../../testing
@@ -810,6 +813,9 @@ importers:
 
   packages/testing:
     dependencies:
+      '@moriyoshi/seifert-aws-signing':
+        specifier: workspace:*
+        version: link:../aws-signing
       '@moriyoshi/seifert-core':
         specifier: workspace:*
         version: link:../core
