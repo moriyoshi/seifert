@@ -1,7 +1,17 @@
 import { execFile } from "node:child_process";
 import { parseArgs, promisify } from "node:util";
-import type { DeploymentConfig } from "@moriyoshi/seifert-core";
-import { startStandalone } from "@moriyoshi/seifert-platform-standalone";
+import {
+  type DeploymentConfig,
+  LOCAL_DEV_ISSUER,
+  parseDuration,
+  parseSeifertPrivateJwk,
+  signJwt,
+} from "@moriyoshi/seifert-core";
+import {
+  LOCAL_ISSUER_MAX_LIFETIME_SEC,
+  localIssuerKey,
+  startStandalone,
+} from "@moriyoshi/seifert-platform-standalone";
 import type { Io } from "./main.js";
 import { CliError, loadDefault, loadDeployment, validate } from "./operator.js";
 import { EVAL_SET_DIRECTORY, evalSetDigestOf } from "./reviewer-eval.js";
@@ -59,10 +69,7 @@ export async function standaloneServe(args: string[], io: Io): Promise<number> {
   if (!values.deployment) throw new CliError("--deployment is required");
   if (!values.registry) throw new CliError("--registry is required");
   const deployment = await loadDeployment(values.deployment);
-  if (deployment.platform?.manifest.id !== "standalone")
-    throw new CliError(
-      `platform: ${values.deployment} uses the ${deployment.platform?.manifest.id ?? "missing"} platform; seifert standalone serve runs the standalone platform only`,
-    );
+  standaloneState(deployment, values.deployment);
   validate(deployment);
   const registry = await loadDefault(values.registry);
   const terraformVersion =
@@ -109,5 +116,75 @@ export async function standaloneServe(args: string[], io: Io): Promise<number> {
     }));
   await standalone.close();
   io.out("stopped");
+  return 0;
+}
+
+/** The standalone deployment's state directory, refusing a deployment of another platform. */
+function standaloneState(deployment: DeploymentConfig, file: string): string {
+  if (deployment.platform?.manifest.id !== "standalone")
+    throw new CliError(
+      `platform: ${file} uses the ${deployment.platform?.manifest.id ?? "missing"} platform; seifert standalone runs the standalone platform only`,
+    );
+  return (deployment.platform.config as { stateDirectory: string })
+    .stateDirectory;
+}
+
+/**
+ * `seifert standalone token`: mint a JWS from the deployment's local issuer (`localIssuer`, its
+ * key in the state directory) and print it, for `SEIFERT_TOKEN`. `sub` is `dev` unless named;
+ * `--human` adds `actor_type: human` (the issuer's default actor rule); `--claim name=value`
+ * adds string claims for the issuer's grants to match.
+ */
+export async function standaloneToken(args: string[], io: Io): Promise<number> {
+  const { values } = parseArgs({
+    args,
+    strict: true,
+    options: {
+      deployment: { type: "string" },
+      sub: { type: "string" },
+      claim: { type: "string", multiple: true },
+      human: { type: "boolean" },
+      ttl: { type: "string" },
+    },
+  });
+  if (!values.deployment) throw new CliError("--deployment is required");
+  const deployment = await loadDeployment(values.deployment);
+  const state = standaloneState(deployment, values.deployment);
+  const issuer = (deployment.issuers ?? []).find(
+    (i) => (i as { issuer?: unknown }).issuer === LOCAL_DEV_ISSUER,
+  ) as { audience?: string; maxLifetimeSec?: number } | undefined;
+  if (!issuer)
+    throw new CliError(
+      "issuers: the deployment trusts no local issuer: add localIssuer(...) from @moriyoshi/seifert-platform-standalone",
+    );
+  const ttlMs = parseDuration(values.ttl ?? "1h");
+  const maxSec = issuer.maxLifetimeSec ?? LOCAL_ISSUER_MAX_LIFETIME_SEC;
+  if (ttlMs === undefined || ttlMs > maxSec * 1000)
+    throw new CliError(
+      `--ttl must be a duration such as 30m, at most ${maxSec} s (the issuer's maxLifetimeSec)`,
+    );
+  const claims: Record<string, string> = {};
+  for (const pair of values.claim ?? []) {
+    const at = pair.indexOf("=");
+    if (at <= 0) throw new CliError(`--claim ${pair}: expected name=value`);
+    claims[pair.slice(0, at)] = pair.slice(at + 1);
+  }
+  for (const reserved of ["iss", "aud", "sub", "iat", "exp", "nbf"])
+    if (reserved in claims)
+      throw new CliError(
+        `--claim ${reserved}: set by the command (use --sub for sub)`,
+      );
+  const now = Math.floor(Date.now() / 1000);
+  io.out(
+    await signJwt(parseSeifertPrivateJwk(localIssuerKey(state)), {
+      ...claims,
+      ...(values.human ? { actor_type: "human" } : {}),
+      iss: LOCAL_DEV_ISSUER,
+      aud: issuer.audience,
+      sub: values.sub ?? "dev",
+      iat: now,
+      exp: now + Math.floor(ttlMs / 1000),
+    }),
+  );
   return 0;
 }

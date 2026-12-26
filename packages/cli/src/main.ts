@@ -34,7 +34,7 @@ import {
   evaluateReviewer,
   loadEvalSet,
 } from "./reviewer-eval.js";
-import { standaloneServe } from "./standalone.js";
+import { standaloneServe, standaloneToken } from "./standalone.js";
 
 /**
  * `seifert <command>`. Operator commands take the deployment config (`--deployment`, a TypeScript
@@ -53,6 +53,7 @@ export const USAGE = `usage:
   seifert reviewer serve --deployment <file> --reviewer <name> --verdict-jwk <file> [--listen <host:port>]
                         [--request-jwks <file> | --hmac-key-env <NAME>] [--backend claude-cli] [--claude-command <path>]
   seifert standalone serve --deployment <file> --registry <file> [--eval-set <dir>] [--terraform-version <v>]
+  seifert standalone token --deployment <file> [--sub <id>] [--human] [--claim name=value]... [--ttl 1h]
   seifert plan <stack> [--ref <ref>] [--sha <sha>] [--version-id <id>] [--var name=json]... [--timeout 30m] [--carry-over-from <planId>] [--tag key=value]... [--idempotency-key <key>]
   seifert apply <stack> --plan <planId> [--timeout 30m] [--tag key=value]... [--idempotency-key <key>]
   seifert status <jobId>
@@ -618,6 +619,8 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
       return await reviewerServe(rest.slice(1), io);
     if (command === "standalone" && rest[0] === "serve")
       return await standaloneServe(rest.slice(1), io);
+    if (command === "standalone" && rest[0] === "token")
+      return await standaloneToken(rest.slice(1), io);
     if (
       command &&
       [

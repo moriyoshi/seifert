@@ -1815,6 +1815,12 @@ a subset of the HCL modules). Each forked file starts with a provenance note nam
   SIGINT or SIGTERM; it takes the Terraform version from the process-mode executors' binary (`--terraform-version`
   otherwise) and refuses a deployment of another platform at `platform`. `deployments/standalone-example` is a
   deployment for it with the dashboard, two development users, a one-stack registry and the demo stack's source.
+  Its clients authenticate with the **local issuer** (`localIssuer({ stateDirectory, grants })` from the standalone
+  platform): `iss` `http://localhost/seifert-local-issuer` (`LOCAL_DEV_ISSUER`), ES256 with the public key inline and
+  the private one in `<stateDirectory>/local-issuer.jwk` (0600, made on first load), canonical IDs `local:<sub>`,
+  `actor_type: human` a human and anything else a workload, tokens of at most a day. `seifert standalone token
+  --deployment <file> [--sub <id>] [--human] [--claim name=value]... [--ttl 1h]` mints one. The aws platform refuses
+  the local issuer at `issuers.<i>.issuer`.
 - **`executor-local`** (named for both of its modes) starts the runner as a child process (`process`) or as `docker
   run` of the runner image with a read-only root, a tmpfs `/tmp`, no capabilities and the values passed by name
   (`docker`); the child's environment is built from nothing; `cancel` is SIGTERM, then SIGKILL after a grace; runs

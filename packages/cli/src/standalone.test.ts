@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -70,8 +71,44 @@ describe("seifert standalone serve", () => {
       expect(out).toContain(
         `  sign in as alice: ${dashboard}/_dev/login?user=alice`,
       );
-      // The API wants a token; the dashboard signs alice in and shows her the demo stack.
+      // The API wants a token: one from the local issuer (its key in the state directory).
       expect((await fetch(`${api}/v1/stacks`)).status).toBe(401);
+      const minted: string[] = [];
+      expect(
+        await main(
+          [
+            "standalone",
+            "token",
+            "--deployment",
+            join(EXAMPLE, "deployment.ts"),
+            "--sub",
+            "ci",
+            "--human",
+            "--ttl",
+            "10m",
+          ],
+          {
+            out: (line) => minted.push(line),
+            err: (line) => err.push(line),
+            environment: {},
+          },
+        ),
+      ).toBe(0);
+      expect(statSync(join(state, "local-issuer.jwk")).mode & 0o777).toBe(
+        0o600,
+      );
+      const me = await fetch(`${api}/v1/me`, {
+        headers: { authorization: `Bearer ${minted[0]}` },
+      });
+      expect(me.status).toBe(200);
+      expect(await me.json()).toMatchObject({
+        principal: { canonicalId: "local:ci", actor: "human" },
+      });
+      const claims = JSON.parse(
+        Buffer.from(minted[0]?.split(".")[1] as string, "base64url").toString(),
+      );
+      expect(claims.exp - claims.iat).toBe(600);
+      // The dashboard signs alice in and shows her the demo stack.
       const login = await fetch(`${dashboard}/_dev/login?user=alice`, {
         redirect: "manual",
       });
@@ -91,6 +128,48 @@ describe("seifert standalone serve", () => {
     }
   });
 
+  it("mints no token without a local issuer, past its lifetime, or with a reserved claim", async () => {
+    const state = await mkdtemp(join(tmpdir(), "seifert-standalone-cli-"));
+    directories.push(state);
+    const saved = { ...process.env };
+    Object.assign(process.env, {
+      SEIFERT_STATE_DIR: state,
+      SEIFERT_TERRAFORM: "/nonexistent/terraform",
+    });
+    const run = async (args: string[], deployment = EXAMPLE) => {
+      const err: string[] = [];
+      const code = await main(
+        [
+          "standalone",
+          "token",
+          "--deployment",
+          join(deployment, "deployment.ts"),
+          ...args,
+        ],
+        { out: () => {}, err: (line) => err.push(line), environment: {} },
+      );
+      return { code, err: err.join("\n") };
+    };
+    try {
+      expect(await run(["--ttl", "2d"])).toMatchObject({
+        code: 1,
+        err: expect.stringMatching(/--ttl .* at most 86400 s/),
+      });
+      expect(await run(["--claim", "iss=x"])).toMatchObject({
+        code: 1,
+        err: expect.stringMatching(/--claim iss: set by the command/),
+      });
+      expect(
+        await run([], join(ROOT, "deployments/aws-example")),
+      ).toMatchObject({
+        code: 1,
+        err: expect.stringMatching(/uses the aws platform/),
+      });
+    } finally {
+      process.env = saved;
+    }
+  });
+
   it("refuses a deployment of another platform", async () => {
     const err: string[] = [];
     const code = await main(
@@ -106,7 +185,7 @@ describe("seifert standalone serve", () => {
     );
     expect(code).toBe(1);
     expect(err.join("\n")).toMatch(
-      /platform: .* uses the aws platform; seifert standalone serve runs the standalone platform only/,
+      /platform: .* uses the aws platform; seifert standalone runs the standalone platform only/,
     );
   });
 });

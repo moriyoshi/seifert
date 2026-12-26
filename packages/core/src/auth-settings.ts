@@ -100,6 +100,11 @@ export type IssuerPreset = (typeof ISSUER_PRESETS)[number];
 export const GITHUB_ACTIONS_ISSUER =
   "https://token.actions.githubusercontent.com";
 /**
+ * The standalone platform's local development issuer (`localIssuer`): a loopback URL that only
+ * names it (its keys are inline, from a key file in the state directory). Other platforms refuse it.
+ */
+export const LOCAL_DEV_ISSUER = "http://localhost/seifert-local-issuer";
+/**
  * One trusted JWT issuer: a Bearer JWT is verified against exactly the issuer whose `issuer`
  * equals the token's `iss`, with that issuer's keys and rules and no other's. External OIDC
  * issuers, CI presets and Seifert-signed JWTs are all this shape. A parsed issuer is complete:

@@ -11,6 +11,7 @@ import {
   isEnvRef,
   isInfraRef,
   isTestOnlyBackend,
+  LOCAL_DEV_ISSUER,
   output,
   type PlatformManifest,
   type PlatformSelection,
@@ -607,6 +608,13 @@ function dashboardIssues(
 /** Authentication settings travel through Terraform: literals, variables and the signer's keys. */
 function authIssues(deployment: DeploymentConfig): DeploymentValidationIssue[] {
   const issues: DeploymentValidationIssue[] = [];
+  for (const [i, issuer] of (deployment.issuers ?? []).entries())
+    if ((issuer as { issuer?: unknown }).issuer === LOCAL_DEV_ISSUER)
+      issues.push({
+        path: `issuers.${i}.issuer`,
+        message:
+          "The local issuer is the standalone platform's development issuer (its key is a file on the developer's machine); the aws platform never accepts it",
+      });
   const walk = (value: unknown, path: string) => {
     if (isEnvRef(value))
       issues.push({

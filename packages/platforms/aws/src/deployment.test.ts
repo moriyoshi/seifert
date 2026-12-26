@@ -4,6 +4,7 @@ import {
   deploymentRegistryOptions,
   deploymentReviewerOptions,
   deriveDeployment,
+  LOCAL_DEV_ISSUER,
   parseStackRegistry,
   resolveDeployment,
   validateDeployment,
@@ -210,6 +211,25 @@ describe("the aws platform", () => {
     expect(
       Object.keys(platform.json_environment.dashboard ?? {}).sort(),
     ).toEqual(["SEIFERT_PROXY_AUTH", "SEIFERT_SOURCES"]);
+  });
+
+  it("refuses the standalone platform's local issuer", () => {
+    const local = {
+      issuer: LOCAL_DEV_ISSUER,
+      audience: "seifert-local",
+      jwks: { keys: [{ kty: "EC", crv: "P-256", x: "x", y: "y", kid: "k" }] },
+      canonicalId: { type: "claim", claim: "sub", prefix: "local:" },
+      grants: [],
+    };
+    const issues = deploymentIssues({
+      ...clone(),
+      issuers: [...(example.issuers ?? []), local as never],
+    });
+    expect(issues).toContainEqual(
+      expect.objectContaining({
+        path: `issuers.${example.issuers?.length ?? 0}.issuer`,
+      }),
+    );
   });
 
   it("refuses the dev proxy, a proxy that does not match the exposure, and an unexposed dashboard", () => {

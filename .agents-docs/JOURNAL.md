@@ -1741,3 +1741,16 @@ without a token from an issuer of one's own (TODO.md).
 Verified: the gate (1091 passed, 36 skipped), the command run for real (terraform 1.15.8 detected, alice signed in
 through headless Chrome and saw `demo`, the API answered 401 without a token), `seifert validate` of the example, and
 the runner's extractor on the documented archive.
+
+## 2026-12-26 — The local issuer and `seifert standalone token`
+
+The standalone example could not make a plan: its only issuer was GitHub Actions'. Added `localIssuer` to the
+standalone platform (an ES256 key made once in `<stateDirectory>/local-issuer.jwk`, 0600, with `wx` so concurrent
+starts agree; the public half inline; `iss` `LOCAL_DEV_ISSUER` from core; `local:<sub>`; `actor_type: human` a
+human, otherwise a workload; at most a day) and `seifert standalone token`. The example's grants: any local token
+plans, applies and cancels on `demo`, a human's also approves (separation of duties keeps it off its own plans). The
+aws platform refuses the issuer.
+
+Verified the whole loop with real Terraform and no test harness: `standalone serve`, the archive in place, a `ci`
+token, `seifert plan demo` to AWAITING_APPROVAL, alice's Approve in the dashboard (headless Chrome) to ARMED,
+`seifert apply` to SUCCEEDED, the output in the http backend's state. The gate: 1093 passed, 36 skipped.

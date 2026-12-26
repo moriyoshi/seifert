@@ -7,8 +7,16 @@
  *   seifert standalone serve --deployment deployments/standalone-example/deployment.ts \
  *     --registry deployments/standalone-example/stacks.json
  *
- * The dashboard is at http://127.0.0.1:8081 (sign in at /_dev/login?user=alice or ?user=bob). A
- * stack is an archive the runner pulls from the local archive server: put the demo stack at
+ * The dashboard is at http://127.0.0.1:8081 (sign in at /_dev/login?user=alice or ?user=bob).
+ * Requests to the API carry a JWS from the local issuer below, whose key the deployment keeps in
+ * its state directory:
+ *
+ *   export SEIFERT_URL=http://127.0.0.1:8080
+ *   export SEIFERT_TOKEN="$(seifert standalone token --deployment deployments/standalone-example/deployment.ts --sub ci)"
+ *   seifert plan demo --var message='"hello"'
+ *
+ * then approve as alice in the dashboard and `seifert apply demo --plan <planId>`. A stack is an
+ * archive the runner pulls from the local archive server: put the demo stack at
  * `.seifert/standalone/archives/local-stacks/stacks/demo/stack.tar.gz`, for instance with
  * `COPYFILE_DISABLE=1 tar -czf <that path> -C deployments/standalone-example/stacks/demo .`
  * (`COPYFILE_DISABLE` keeps macOS tar from adding `._*` files, which Terraform would read as
@@ -21,12 +29,17 @@
 import { existsSync } from "node:fs";
 import { delimiter, join, resolve } from "node:path";
 import { fsBlob } from "@moriyoshi/seifert-blob-fs/deployment";
-import { type DeploymentConfig, env } from "@moriyoshi/seifert-core";
+import {
+  type DeploymentConfig,
+  env,
+  LOCAL_DEV_ISSUER,
+} from "@moriyoshi/seifert-core";
 import { localExecutor } from "@moriyoshi/seifert-executor-local/deployment";
 import { inProcessOrchestrator } from "@moriyoshi/seifert-orchestrator-inprocess/deployment";
 import {
   localArchiveSource,
   localEventsNotifier,
+  localIssuer,
   standalonePlatform,
 } from "@moriyoshi/seifert-platform-standalone";
 import { sqliteStore } from "@moriyoshi/seifert-store-sqlite/deployment";
@@ -103,21 +116,27 @@ const deployment: DeploymentConfig = {
   blob: fsBlob({ root: join(state, "blob") }),
   vault: localVault({ secret: env("SEIFERT_VAULT_KEY") }),
   notifier: localEventsNotifier(),
-  // Plans are submitted with a JWS: this one is GitHub Actions' OIDC token for one repository.
-  // Replace the repository ID with yours, or add an issuer you can mint tokens from.
+  // `seifert standalone token` mints tokens for this issuer (`local:<sub>`; `--human` marks a
+  // person). Any of them may plan, apply and cancel; a human's may also approve, never its own plan.
+  // For CI, add GitHub Actions' issuer (`preset: "github-actions"`) with your repository's grants.
   issuers: [
-    {
-      preset: "github-actions",
-      audience: "seifert-local",
+    localIssuer({
+      stateDirectory: state,
       grants: [
         {
-          claim: "repository_id",
-          value: "123456789",
+          claim: "iss",
+          value: LOCAL_DEV_ISSUER,
           stacks: ["demo"],
           scopes: ["plan:create", "apply:create", "job:cancel"],
         },
+        {
+          claim: "actor_type",
+          value: "human",
+          stacks: ["demo"],
+          scopes: ["plan:approve"],
+        },
       ],
-    },
+    }),
   ],
 };
 

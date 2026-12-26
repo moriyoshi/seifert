@@ -13,6 +13,15 @@ export {
 } from "./deployment.js";
 export { localEventsFile } from "./local-events.js";
 export {
+  LOCAL_ISSUER_AUDIENCE,
+  LOCAL_ISSUER_KEY_FILE,
+  LOCAL_ISSUER_MAX_LIFETIME_SEC,
+  type LocalIssuerKey,
+  localIssuer,
+  localIssuerKey,
+  localIssuerKeyPath,
+} from "./local-issuer.js";
+export {
   evaluationReviewer,
   type Standalone,
   type StandaloneOptions,
