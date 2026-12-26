@@ -153,3 +153,5 @@ orchestrator. With these features, it would create the state machine from the at
 - the apply to finish `SUCCEEDED`.
 
 The runner would run through the P2 integration once it exists, and through a zip stub until then.
+
+Filed as moriyoshi/winterbaume#97 (2026-12-26).

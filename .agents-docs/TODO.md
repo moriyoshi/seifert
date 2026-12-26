@@ -33,7 +33,7 @@
   force-unlock job's lock reader (`backend-lock.ts` asks S3 and DynamoDB without `SEIFERT_AWS_ENDPOINT`), stacks
   with the AWS provider (the stack would name the emulator in its provider `endpoints`), lent credential slots
   through the real runner, `notifier-eventbridge`'s contract
-  (needs a rule and a target to read deliveries back), Step Functions once its executions run, container image
+  (needs a rule and a target to read deliveries back), Step Functions once its executions run (what Seifert needs: moriyoshi/winterbaume#97, `.agents-docs/handoff-winterbaume-stepfunctions.md`), container image
   Lambda functions.
 - Later: multipart uploads in `blob-s3` for objects over one `PutObject` (`maxObjectBytes`, 256 MiB by default);
   KMS throttling (`ThrottlingException`) is not in `aws-signing`'s retry codes for `kms` and `ecs`.
