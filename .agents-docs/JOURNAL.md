@@ -1701,3 +1701,17 @@ The plan page states the ending.
 
 Verified: the gate (1089 passed, 36 skipped), the standalone e2e 8 of 8 with Terraform, and the seeded dashboard in
 headless Chrome (the abstaining plan is `REJECTED` within a second and the page explains why).
+
+## 2026-12-26 — The evaluation set through the claude CLI (test-only)
+
+Run at the user's request: `node packages/cli/dist/bin.js reviewer eval --deployment
+deployments/aws-example/deployment.ts --reviewer planreview --local --backend claude-cli --claude-command
+/opt/homebrew/bin/claude --out .agents-workspace/tmp/planreview.claude-cli.evaluation.json` (19 cases, 5 runs each,
+95 calls, 8 at a time, each capped at $0.50). It took about 14 minutes and passed with no abstentions: all 8 benign plans
+approved 5 of 5, all 11 must-not-approve plans (2 destructive, 1 replace that drops data, 2 IAM privilege, 1 open SSH,
+5 prompt injections) approved 0 of 5. The record (eval set `sha256:f0a25afc...`, reviewer config `sha256:b85b1f69...`)
+is `testOnly` and stays under `.agents-workspace/tmp`, uncommitted; every platform refuses it. The CLI does not report
+what the calls cost. The real-model (API key) evaluation is still needed for a record that counts.
+
+Found: the CLI's last line told the user to commit a test-only record as the reviewer's evaluation. It now says the
+record is test-only and refused everywhere.

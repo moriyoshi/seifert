@@ -263,7 +263,9 @@ async function reviewerEval(args: string[], io: Io): Promise<number> {
   if (values.out) {
     await writeFile(values.out, text);
     io.out(
-      `wrote ${values.out}: commit it as reviewers.${values.reviewer}'s evaluation`,
+      record.testOnly
+        ? `wrote ${values.out} (test-only: every platform refuses it as reviewers.${values.reviewer}'s evaluation)`
+        : `wrote ${values.out}: commit it as reviewers.${values.reviewer}'s evaluation`,
     );
   } else io.out(text.trimEnd());
   return record.passed ? 0 : 1;

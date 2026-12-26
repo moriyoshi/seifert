@@ -3,7 +3,8 @@
 - S11b (built, ARCHITECTURE.md "The reference reviewer (S11b)"): run the evaluation against the real model before
   any obligation names the reference reviewer; the user decides (it costs money and needs their API key). Commands
   and the cost estimate are in JOURNAL.md 2026-12-26 "S11b". The example deployment stays refused until a real record
-  exists.
+  exists. (The test-only `claude-cli` run passed on 2026-12-26: JOURNAL.md "The evaluation set through the claude
+  CLI"; it does not replace this.)
 - Not verified (S11b, needs AWS or the real model): a real Claude API call (structured output with
   `output_config.format`, `output_config.effort`, the system prompt cache breakpoint actually caching, `stop_details`
   on a refusal, the `server-side-fallback-2026-07-01` beta with `fallbacks: "default"`); Bedrock entirely: SigV4

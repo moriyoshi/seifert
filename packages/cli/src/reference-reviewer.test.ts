@@ -102,6 +102,8 @@ describe("seifert reviewer eval with the reference reviewer", () => {
     expect(t.out).toContainEqual(
       expect.stringMatching(/test-only claude-cli backend/),
     );
+    // It is never offered for committing.
+    expect(t.out.some((line) => /commit it/.test(line))).toBe(false);
     const record = JSON.parse(await readFile(out, "utf8"));
     expect(record).toMatchObject({ passed: true, testOnly: true, cases: 2 });
     // It can never be the deployed (anthropic) reviewer's record.
