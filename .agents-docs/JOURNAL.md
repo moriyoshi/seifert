@@ -1715,3 +1715,10 @@ what the calls cost. The real-model (API key) evaluation is still needed for a r
 
 Found: the CLI's last line told the user to commit a test-only record as the reviewer's evaluation. It now says the
 record is test-only and refused everywhere.
+
+## 2026-12-26 — Small cleanups
+
+The plan page labelled an unmet obligation "pending" after its gate had ended (rejected, unmeetable, expired); it
+now says "unmet" unless the evaluation is still pending. Biome's one warning (`useOptionalChain` in
+`platforms/aws/src/deployment.ts`, the OIDC client secret variable check) is fixed; lint is clean. Verified: the gate
+(1089 passed, 36 skipped) and the seeded dashboard in headless Chrome.

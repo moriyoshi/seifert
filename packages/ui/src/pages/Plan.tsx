@@ -375,7 +375,10 @@ export default function Plan(props: {
                       {o.applies
                         ? o.met
                           ? "met"
-                          : "pending"
+                          : // Once the gate has ended, an unmet obligation waits for nothing.
+                            a.evaluation?.state === "pending"
+                            ? "pending"
+                            : "unmet"
                         : `dropped (${o.dropped ?? ""})`}
                       {o.applies &&
                         !o.met &&

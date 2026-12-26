@@ -564,7 +564,7 @@ function dashboardIssues(
   if (alb && alb.auth !== "forward-only" && "oidc" in alb.auth) {
     const name = alb.auth.oidc.clientSecretVariable;
     const declared = deployment.variables?.[name];
-    if (!declared || !declared.sensitive || declared.type !== "string")
+    if (!declared?.sensitive || declared.type !== "string")
       issues.push({
         path: "platform.config.dashboard.alb.auth.oidc.clientSecretVariable",
         message: `must name a variable declared { type: "string", sensitive: true } (${name} is ${declared ? "not" : "not declared"})`,
