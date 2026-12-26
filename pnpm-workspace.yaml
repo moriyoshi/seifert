@@ -3,6 +3,7 @@ packages:
   - packages/adapters/*
   - packages/platforms/*
   - deployments/*
+  - docs
 # Install scripts run only for packages listed here with `true`.
 allowBuilds:
   esbuild: true
