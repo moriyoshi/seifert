@@ -19,16 +19,19 @@ commands print the API's JSON answer on standard output.
 ### `seifert validate`
 
 ```
-seifert validate --deployment <file> [--registry <file>]
+seifert validate --deployment <file> [--registry <file>] [--eval-set <dir>]
 ```
 
 Validates the deployment and, with `--registry`, compiles the registry against it (including the AI
 reviewers' evaluation records). Prints the registry's SHA-256 and stack count.
 
+`validate`, `build` and `infra generate` check each managed reviewer's evaluation record against the
+evaluation set in `evals/reviewer/cases`, or the one `--eval-set <dir>` names.
+
 ### `seifert build`
 
 ```
-seifert build --deployment <file> --registry <file> --out <dir> [--lock-providers <terraform>]
+seifert build --deployment <file> --registry <file> --out <dir> [--lock-providers <terraform>] [--eval-set <dir>]
 ```
 
 Writes the control plane's Lambda bundles (`<out>/functions/<id>.zip`; the dashboard's carries the
@@ -39,7 +42,7 @@ allowed provider). `--lock-providers <terraform>` locks each provider set for `l
 ### `seifert infra generate`
 
 ```
-seifert infra generate --deployment <file> --registry <file> --out <dir> [--functions <dir>] [--vendor]
+seifert infra generate --deployment <file> --registry <file> --out <dir> [--functions <dir>] [--vendor] [--eval-set <dir>]
 ```
 
 Writes the Terraform root that provisions the deployment, and the compiled `registry.json`.

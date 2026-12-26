@@ -42,9 +42,9 @@ import { standaloneServe, standaloneToken } from "./standalone.js";
  * JSON or a module); client commands take the API (`--url` or `SEIFERT_URL`) and a Bearer token.
  */
 export const USAGE = `usage:
-  seifert validate --deployment <file> [--registry <file>]
-  seifert build --deployment <file> --registry <file> --out <dir> [--lock-providers <terraform>]
-  seifert infra generate --deployment <file> --registry <file> --out <dir> [--functions <dir>] [--vendor]
+  seifert validate --deployment <file> [--registry <file>] [--eval-set <dir>]
+  seifert build --deployment <file> --registry <file> --out <dir> [--lock-providers <terraform>] [--eval-set <dir>]
+  seifert infra generate --deployment <file> --registry <file> --out <dir> [--functions <dir>] [--vendor] [--eval-set <dir>]
   seifert reviewer eval --deployment <file> --reviewer <name> [--cases <dir>] [--out <file>]
                         [--signer-key-id <kms key> | --signer-jwk <file>] [--listen <host:port>] [--callback-url <url>]
                         [--function-arn <arn> --verdict-keys <file>]   (a hosted reference reviewer, deployed)
