@@ -1,0 +1,34 @@
+{
+  "demo": {
+    "source": {
+      "type": "archives",
+      "bucket": "local-stacks",
+      "key": "stacks/demo/stack.tar.gz",
+      "path": "."
+    },
+    "terraform": { "version": ">= 1.15.0" },
+    "executor": "local",
+    "maxTimeout": "10m",
+    "queueTimeout": "5m",
+    "target": {
+      "accountId": "000000000000",
+      "region": "us-east-1",
+      "roleArn": "arn:aws:iam::000000000000:role/seifert/seifert-local/target"
+    },
+    "planAccess": {
+      "roleArn": "arn:aws:iam::000000000000:role/seifert/seifert-local/plan"
+    },
+    "variables": { "message": { "type": "string", "maxLength": 64 } },
+    "approval": {
+      "timeout": "1h",
+      "stages": [
+        {
+          "name": "owners",
+          "obligations": [
+            { "id": "owners", "scope": "all", "require": { "human": 1 } }
+          ]
+        }
+      ]
+    }
+  }
+}

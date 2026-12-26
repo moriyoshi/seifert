@@ -1,0 +1,17 @@
+{
+  "name": "@moriyoshi/seifert-deployment-standalone-example",
+  "version": "0.0.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "description": "An example standalone deployment with the dashboard, its stack registry and a demo stack (not built or published).",
+  "dependencies": {
+    "@moriyoshi/seifert-blob-fs": "workspace:*",
+    "@moriyoshi/seifert-core": "workspace:*",
+    "@moriyoshi/seifert-executor-local": "workspace:*",
+    "@moriyoshi/seifert-orchestrator-inprocess": "workspace:*",
+    "@moriyoshi/seifert-platform-standalone": "workspace:*",
+    "@moriyoshi/seifert-store-sqlite": "workspace:*",
+    "@moriyoshi/seifert-vault-local": "workspace:*"
+  }
+}

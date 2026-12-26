@@ -1722,3 +1722,22 @@ The plan page labelled an unmet obligation "pending" after its gate had ended (r
 now says "unmet" unless the evaluation is still pending. Biome's one warning (`useOptionalChain` in
 `platforms/aws/src/deployment.ts`, the OIDC client secret variable check) is fixed; lint is clean. Verified: the gate
 (1089 passed, 36 skipped) and the seeded dashboard in headless Chrome.
+
+## 2026-12-26 — `seifert standalone serve` and the standalone example
+
+Built `seifert standalone serve --deployment <file> --registry <file> [--eval-set <dir>] [--terraform-version <v>]`
+(`packages/cli/src/standalone.ts`) and `deployments/standalone-example` (the deployment with the dashboard and the
+development proxy's users alice, in `owners`, and bob, read-only; `stacks.json` with one stack `demo` needing one
+human approval; the demo stack's `main.tf` with its state in the process's http backend on port 8082). The example
+resolves its paths from the working directory when loaded (the CLI bundles it to a temporary file, so
+`import.meta.url` is not the file's), overridable with `SEIFERT_STATE_DIR`, `SEIFERT_RUNNER`, `SEIFERT_TERRAFORM` and
+`SEIFERT_*_PORT`; the vault key comes from `SEIFERT_VAULT_KEY`.
+
+Found: macOS `tar` adds AppleDouble `._*` entries (`._main.tf`), which the runner's extractor writes and Terraform
+would read as configuration; the example's instructions use `COPYFILE_DISABLE=1`. Gap: plans are submitted with a
+JWS and the example names GitHub Actions' issuer, so the dashboard can be explored locally but no plan can be made
+without a token from an issuer of one's own (TODO.md).
+
+Verified: the gate (1091 passed, 36 skipped), the command run for real (terraform 1.15.8 detected, alice signed in
+through headless Chrome and saw `demo`, the API answered 401 without a token), `seifert validate` of the example, and
+the runner's extractor on the documented archive.

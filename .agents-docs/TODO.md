@@ -109,8 +109,10 @@
   The AWS provider side of the slot mechanism was verified offline (`scripts/verify-imds-slots.mjs`).
 - Later: opt-in pasting of lent credentials into the dashboard per stack (drop codes are built, S10).
 - Later (S10): a Playwright-style browser test of the SPA; S10 tests its view-model and the BFF without a DOM (one
-  manual headless Chrome pass was made, JOURNAL.md 2026-12-25). A command that starts the standalone platform with
-  the dashboard (today only tests start it).
+  manual headless Chrome pass was made, JOURNAL.md 2026-12-25).
+- Later: a local issuer for the standalone example, so a developer can mint the JWS that submits plans (the example
+  names GitHub Actions' issuer, whose tokens a loopback API cannot be reached with from CI); with it the whole
+  plan, approve and apply loop runs through `seifert standalone serve` and the dashboard locally.
 - Later: renewing an armed plan's lent credentials (an armed plan takes none today); disarming.
 - Later: `role_arn` / `source_profile` profiles and static session keys with an explicit expiry in the CLI's
   credential chain (refused today; `aws configure export-credentials --format env` is the way around).

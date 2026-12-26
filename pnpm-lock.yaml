@@ -233,6 +233,30 @@ importers:
         specifier: workspace:*
         version: link:../../packages/adapters/vault-kms
 
+  deployments/standalone-example:
+    dependencies:
+      '@moriyoshi/seifert-blob-fs':
+        specifier: workspace:*
+        version: link:../../packages/adapters/blob-fs
+      '@moriyoshi/seifert-core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@moriyoshi/seifert-executor-local':
+        specifier: workspace:*
+        version: link:../../packages/adapters/executor-local
+      '@moriyoshi/seifert-orchestrator-inprocess':
+        specifier: workspace:*
+        version: link:../../packages/adapters/orchestrator-inprocess
+      '@moriyoshi/seifert-platform-standalone':
+        specifier: workspace:*
+        version: link:../../packages/platforms/standalone
+      '@moriyoshi/seifert-store-sqlite':
+        specifier: workspace:*
+        version: link:../../packages/adapters/store-sqlite
+      '@moriyoshi/seifert-vault-local':
+        specifier: workspace:*
+        version: link:../../packages/adapters/vault-local
+
   packages/adapters/audit-s3:
     dependencies:
       '@moriyoshi/seifert-aws-signing':

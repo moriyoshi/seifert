@@ -34,6 +34,7 @@ import {
   evaluateReviewer,
   loadEvalSet,
 } from "./reviewer-eval.js";
+import { standaloneServe } from "./standalone.js";
 
 /**
  * `seifert <command>`. Operator commands take the deployment config (`--deployment`, a TypeScript
@@ -51,6 +52,7 @@ export const USAGE = `usage:
                         [--concurrency <n>]
   seifert reviewer serve --deployment <file> --reviewer <name> --verdict-jwk <file> [--listen <host:port>]
                         [--request-jwks <file> | --hmac-key-env <NAME>] [--backend claude-cli] [--claude-command <path>]
+  seifert standalone serve --deployment <file> --registry <file> [--eval-set <dir>] [--terraform-version <v>]
   seifert plan <stack> [--ref <ref>] [--sha <sha>] [--version-id <id>] [--var name=json]... [--timeout 30m] [--carry-over-from <planId>] [--tag key=value]... [--idempotency-key <key>]
   seifert apply <stack> --plan <planId> [--timeout 30m] [--tag key=value]... [--idempotency-key <key>]
   seifert status <jobId>
@@ -73,6 +75,8 @@ export interface Io {
   reviewTimeoutMs?: number;
   /** Overrides of where the AWS credential chain reads (tests). */
   awsCredentials?: Omit<AwsCredentialSources, "environment" | "profile">;
+  /** Ends a serving command instead of SIGINT or SIGTERM (tests). */
+  stop?: Promise<void>;
 }
 
 function variables(pairs: readonly string[] | undefined) {
@@ -612,6 +616,8 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
       return await reviewerEval(rest.slice(1), io);
     if (command === "reviewer" && rest[0] === "serve")
       return await reviewerServe(rest.slice(1), io);
+    if (command === "standalone" && rest[0] === "serve")
+      return await standaloneServe(rest.slice(1), io);
     if (
       command &&
       [

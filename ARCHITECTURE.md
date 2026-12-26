@@ -1810,7 +1810,11 @@ a subset of the HCL modules). Each forked file starts with a provenance note nam
   the Source port, and a Terraform `http` backend (`/_state/<stack>`, with `LOCK`/`UNLOCK`), so stacks keep remote
   state. It has no cloud: the runner's `SEIFERT_BACKEND=local` uses the same SQLite file, blob directory and key
   file, assumes no job role, lends Terraform no credentials and makes no caller-identity check. GitHub sources are
-  refused there.
+  refused there. `seifert standalone serve --deployment <file> --registry <file>` starts it (with the dashboard when
+  the roles include it), prints where each part listens and the development proxy's sign-in links, and runs until
+  SIGINT or SIGTERM; it takes the Terraform version from the process-mode executors' binary (`--terraform-version`
+  otherwise) and refuses a deployment of another platform at `platform`. `deployments/standalone-example` is a
+  deployment for it with the dashboard, two development users, a one-stack registry and the demo stack's source.
 - **`executor-local`** (named for both of its modes) starts the runner as a child process (`process`) or as `docker
   run` of the runner image with a read-only root, a tmpfs `/tmp`, no capabilities and the values passed by name
   (`docker`); the child's environment is built from nothing; `cancel` is SIGTERM, then SIGKILL after a grace; runs
