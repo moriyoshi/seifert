@@ -14,14 +14,31 @@ import {
  *   `<bucket>/<key>` and whose `Info` is the lock info as JSON.
  *
  * Only the default workspace is read (the runner selects no other), and a backend with custom
- * endpoints is refused: the runner would sign requests to wherever they point. Other backend
- * types are refused with a message (Later: any that a deployment's stacks use).
+ * endpoints is refused: the runner would sign requests to wherever they point. The one exception is
+ * the runner's own emulator (`SEIFERT_AWS_ENDPOINT`, `endpoint` here): a backend whose endpoints all
+ * name exactly that origin is read there, path-style. Other backend types are refused with a
+ * message (Later: any that a deployment's stacks use).
  */
 export interface BackendLockOptions {
   credentials: () => Promise<AwsCredentials>;
   /** The region when the backend names none (the stack's). */
   region: string;
+  /** The emulator the runner was pointed at by its operator (`SEIFERT_AWS_ENDPOINT`). */
+  endpoint?: string;
   fetch?: typeof fetch;
+}
+
+const origin = (value: string) => value.replace(/\/+$/, "");
+
+/** The endpoint values a backend sets (`endpoint`, `endpoints.*`, `*_endpoint`). */
+function endpointValues(config: Record<string, unknown>): unknown[] {
+  const values: unknown[] = [];
+  for (const [name, value] of Object.entries(config))
+    if (name === "endpoints" && value && typeof value === "object")
+      values.push(...Object.values(value));
+    else if (name === "endpoint" || name.endsWith("_endpoint"))
+      values.push(value);
+  return values.filter((v) => v !== undefined && v !== null);
 }
 
 const BUCKET = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
@@ -57,8 +74,16 @@ export async function backendLockId(
       `reading the lock of a ${backend.type} backend is not supported; force-unlock it with the lock ID by hand`,
     );
   const config = backend.config;
+  const emulator = options.endpoint ? origin(options.endpoint) : undefined;
+  // Pointed at the operator's emulator: endpoints are allowed only when they all name it.
+  const atEmulator =
+    emulator !== undefined &&
+    endpointValues(config).every(
+      (value) => typeof value === "string" && origin(value) === emulator,
+    );
   for (const setting of ENDPOINT_SETTINGS)
     if (
+      !atEmulator &&
       config[setting] !== undefined &&
       config[setting] !== null &&
       config[setting] !== false
@@ -94,7 +119,9 @@ export async function backendLockId(
       const response = await awsRequest({
         service: "s3",
         region,
-        url: `https://${bucket}.s3.${region}.${suffix}/${path}`,
+        url: atEmulator
+          ? `${emulator}/${bucket}/${path}`
+          : `https://${bucket}.s3.${region}.${suffix}/${path}`,
         method: "GET",
         protocol: "s3",
         credentials: options.credentials,
@@ -117,7 +144,9 @@ export async function backendLockId(
       response = await awsRequest({
         service: "dynamodb",
         region,
-        url: `https://dynamodb.${region}.${suffix}/`,
+        url: atEmulator
+          ? `${emulator}/`
+          : `https://dynamodb.${region}.${suffix}/`,
         method: "POST",
         protocol: "json",
         body: JSON.stringify({

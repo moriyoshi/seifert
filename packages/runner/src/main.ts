@@ -355,6 +355,10 @@ async function runJob(
         backendLockId(backend, {
           credentials: () => context.credentials.credentials(),
           region: job.stack.region ?? settings.SEIFERT_REGION,
+          ...(settings.SEIFERT_BACKEND === "aws" &&
+          settings.SEIFERT_AWS_ENDPOINT
+            ? { endpoint: settings.SEIFERT_AWS_ENDPOINT }
+            : {}),
         });
     const report =
       job.kind === "plan"

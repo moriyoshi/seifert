@@ -329,7 +329,12 @@ async function world(options: WorldOptions = {}) {
                 claim: "sub",
                 value: "ci",
                 stacks: ["net"],
-                scopes: ["plan:create", "apply:create", "stack:read"],
+                scopes: [
+                  "plan:create",
+                  "apply:create",
+                  "stack:read",
+                  "stack:unlock",
+                ],
               },
               {
                 claim: "sub",
@@ -369,7 +374,7 @@ async function world(options: WorldOptions = {}) {
     // biome-ignore lint/suspicious/noExplicitAny: test answers are read loosely.
     return { status: response.status, body: (await response.json()) as any };
   };
-  return { store, call, key, pinned, executor, stateBucket };
+  return { store, scheduler, call, key, pinned, executor, stateBucket };
 }
 
 describe.skipIf(!endpoint)(
@@ -506,7 +511,7 @@ describe.skipIf(!endpoint || !RUNNER_IMAGE)(
         "127.0.0.1",
         "host.docker.internal",
       );
-      const { call, key, pinned, stateBucket } = await world({
+      const { call, key, pinned, stateBucket, store, scheduler } = await world({
         accountId: EMULATOR_ACCOUNT,
         executor: ({ settings }) => dockerExecutor(settings, lines),
         archive: (bucket) =>
@@ -605,6 +610,47 @@ output "message" {
         )) as string,
       );
       expect(state.outputs.message.value).toBe("from the real runner");
+      // A lock left behind (a killed Terraform prints no ID): the force-unlock job finds it in
+      // the backend's lock file at the emulator and releases it.
+      const lockId = "5e7d1c2a-3b4f-4c6d-8e9f-0a1b2c3d4e5f";
+      await putObject(
+        endpoint as string,
+        stateBucket,
+        "net/terraform.tfstate.tflock",
+        new TextEncoder().encode(
+          JSON.stringify({
+            ID: lockId,
+            Operation: "OperationTypeApply",
+            Info: "",
+            Who: "runner@seifert",
+            Version: "1.15.8",
+            Created: new Date().toISOString(),
+            Path: `${stateBucket}/net/terraform.tfstate`,
+          }),
+        ),
+      );
+      await scheduler.markNeedsAttention("net", { jobId: apply.body.job.id });
+      const unlock = await call("POST", "/v1/stacks/net/unlock", ci, {
+        reason: "a lock left behind",
+      });
+      expect(unlock.status, JSON.stringify(unlock.body)).toBe(201);
+      const unlocked = await until(unlock.body.job.id, [
+        "SUCCEEDED",
+        "FAILED",
+        "TIMED_OUT",
+      ]);
+      expect(
+        unlocked.job.status,
+        `${JSON.stringify(unlocked)}\n${lines.join("\n")}`,
+      ).toBe("SUCCEEDED");
+      expect(
+        await getObject(
+          endpoint as string,
+          stateBucket,
+          "net/terraform.tfstate.tflock",
+        ),
+      ).toBeUndefined();
+      expect((await store.getStackState("net"))?.attention).toBeUndefined();
     }, 600_000);
   },
 );

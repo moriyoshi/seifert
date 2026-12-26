@@ -1812,3 +1812,14 @@ given (acquisition is Later; `standalone token` for the local issuer); `--eval-s
 compile reads the evaluation set; the dashboard text now says pasting credentials and WebAuthn are Later, gives
 the 900 s recent sign-in default instead of "N minutes", and that findings are listed under the verdict, not yet
 tied to change addresses.
+
+## 2026-12-26 — Force-unlock through the real runner on winterbaume; `--eval-set` in the usage
+
+`backend-lock.ts` refused any backend with endpoint settings (the runner must not sign requests to where a stack
+points). With the operator's `SEIFERT_AWS_ENDPOINT` it now reads the lock there, path-style, when every endpoint
+the backend sets names exactly that origin; anything else is refused as before (unit-tested both ways). The
+winterbaume real-runner test continues after the apply: a Terraform lock file left in the state bucket, the stack
+marked NEEDS_ATTENTION with no lock ID, `POST /v1/stacks/net/unlock`, and the unlock job SUCCEEDED, the lock file
+gone and the attention cleared (2 of 2, two runs, about 3.9 s). Also: `--eval-set` listed in the CLI's usage and
+docs; the hand-off's definition JSON formatted for Biome (lint had failed since it was committed). Gate: 1096
+passed, 58 skipped.

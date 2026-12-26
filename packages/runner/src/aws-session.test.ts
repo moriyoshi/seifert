@@ -347,4 +347,43 @@ describe("backend lock", () => {
       ),
     ).rejects.toThrow(/object key/);
   });
+
+  it("reads the lock at the operator's emulator only when every backend endpoint names it", async () => {
+    const urls: string[] = [];
+    const fetch: typeof globalThis.fetch = async (input) => {
+      urls.push(String(input));
+      return new Response(JSON.stringify({ ID: "6f1c2b7e-2222" }));
+    };
+    const emulator = "http://host.docker.internal:4599";
+    const options = {
+      credentials,
+      region: "ap-northeast-1",
+      fetch,
+      endpoint: emulator,
+    };
+    const at = (endpoints: Record<string, string>) => ({
+      type: "s3",
+      config: {
+        bucket: "state",
+        key: "envs/net.tfstate",
+        use_lockfile: true,
+        use_path_style: true,
+        endpoints,
+      },
+    });
+    expect(await backendLockId(at({ s3: `${emulator}/` }), options)).toBe(
+      "6f1c2b7e-2222",
+    );
+    expect(urls).toEqual([`${emulator}/state/envs/net.tfstate.tflock`]);
+    // Another endpoint, even beside the emulator, is still refused, as without one.
+    await expect(
+      backendLockId(
+        at({ s3: emulator, dynamodb: "https://evil.example" }),
+        options,
+      ),
+    ).rejects.toThrow(/endpoints/);
+    await expect(
+      backendLockId(at({ s3: emulator }), { ...options, endpoint: undefined }),
+    ).rejects.toThrow(/endpoints/);
+  });
 });

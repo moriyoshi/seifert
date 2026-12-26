@@ -986,7 +986,8 @@ exclusion, upload artifacts; or, for an apply: fetch, verify the plan hash, re-c
   `SEIFERT_BASE_CREDENTIALS_FILE` is the runner's own handover between its two images (Lambda and ECS), never a
   setting. `SEIFERT_AWS_ENDPOINT` (optional, an origin with no path or credentials) sends every AWS call of the aws
   backends (STS, DynamoDB, S3 path-style, KMS) to an emulator instead; no platform sets it, only the opt-in
-  winterbaume test does.
+  winterbaume test does. The force-unlock job's lock reader still refuses a backend with custom endpoints unless
+  every one names exactly that origin.
 - **STS answers (`aws-signing`).** `AssumeRole` and `GetCallerIdentity` read STS's XML answer (errors by their
   `<Code>`, as for S3), the format the SDKs read; a JSON answer is read too. (Until 2026-12-26 they asked for JSON
   with `accept: application/json`, which winterbaume does not honour.)
