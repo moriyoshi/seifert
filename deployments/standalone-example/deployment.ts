@@ -67,6 +67,8 @@ const deployment: DeploymentConfig = {
     servicesPort: port("SEIFERT_SERVICES_PORT", 8082),
     dashboard: {
       port: port("SEIFERT_DASHBOARD_PORT", 8081),
+      // A chat room at /_dev/chat: Seifert's events as messages, approve and reject from there.
+      chat: true,
       // Who the development proxy signs in, and the claims it asserts for each.
       devUsers: {
         alice: { email: "alice@example.com", groups: ["owners"] },

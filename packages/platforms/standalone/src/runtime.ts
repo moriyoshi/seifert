@@ -46,6 +46,7 @@ import { create as s3Source } from "@moriyoshi/seifert-source-s3";
 import { create as sqliteStore } from "@moriyoshi/seifert-store-sqlite";
 import { create as localVault } from "@moriyoshi/seifert-vault-local";
 import { configSchema, LOCAL_EVENTS_ID } from "./deployment.js";
+import { createDevChat } from "./dev-chat.js";
 import { createDevProxy } from "./dev-proxy.js";
 import { localEventsFile } from "./local-events.js";
 import { type Served, serve } from "./serve.js";
@@ -128,6 +129,8 @@ export interface Standalone {
   url: string;
   /** The dashboard's origin, when the deployment serves the dashboard role (S10). */
   dashboardUrl?: string;
+  /** The development chat room, with `dashboard.chat`. */
+  chatUrl?: string;
   /** The archive and state services' origin (`/_state/<stack>`, `/<bucket>/<key>`). */
   servicesUrl: string;
   /** Where stack archives go: `<archives>/<bucket>/<key>`. */
@@ -487,6 +490,16 @@ export async function startStandalone(
           ? await createDevProxy({
               users: devUsers as Record<string, Record<string, never>>,
               now,
+              // The development chat room (dashboard.chat), on the dashboard's origin.
+              ...(config.dashboard.chat
+                ? {
+                    pages: createDevChat({
+                      eventsPath: paths.events,
+                      chatPath: join(state, "chat.jsonl"),
+                      now: () => clock.now(),
+                    }).handle,
+                  }
+                : {}),
             })
           : undefined;
       const dashboard = createDashboardApp({
@@ -525,6 +538,9 @@ export async function startStandalone(
     return {
       url: api.url,
       ...(dashboardUrl ? { dashboardUrl } : {}),
+      ...(dashboardUrl && config.dashboard?.chat
+        ? { chatUrl: `${dashboardUrl}/_dev/chat` }
+        : {}),
       servicesUrl: services.url,
       archives: paths.archives,
       registry,

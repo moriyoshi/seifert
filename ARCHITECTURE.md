@@ -1847,6 +1847,17 @@ a subset of the HCL modules). Each forked file starts with a provenance note nam
   `actor_type: human` a human and anything else a workload, tokens of at most a day. `seifert standalone token
   --deployment <file> [--sub <id>] [--human] [--claim name=value]... [--ttl 1h]` mints one. The aws platform refuses
   the local issuer at `issuers.<i>.issuer`.
+- **The development chat room** (`platform.config.dashboard.chat: true`, the example sets it) is a channel at
+  `<dashboard>/_dev/chat`, served by the development proxy for a signed-in dev user (signed out: the sign-in page),
+  for trying approvals the way a chat integration would offer them. Seifert's messages are the notifier's events
+  (`notifier-local-events`' `events.jsonl`: stage opened with Approve and Reject buttons, decision recorded, gate
+  ended, job finished), so nothing else can post as Seifert; people's messages go to `<stateDirectory>/chat.jsonl`
+  under the session's user, written as JSON with `X-Seifert-Csrf: 1` and shown as text only. The room makes no
+  decisions: its page reads `/api/v1/plans/{id}/approval` and posts `/api/v1/plans/{id}/decisions` (bound to the
+  hash and fingerprints it read) as the signed-in user, so the dashboard's eligibility, separation of duties and
+  recent sign-in rules apply unchanged. Commands: `approve|reject|withdraw <plan> [obligation...] [: comment]`,
+  `status <plan>`, `help` (a plan by its ID or a unique start). It needs the dev users and the local events
+  notifier (refused at `platform.config.dashboard.chat` otherwise); the aws platform has no such option.
 - **`executor-local`** (named for both of its modes) starts the runner as a child process (`process`) or as `docker
   run` of the runner image with a read-only root, a tmpfs `/tmp`, no capabilities and the values passed by name
   (`docker`); the child's environment is built from nothing; `cancel` is SIGTERM, then SIGKILL after a grace; runs

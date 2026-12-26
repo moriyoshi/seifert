@@ -1269,6 +1269,18 @@ describe("the standalone platform", () => {
         },
       } as never).map((i) => i.path),
     ).toContain("platform.config.dashboard.devUsers");
+    // The chat room needs the development proxy's users and the local events notifier.
+    const config = v.platform.config as { dashboard: Record<string, unknown> };
+    const { notifier: _n, ...withoutNotifier } = v;
+    expect(
+      validateDeployment({
+        ...withoutNotifier,
+        platform: {
+          ...v.platform,
+          config: { ...config, dashboard: { ...config.dashboard, chat: true } },
+        },
+      } as never).map((i) => i.path),
+    ).toContain("platform.config.dashboard.chat");
   });
 
   it("lends credentials to a slot, arms on them and deletes them after the apply (daemon-free)", async () => {

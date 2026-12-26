@@ -65,6 +65,12 @@ export const configSchema = z.strictObject({
           z.record(z.string(), z.unknown()),
         )
         .optional(),
+      /**
+       * A development chat room at `/_dev/chat`: the notifier's events as Seifert's messages,
+       * approvals through the dashboard's API as the signed-in user. Needs the development proxy
+       * and `notifier-local-events`.
+       */
+      chat: z.boolean().optional(),
     })
     .optional(),
 });
@@ -120,6 +126,21 @@ export function deploymentIssues(
       path: "platform.config.dashboard.devUsers",
       message:
         "The dev preset signs in the users listed here: name at least one",
+    });
+  if (parsed.data.dashboard?.chat && !devUsers)
+    issues.push({
+      path: "platform.config.dashboard.chat",
+      message:
+        "The chat room signs people in through the development proxy: set devUsers (proxyAuth.preset: dev)",
+    });
+  if (
+    parsed.data.dashboard?.chat &&
+    deployment.notifier?.manifest.id !== LOCAL_EVENTS_ID
+  )
+    issues.push({
+      path: "platform.config.dashboard.chat",
+      message:
+        "The chat room shows the notifier's events: use localEventsNotifier() as the notifier",
     });
   if (devUsers && preset !== "dev")
     issues.push({

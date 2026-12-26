@@ -61,7 +61,8 @@ node packages/cli/dist/bin.js plan demo --var message='"hello"'
 ```
 
 The plan waits for one human approval. Sign in at `http://127.0.0.1:8081/_dev/login?user=alice`, open the plan and
-approve it. Then apply it:
+approve it, or approve it from the development chat room at `http://127.0.0.1:8081/_dev/chat` (its **Approve**
+button, or `approve <plan>`). Then apply it:
 
 ```sh
 node packages/cli/dist/bin.js apply demo --plan <planId>

@@ -43,6 +43,11 @@ export async function createDevProxy(options: {
   users: Readonly<Record<string, Record<string, JsonValue>>>;
   /** Seconds since the epoch. */
   now: () => number;
+  /**
+   * Development pages the proxy serves itself for a signed-in user (the chat room): `null` lets
+   * the request through to the dashboard. Without a session such a page redirects to sign-in.
+   */
+  pages?: (request: Request, user: string) => Promise<Response | null>;
 }): Promise<DevProxy> {
   const pair = (await crypto.subtle.generateKey(
     { name: "ECDSA", namedCurve: "P-256" },
@@ -129,9 +134,18 @@ export async function createDevProxy(options: {
               "set-cookie": `${COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict`,
             },
           });
+        const signedIn = session(request);
+        if (options.pages && url.pathname.startsWith("/_dev/")) {
+          if (!signedIn)
+            return new Response(null, {
+              status: 303,
+              headers: { location: "/_dev/login" },
+            });
+          const page = await options.pages(request, signedIn.user);
+          if (page) return page;
+        }
         const headers = new Headers(request.headers);
         headers.delete(HEADER);
-        const signedIn = session(request);
         if (signedIn)
           headers.set(HEADER, await assertion(signedIn.user, signedIn.at));
         const body =

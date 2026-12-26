@@ -1823,3 +1823,19 @@ marked NEEDS_ATTENTION with no lock ID, `POST /v1/stacks/net/unlock`, and the un
 gone and the attention cleared (2 of 2, two runs, about 3.9 s). Also: `--eval-set` listed in the CLI's usage and
 docs; the hand-off's definition JSON formatted for Biome (lint had failed since it was committed). Gate: 1096
 passed, 58 skipped.
+
+## 2026-12-27 — A development chat room for approvals (the local demo)
+
+The user asked to test approvals through a chat interface locally and chose a local chat room over real Slack or an
+MCP server. Built `platform.config.dashboard.chat` on the standalone platform (`dev-chat.ts`, `dev-chat-assets.ts`,
+a `pages` hook in the development proxy): `/_dev/chat` on the dashboard's origin, Seifert's messages from
+`events.jsonl` only, people's messages in `chat.jsonl`, and decisions through the dashboard's own API as the
+signed-in user (so no new decision path). Validation refuses it without the dev users or `notifier-local-events`.
+
+Verified by hand in headless Chrome against the example with real Terraform: signed out, the room redirects to
+sign-in; bob's `approve 69a2` is refused in the page ("not an approver", the view's `eligibleObligations` empty, no
+request sent); alice's `status` and `approve 69a2 : reviewed in chat` recorded her approval bound to the plan hash
+(the comment stored with it), and Seifert's `decision.recorded`, `gate.approved` and, after `seifert apply`,
+`job.finished` appeared as messages; the stack's state holds the output. An earlier pass used the stage message's
+Approve button. Tests: the room's handler (events and people merged, CSRF and size rules, the event's source not
+passed on), the proxy's sign-in redirect, and the validation.

@@ -106,6 +106,25 @@ the header says to sign in again, open the `/_dev/login` link again.
 
 Try signing in as `bob` too: the same pages, but no decision is offered.
 
+### Or approve in the chat room
+
+The example also serves a development chat room at `http://127.0.0.1:8081/_dev/chat` (sign in first).
+Seifert posts there when a stage opens, when a decision is recorded and when a job ends. A stage's
+message has **Approve** and **Reject** buttons, and you can type commands:
+
+```
+approve <plan> [obligation...] [: comment]
+reject <plan> [obligation...] [: comment]
+withdraw <plan> [obligation...]
+status <plan>
+help
+```
+
+`<plan>` is the plan ID or its first characters. The room makes no decisions of its own: it sends
+them to the dashboard's API as the signed-in user, so the same rules apply (bob is refused, and the
+plan's requester can never approve it). Turn it on in another standalone deployment with
+`dashboard: { chat: true }`; it needs the development users and `localEventsNotifier()`.
+
 ## 6. Apply
 
 ```sh

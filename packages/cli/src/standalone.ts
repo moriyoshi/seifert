@@ -108,6 +108,8 @@ export async function standaloneServe(args: string[], io: Io): Promise<number> {
       io.out(
         `  sign in as ${user}: ${standalone.dashboardUrl}/_dev/login?user=${user}`,
       );
+    if (standalone.chatUrl)
+      io.out(`chat room: ${standalone.chatUrl} (sign in first)`);
   } else io.out("no dashboard: the deployment's roles do not include it");
   await (io.stop ??
     new Promise<void>((resolve) => {
