@@ -33,8 +33,13 @@
   `winterbaume.emulated.test.ts` fails there until it is fixed (filed as moriyoshi/winterbaume#98). Also: `HeadObject` omits `x-amz-meta-*` (filed as moriyoshi/winterbaume#96), so one Blob contract
   case fails there; re-run `contract.emulated.test.ts` of `blob-s3` once it is fixed. Later on winterbaume: lent credential slots
   through the real runner, `notifier-eventbridge`'s contract
-  (needs a rule and a target to read deliveries back), Step Functions once its executions run (what Seifert needs: moriyoshi/winterbaume#97, `.agents-docs/handoff-winterbaume-stepfunctions.md`), container image
-  Lambda functions.
+  (needs a rule and a target to read deliveries back), Step Functions with the real definition (#97 is merged as
+  moriyoshi/winterbaume#99, not yet released: the `steps` function as a zip Lambda with `SEIFERT_AWS_ENDPOINT`, a
+  runner stub Lambda that claims and reports through the store, then the runner image as a container-image Lambda;
+  `ecs:runTask.sync` is still unsupported there).
+- Flaky under full-suite load (seen 2026-12-27, each passes alone): `reference-reviewer` `claude-cli.test.ts` "kills
+  the child at the review's deadline" (the killed fake CLI has not written its log yet: ENOENT) and `review.test.ts`
+  "abstains when 500s last beyond the review's deadline". Make both independent of timing.
 - Later: multipart uploads in `blob-s3` for objects over one `PutObject` (`maxObjectBytes`, 256 MiB by default);
   KMS throttling (`ThrottlingException`) is not in `aws-signing`'s retry codes for `kms` and `ecs`.
 - Later (S10): directory resolver adapters (Google Directory, Okta, Entra Graph, with a short cache) once the IdP is

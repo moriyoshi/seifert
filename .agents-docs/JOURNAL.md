@@ -1872,3 +1872,14 @@ workloads by default (an explicit `actors` replaces the rule); also the 3-level 
 `seifert build` on standalone, `--var` with a plain string, staleness timing, verdict keys of a hosted reviewer, and
 a withdrawal deleting only the withdrawer's credentials. Left out: the deployment page does not list `protection`,
 `backend` and `requirements`. Pages already matched the recent changes it was asked about.
+
+## 2026-12-27 — The deployed runtime takes an emulator endpoint
+
+winterbaume#97 (Step Functions executions, container-image Lambda functions) was merged as moriyoshi/winterbaume#99;
+no release has it yet, and a local build was stopped for disk space. To prepare the state machine test, the aws
+platform's deployed runtime reads an optional `SEIFERT_AWS_ENDPOINT`, refined as the runner's (an origin with no
+path or credentials): the store, sources, blob, audit, vault, orchestrator, executors, EventBridge notifier, signer,
+managed reviewers (and their Secrets Manager key), the STS verifier and the registry object all go there, S3
+path-style. No module sets it. Unit test: `runtime.test.ts` (the registry read at the emulator, bad origins
+refused). Gate: typecheck and lint clean; `pnpm test` 1100 passed, 60 skipped on the third run, the first two each
+failing one different deadline test in `reference-reviewer` (timing under load; TODO).

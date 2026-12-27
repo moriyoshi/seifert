@@ -170,6 +170,22 @@ export const runtimeEnvironmentSchema = z.looseObject({
   SEIFERT_BLOB_BUCKET: z.string().optional(),
   [ENV.issuers]: json(z.array(z.unknown())).optional(),
   [ENV.proxyAuth]: json(z.record(z.string(), z.unknown())).optional(),
+  /**
+   * An AWS emulator's origin (winterbaume in the opt-in integration test), as the runner's: every
+   * AWS service is asked there instead of AWS, S3 path-style. No platform module sets it.
+   */
+  SEIFERT_AWS_ENDPOINT: z
+    .url()
+    .refine((value) => {
+      const url = new URL(value);
+      return (
+        ["http:", "https:"].includes(url.protocol) &&
+        url.origin === value.replace(/\/$/, "") &&
+        !url.username &&
+        !url.password
+      );
+    }, "must be an origin (scheme, host and port) with no path or credentials")
+    .optional(),
 });
 export type RuntimeEnvironment = z.output<typeof runtimeEnvironmentSchema>;
 
@@ -438,11 +454,13 @@ export function evaluationSigner(
   keyId: string,
   environment: Readonly<Record<string, string | undefined>>,
   fetchImpl?: typeof fetch,
+  /** An endpoint origin override (an emulator). */
+  endpoint?: string,
 ): () => Promise<TokenSigner> {
   let signer: Promise<TokenSigner> | undefined;
   return () => {
     signer ??= kmsSigner(
-      { keyId },
+      { keyId, ...(endpoint ? { endpoint } : {}) },
       {
         credentials: credentialsOf(environment),
         environment,
@@ -493,7 +511,9 @@ export async function loadRegistry(
   const response = await awsRequest({
     service: "s3",
     region: env.AWS_REGION,
-    url: `https://${bucket}.s3.${env.AWS_REGION}.amazonaws.com/${key}`,
+    url: env.SEIFERT_AWS_ENDPOINT
+      ? `${new URL(env.SEIFERT_AWS_ENDPOINT).origin}/${bucket}/${key}`
+      : `https://${bucket}.s3.${env.AWS_REGION}.amazonaws.com/${key}`,
     method: "GET",
     protocol: "s3",
     credentials,
@@ -541,13 +561,24 @@ export async function deployedRuntime(
   const fetchImpl = dependencies.fetch;
   const clock = dependencies.clock ?? systemClock;
   const aws = { credentials, ...(fetchImpl ? { fetch: fetchImpl } : {}) };
+  // SEIFERT_AWS_ENDPOINT: each adapter's endpoint setting, S3 path-style.
+  const emulator = env.SEIFERT_AWS_ENDPOINT
+    ? new URL(env.SEIFERT_AWS_ENDPOINT).origin
+    : undefined;
+  const at = emulator ? { endpoint: emulator } : {};
+  const atS3 = emulator ? { endpoint: emulator, forcePathStyle: true } : {};
   const registry = await loadRegistry(env, credentials, fetchImpl);
   const stacks = (name: string) => registry.get(name);
   const store = dynamoStore(
-    { table: env.SEIFERT_STORE_TABLE, region },
+    { table: env.SEIFERT_STORE_TABLE, region, ...at },
     { ...aws, environment },
   );
-  const secretSource = secretsManagerSource(region, credentials, fetchImpl);
+  const secretSource = secretsManagerSource(
+    region,
+    credentials,
+    fetchImpl,
+    emulator,
+  );
   const sources: Record<string, Source> = {};
   for (const [key, source] of Object.entries(env.SEIFERT_SOURCES))
     sources[key] =
@@ -557,7 +588,7 @@ export async function deployedRuntime(
             environment,
             ...(fetchImpl ? { fetch: fetchImpl } : {}),
           })
-        : s3Source({ region, ...source.config } as never, {
+        : s3Source({ region, ...source.config, ...atS3 } as never, {
             ...aws,
             environment,
           });
@@ -590,15 +621,18 @@ export async function deployedRuntime(
       store,
       stacks,
       orchestrator: sfnOrchestrator(
-        { stateMachineArn: env.SEIFERT_STATE_MACHINE_ARN as string },
+        { stateMachineArn: env.SEIFERT_STATE_MACHINE_ARN as string, ...at },
         { ...aws, environment },
       ),
       clock,
       vault: kmsVault(
-        { keyId: env.SEIFERT_VAULT_KEY_ID as string },
+        { keyId: env.SEIFERT_VAULT_KEY_ID as string, ...at },
         { ...aws, environment },
       ),
-      verifier: stsCredentialVerifier(fetchImpl ? { fetch: fetchImpl } : {}),
+      verifier: stsCredentialVerifier({
+        ...at,
+        ...(fetchImpl ? { fetch: fetchImpl } : {}),
+      }),
       stackNames: () => [...registry.keys()],
       // S11a: managed reviewers' verdicts are checked against their keys; the signer's are public.
       ...(env.SEIFERT_REVIEWER_KEYS
@@ -611,7 +645,7 @@ export async function deployedRuntime(
       ...(env.SEIFERT_BLOB_BUCKET
         ? {
             blob: s3Blob(
-              { bucket: env.SEIFERT_BLOB_BUCKET, region },
+              { bucket: env.SEIFERT_BLOB_BUCKET, region, ...atS3 },
               { ...aws, environment },
             ),
           }
@@ -625,27 +659,45 @@ export async function deployedRuntime(
       executors[key] =
         executor.adapter === "executor-ecs"
           ? ecsExecutor(
-              { ...executor.settings, maxTimeoutSec: executor.maxTimeoutSec },
+              {
+                ...executor.settings,
+                maxTimeoutSec: executor.maxTimeoutSec,
+                ...at,
+              },
               { ...aws, environment, clock },
             )
           : // Lambda has no API for an invocation's state: the runner's records are its view.
             lambdaExecutor(
-              { ...executor.settings, maxTimeoutSec: executor.maxTimeoutSec },
+              {
+                ...executor.settings,
+                maxTimeoutSec: executor.maxTimeoutSec,
+                ...at,
+              },
               { ...aws, environment, clock, store },
             );
     const notifier = env.SEIFERT_NOTIFIER;
     const reviewers: Record<string, ManagedReviewer> = {};
     // The Review step signs requests with the deployment's KMS key (S11a, `auth: signature`).
     const signer = env.SEIFERT_SIGNER_KEY_ID
-      ? evaluationSigner(env.SEIFERT_SIGNER_KEY_ID, environment, fetchImpl)
+      ? evaluationSigner(
+          env.SEIFERT_SIGNER_KEY_ID,
+          environment,
+          fetchImpl,
+          emulator,
+        )
       : undefined;
     for (const [name, reviewer] of Object.entries(env.SEIFERT_REVIEWERS ?? {}))
-      reviewers[name] = managedReviewer(reviewer.adapter, reviewer.config, {
-        credentials,
-        environment,
-        ...(fetchImpl ? { fetch: fetchImpl } : {}),
-        ...(signer ? { signer } : {}),
-      });
+      reviewers[name] = managedReviewer(
+        reviewer.adapter,
+        { ...reviewer.config, ...at },
+        {
+          credentials,
+          environment,
+          ...(emulator ? { secretsEndpoint: emulator } : {}),
+          ...(fetchImpl ? { fetch: fetchImpl } : {}),
+          ...(signer ? { signer } : {}),
+        },
+      );
     runtime.steps = new JobWorkflow({
       store,
       scheduler,
@@ -659,7 +711,7 @@ export async function deployedRuntime(
       ...(env.SEIFERT_BLOB_BUCKET
         ? {
             blob: s3Blob(
-              { bucket: env.SEIFERT_BLOB_BUCKET, region },
+              { bucket: env.SEIFERT_BLOB_BUCKET, region, ...atS3 },
               { ...aws, environment },
             ),
           }
@@ -671,7 +723,7 @@ export async function deployedRuntime(
               store,
               clock,
               archive: auditS3(
-                { bucket: env.SEIFERT_AUDIT_BUCKET, region },
+                { bucket: env.SEIFERT_AUDIT_BUCKET, region, ...atS3 },
                 { ...aws, environment },
               ),
             }),
@@ -685,6 +737,7 @@ export async function deployedRuntime(
                     {
                       ...(notifier.config as Record<string, unknown>),
                       busArn: env.SEIFERT_NOTIFIER_EVENT_BUS as string,
+                      ...at,
                     } as never,
                     { ...aws, environment },
                   )
@@ -698,11 +751,11 @@ export async function deployedRuntime(
         : {}),
       // GateWait resumes its own wait through Step Functions (`SendTaskSuccess`).
       orchestrator: sfnOrchestrator(
-        { stateMachineArn: env.SEIFERT_STATE_MACHINE_ARN as string },
+        { stateMachineArn: env.SEIFERT_STATE_MACHINE_ARN as string, ...at },
         { ...aws, environment },
       ),
       vault: kmsVault(
-        { keyId: env.SEIFERT_VAULT_KEY_ID as string },
+        { keyId: env.SEIFERT_VAULT_KEY_ID as string, ...at },
         { ...aws, environment },
       ),
       executors,
@@ -729,12 +782,12 @@ export async function deployedRuntime(
       stacks,
       stackNames: () => [...registry.keys()],
       orchestrator: sfnOrchestrator(
-        { stateMachineArn: env.SEIFERT_STATE_MACHINE_ARN as string },
+        { stateMachineArn: env.SEIFERT_STATE_MACHINE_ARN as string, ...at },
         { ...aws, environment },
       ),
       clock,
       blob: s3Blob(
-        { bucket: env.SEIFERT_BLOB_BUCKET as string, region },
+        { bucket: env.SEIFERT_BLOB_BUCKET as string, region, ...atS3 },
         { ...aws, environment },
       ),
       ...(settings.proxyAuth?.recentAuth

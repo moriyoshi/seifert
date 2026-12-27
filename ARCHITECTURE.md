@@ -988,7 +988,9 @@ exclusion, upload artifacts; or, for an apply: fetch, verify the plan hash, re-c
   setting. `SEIFERT_AWS_ENDPOINT` (optional, an origin with no path or credentials) sends every AWS call of the aws
   backends (STS, DynamoDB, S3 path-style, KMS) to an emulator instead; no platform sets it, only the opt-in
   winterbaume test does. The force-unlock job's lock reader still refuses a backend with custom endpoints unless
-  every one names exactly that origin.
+  every one names exactly that origin. The control-plane functions' runtime (`platforms/aws` `runtime.ts`) reads
+  the same optional variable under the same rule and gives it to every AWS adapter it composes (S3 path-style,
+  the registry object included); the platform's modules never set it.
 - **STS answers (`aws-signing`).** `AssumeRole` and `GetCallerIdentity` read STS's XML answer (errors by their
   `<Code>`, as for S3), the format the SDKs read; a JSON answer is read too. (Until 2026-12-26 they asked for JSON
   with `accept: application/json`, which winterbaume does not honour.)

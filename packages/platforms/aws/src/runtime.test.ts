@@ -152,6 +152,31 @@ describe("the deployed runtime", () => {
     expect(runtime.steps).toBeDefined();
   });
 
+  it("asks an emulator for everything when SEIFERT_AWS_ENDPOINT is set, and refuses one that is not an origin", async () => {
+    const seen: string[] = [];
+    const emulated = (async (input: RequestInfo | URL) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      seen.push(`${url.origin}${url.pathname}`);
+      return url.pathname.startsWith("/seifert-example-blob/registry/")
+        ? new Response(registryText, { status: 200 })
+        : new Response("{}", { status: 500 });
+    }) as typeof fetch;
+    const runtime = await deployedRuntime(
+      await environment({ SEIFERT_AWS_ENDPOINT: "http://127.0.0.1:4599" }),
+      { fetch: emulated },
+    );
+    expect(runtime.steps).toBeDefined();
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatch(
+      /^http:\/\/127\.0\.0\.1:4599\/seifert-example-blob\/registry\//,
+    );
+    const base = await environment();
+    for (const bad of ["http://127.0.0.1:4599/path", "http://u:p@host:1"])
+      expect(() =>
+        parseRuntimeEnvironment({ ...base, SEIFERT_AWS_ENDPOINT: bad }),
+      ).toThrow(/^seifert: refusing to start: SEIFERT_AWS_ENDPOINT: /);
+  });
+
   it("serves the api over HTTP API events and the steps over step events", async () => {
     const runtime = await deployedRuntime(await environment(), {
       fetch: fakeAws(),
